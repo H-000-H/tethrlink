@@ -16,6 +16,7 @@
 #include <vector>
 
 #include "core/profiles.hh"
+#include "core/safe_print.hh"
 
 extern char **environ;
 
@@ -81,7 +82,7 @@ namespace tethrlink::capture
                 gst_object_unref(factory);
                 if (el == nullptr)
                 {
-                    std::println(stderr, "tethrlink: 编码器 {} 实例化失败（热身阶段）",
+                    tethrlink::println_stderr( "tethrlink: 编码器 {} 实例化失败（热身阶段）",
                                  name.c_str());
                     continue;
                 }
@@ -327,11 +328,13 @@ namespace tethrlink::capture
 
         // NV12 + 90/1：与真实采集管线一致的格式与帧率。换个格式可能让
         // 编码器走到另一条内部路径，验过的结论就不成立了。
+        const bool need_i420 = spec.element == "openh264enc" || spec.element == "x264enc";
         const std::string desc = "videotestsrc num-buffers=2 ! "
                                  "video/x-raw,format=NV12,width="
                                + std::to_string(width) + ",height=" + std::to_string(height)
-                               + ",framerate=90/1 ! " + spec.to_pipeline_fragment()
-                               + " ! fakesink sync=false";
+                               + ",framerate=90/1 ! "
+                               + (need_i420 ? "videoconvert ! video/x-raw,format=I420 ! " : "")
+                               + spec.to_pipeline_fragment() + " ! fakesink sync=false";
 
         GError *err = nullptr;
         GstElement *pipeline = gst_parse_launch(desc.c_str(), &err);
@@ -352,7 +355,7 @@ namespace tethrlink::capture
             if (msg == nullptr)
             {
                 // 超时：管线卡住了，和报错一样不能接受。
-                std::println(stderr, "tethrlink: 编码器实跑无消息 {}（{}s 未到 EOS 也未报错）",
+                tethrlink::println_stderr( "tethrlink: 编码器实跑无消息 {}（{}s 未到 EOS 也未报错）",
                              spec.element.c_str(), timeout_s);
             }
             else if (GST_MESSAGE_TYPE(msg) == GST_MESSAGE_EOS)
@@ -380,7 +383,7 @@ namespace tethrlink::capture
                     detail += dbg;
                     detail += "]";
                 }
-                std::println(stderr, "tethrlink: 编码器实跑失败 {}: {}", spec.element.c_str(),
+                tethrlink::println_stderr( "tethrlink: 编码器实跑失败 {}: {}", spec.element.c_str(),
                              detail.c_str());
                 if (gerr != nullptr)
                     g_error_free(gerr);
@@ -395,7 +398,7 @@ namespace tethrlink::capture
             // 连 PLAYING 都进不去：元素缺插件、设备打不开、caps 协商不动。
             // 这条**必须**留日志 —— 它是 v4l2/openh264 在这台机器上被判死的
             // 真实原因，而上面那个分支根本走不到（没消息可 parse）。
-            std::println(stderr, "tethrlink: 编码器无法进入 PLAYING {}（{} 被拒）",
+            tethrlink::println_stderr( "tethrlink: 编码器无法进入 PLAYING {}（{} 被拒）",
                          spec.element.c_str(), spec.to_pipeline_fragment().c_str());
         }
 
@@ -429,7 +432,7 @@ namespace tethrlink::capture
             // 最后一次不必再等一轮长超时。
             if (attempt + 1 < kVerifyAttempts)
             {
-                std::println(stderr,
+                tethrlink::println_stderr(
                              "tethrlink: {} 首次实跑未通过，重试一次"
                              "（插件/驱动首帧初始化较慢）",
                              spec.element.c_str());
@@ -534,7 +537,7 @@ namespace tethrlink::capture
                 const auto stored = store.encoder_fingerprint();
                 if (!stored.empty())
                 {
-                    std::println(stderr,
+                    tethrlink::println_stderr(
                                  "tethrlink: 编码器缓存指纹已失效，重新探测\n"
                                  "  缓存: {}\n  当前: {}",
                                  std::string(stored).c_str(), fp.c_str());
@@ -562,7 +565,7 @@ namespace tethrlink::capture
                     const std::vector<std::string> avail = probe_rate_controls(*element);
                     if (avail.empty())
                     {
-                        std::println(stderr,
+                        tethrlink::println_stderr(
                                      "tethrlink: 缓存记录的编码器 {} 在本机不可用，"
                                      "忽略缓存重新探测",
                                      element->c_str());
@@ -586,7 +589,7 @@ namespace tethrlink::capture
                                 g_cache[key] = *rebuilt;
                                 return rebuilt;
                             }
-                            std::println(stderr,
+                            tethrlink::println_stderr(
                                          "tethrlink: 缓存记录的编码器 {} 实跑未通过，"
                                          "忽略缓存重新探测",
                                          element->c_str());

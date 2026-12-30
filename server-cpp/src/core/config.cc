@@ -51,10 +51,12 @@ namespace tethrlink::config
                 if (probe::hevc_encoder_available())
                 {
                     cfg.codec = proto::CodecPref::H265;
+                    cfg.codec_downgraded_from = proto::CodecPref::Auto;
                 }
                 else
                 {
                     cfg.codec = proto::CodecPref::H264;
+                    cfg.codec_downgraded_from = proto::CodecPref::H265;
                     if (codec_downgraded != nullptr)
                         *codec_downgraded = true;
                 }
@@ -62,10 +64,12 @@ namespace tethrlink::config
             else if (*codec == "h264")
             {
                 cfg.codec = proto::CodecPref::H264;
+                cfg.codec_downgraded_from = proto::CodecPref::Auto;
             }
             else if (*codec == "jpeg")
             {
                 cfg.codec = proto::CodecPref::Jpeg;
+                cfg.codec_downgraded_from = proto::CodecPref::Auto;
             }
             else if (*codec == "av1")
             {
@@ -74,10 +78,12 @@ namespace tethrlink::config
                 if (probe::av1_encoder_available())
                 {
                     cfg.codec = proto::CodecPref::Av1;
+                    cfg.codec_downgraded_from = proto::CodecPref::Auto;
                 }
                 else
                 {
                     cfg.codec = proto::CodecPref::H264;
+                    cfg.codec_downgraded_from = proto::CodecPref::Av1;
                     if (codec_downgraded != nullptr)
                         *codec_downgraded = true;
                 }

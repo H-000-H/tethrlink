@@ -258,7 +258,7 @@
                 android:lineSpacingExtra="2dp"
                 android:textColor="@color/text_hint"
                 android:textSize="12sp"
-                android:text="派生自 princesavsaviya/TethrLink（GPL-3.0）"/>
+                android:text="H-000-H/tethrlink（GPL-3.0）"/>
 
             <Button
                 android:id="@+id/btnLicense"

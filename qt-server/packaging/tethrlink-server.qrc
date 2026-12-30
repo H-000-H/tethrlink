@@ -1,0 +1,6 @@
+<RCC>
+  <qresource prefix="/">
+    <file alias="tethrlink-server.png">tethrlink-server.png</file>
+    <file alias="tethrlink-server.ico">tethrlink-server.ico</file>
+  </qresource>
+</RCC>

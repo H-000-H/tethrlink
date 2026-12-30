@@ -85,6 +85,13 @@ namespace tethrlink::win32
                              sizeof(ms));
         }
 
+    void set_send_timeout_ms(SOCKET s, DWORD ms) noexcept
+    {
+        if (s != INVALID_SOCKET)
+            (void)setsockopt(s, SOL_SOCKET, SO_SNDTIMEO,
+                             reinterpret_cast<const char *>(&ms), sizeof(ms));
+    }
+
         [[nodiscard]] auto send_all_tcp(SOCKET s, const std::uint8_t *data, std::size_t len,
                                         const std::atomic<bool> &stop) -> bool
         {
@@ -273,6 +280,10 @@ namespace tethrlink::win32
                     caps += externals[i].ip + ":" + std::to_string(externals[i].port);
                 }
             }
+            // 主机平台标识：客户端据此保留 Windows 原生触控单指通路。
+            if (!caps.empty())
+                caps.push_back(',');
+            caps += "os=win";
             return std::format("TLPI1|{}|{}|0|{}|{}|{}|{}\n", ext_ip, ext_port, stable, port, addrs,
                                caps);
         }
@@ -1183,6 +1194,11 @@ namespace tethrlink::win32
                 const BOOL reuse = TRUE;
                 (void)setsockopt(udp_sock, SOL_SOCKET, SO_REUSEADDR,
                                  reinterpret_cast<const char *>(&reuse), sizeof(reuse));
+                // 与 Linux probe_udp_socket 对齐：Windows 默认 SO_RCVBUF 只有 64KB，
+                // 高帧率下客户端 NACK/补包成簇到达会被内核直接丢弃（造成 NACK 风暴与 RTT 虚高）。
+                const int rcvbuf = 8 * 1024 * 1024;
+                (void)setsockopt(udp_sock, SOL_SOCKET, SO_RCVBUF,
+                                 reinterpret_cast<const char *>(&rcvbuf), sizeof(rcvbuf));
                 sockaddr_in uaddr{};
                 uaddr.sin_family = AF_INET;
                 uaddr.sin_port = htons(cfg.port);
@@ -1211,9 +1227,9 @@ namespace tethrlink::win32
         const auto connect_hash = core::uname_hash();
         reply.append(reinterpret_cast<const char *>(connect_hash.data()), connect_hash.size());
         std::vector<StunEndpoint> udp_externals;
-        if (udp_sock != INVALID_SOCKET && is_wide)
+        if (udp_sock != INVALID_SOCKET)
         {
-            udp_externals = probe_stun_mappings(udp_sock, 700);
+            udp_externals = probe_stun_mappings(udp_sock, 900);
             if (!udp_externals.empty())
             {
                 std::string desc;
@@ -1225,11 +1241,15 @@ namespace tethrlink::win32
                 }
                 emit_log("  UDP 公网出口: " + desc);
             }
+            else
+            {
+                emit_log("  UDP 公网出口: 未获取到映射，将下发全部本机网卡地址供逐个自适应尝试");
+            }
         }
         reply += (udp_sock != INVALID_SOCKET) ?
                      encode_udp_coord_line(cfg.port, enumerate_local_ipv4s(), udp_externals,
                                            want_input) :
-                     std::format("TLPI1|-|0|0|0|0||{}", want_input ? "nt=1\n" : "\n");
+                     std::format("TLPI1|-|0|0|0|0||{}\n", want_input ? "nt=1,os=win" : "os=win");
 
         if (!send_all_tcp(conn, reinterpret_cast<const std::uint8_t *>(reply.data()), reply.size(),
                           stop_))
@@ -1248,7 +1268,7 @@ namespace tethrlink::win32
         {
             sockaddr_in udp_peer{};
             bool fast_mac = false;
-            const int punch_ms = is_wide ? 2600 : 1200;
+            const int punch_ms = is_wide ? 3400 : 1500;
             if (wait_udp_punch(udp_sock, keys, punch_ms, udp_peer, stop_, &fast_mac))
             {
                 udp_tunnel = std::make_unique<Win32RudpTunnel>(
@@ -1265,6 +1285,7 @@ namespace tethrlink::win32
                         client_stats_seq.fetch_add(1, std::memory_order_release);
                     },
                     fast_mac);
+                udp_tunnel->set_on_log([this](const std::string &msg) { emit_log(msg); });
                 udp_tunnel->start();
                 udp_sock = INVALID_SOCKET;  // 所有权已交予 Win32RudpTunnel
                 emit_log(std::format("  传输通道   : UDP RUDP 直推（FEC={}，校验={}，加密={}）",
@@ -1448,6 +1469,7 @@ namespace tethrlink::win32
 
         std::thread input_thread([&] {
             set_recv_timeout_ms(conn, 0);
+        set_send_timeout_ms(conn, 2000);
             crypto::FrameVerifier verifier(keys);
             std::vector<std::uint8_t> rx_buf;
             rx_buf.reserve(8192);
@@ -1708,6 +1730,9 @@ namespace tethrlink::win32
             std::uint64_t prev_cdrops = 0;
             int baseline_rtt = 0;
             int calm = 0;
+            int last_abr_rtt = 0;
+            std::int64_t last_abr_drop_ms = 0;
+            int bad_udp_streak = 0;
 
             std::mutex mu;
             std::condition_variable cv;
@@ -1751,13 +1776,15 @@ namespace tethrlink::win32
 
                 if (floor_kbps > 0)
                 {
-                    // 高分屏保护底线 + 基线 RTT 相对膨胀判定（适配 Tailscale 固有的 100~160ms 基线延迟，
-                    // 避免把正常 Tailscale 基础延迟误判成拥塞每秒狂降码率）。
-                    const int eff_floor =
-                        std::max(floor_kbps, (out_w >= 2000 && !is_wide) ? 10000 : 8000);
+                    // 广域/VPN/TCP 回退链路底线放宽到 2.5 Mbps，拥塞时真正让出带宽而不是卡在 8000 kbps；
+                    // 局域网高分屏仍保留 10 Mbps 保护底线。恢复需 6s 冷却 + RTT 回到基线附近，消除 8000↔8709 振荡。
+                    const bool tcp_fb = (udp_tunnel != nullptr && udp_tunnel->fallback_active());
+                    const int eff_floor = (is_wide || tcp_fb)
+                        ? std::clamp(floor_kbps, 600, 2500)
+                        : std::max(floor_kbps, out_w >= 2000 ? 10000 : 6000);
                     bool congested = (stalls > 1);
                     std::uint64_t nack_delta = 0;
-                    if (udp_tunnel != nullptr && !udp_tunnel->fallback_active())
+                    if (udp_tunnel != nullptr && !tcp_fb)
                     {
                         const auto sn = udp_tunnel->stats().nacks;
                         nack_delta = sn - prev_nacks;
@@ -1766,30 +1793,54 @@ namespace tethrlink::win32
                         prev_nacks = sn;
                     }
                     std::uint64_t drop_delta = 0;
-                    int rtt = 0;
+                    int rtt = last_abr_rtt;
                     const auto cseq = client_stats_seq.load(std::memory_order_acquire);
-                    if (cseq != prev_cseq)
+                    const bool fresh_rtt = (cseq != prev_cseq);
+                    if (fresh_rtt)
                     {
                         prev_cseq = cseq;
                         const auto cd = client_drop_accum.load(std::memory_order_relaxed);
                         drop_delta = cd - prev_cdrops;
                         prev_cdrops = cd;
                         rtt = client_rtt_p95.load(std::memory_order_relaxed);
+                        last_abr_rtt = rtt;
                         if (rtt > 0)
                         {
                             if (baseline_rtt == 0 || rtt < baseline_rtt)
                                 baseline_rtt = rtt;
-                            else if (calm >= 10)
+                            else if (calm >= 15)
                                 baseline_rtt = std::min(rtt, baseline_rtt + 1);
                         }
-                        const int rtt_limit =
-                            std::max(180, baseline_rtt > 0 ? (baseline_rtt * 2 + 50) : 200);
-                        if (drop_delta > 2 || (rtt > 0 && rtt > rtt_limit))
-                            congested = true;
+                    }
+                    const int rtt_limit =
+                        std::max(180, baseline_rtt > 0 ? (baseline_rtt * 2 + 50) : 200);
+                    if (drop_delta > 2 || (fresh_rtt && rtt > 0 && rtt > rtt_limit))
+                        congested = true;
+                    // 中继高延迟 + 持续丢包（DERP 350ms + 大量 NACK/关键帧跟丢导致黑屏）：
+                    // 连续 4 轮确认后主动切回 TCP 字节流，避免 UDP 隧道里无限卡关键帧黑屏。
+                    // 只在 UDP 真处于“严重丢包/关键帧跟丢导致黑屏”状态时才回退 TCP（如 nacks=33 drops=16/s）。
+                    // 纯中继 RTT 高（350ms）但 fps 正常、丢包很少时保持 UDP，避免 TCP 队头阻塞让帧率更差。
+                    if (!tcp_fb && udp_tunnel != nullptr && last_abr_rtt >= 220)
+                    {
+                        if (nack_delta >= 20 || drop_delta >= 5)
+                            ++bad_udp_streak;
+                        else
+                            bad_udp_streak = std::max(0, bad_udp_streak - 1);
+                        if (bad_udp_streak >= 5)
+                        {
+                            emit_log(std::format("⚠ UDP 持续高延迟高丢包 (rtt={}ms)，自动回退 TCP 通道", last_abr_rtt));
+                            udp_tunnel->request_tcp_fallback();
+                            bad_udp_streak = 0;
+                        }
+                    }
+                    else
+                    {
+                        bad_udp_streak = 0;
                     }
                     if (congested)
                     {
                         calm = 0;
+                        last_abr_drop_ms = now_ms();
                         const int next = std::max(eff_floor, cur_kbps * 85 / 100);
                         if (next < cur_kbps && encoder.set_bitrate_kbps(next))
                         {
@@ -1800,15 +1851,26 @@ namespace tethrlink::win32
                                                  baseline_rtt));
                         }
                     }
-                    else if (++calm >= 4 && cur_kbps < start_kbps)
+                    else if (now_ms() - last_abr_drop_ms >= 6000
+                             && (last_abr_rtt <= 0 || baseline_rtt <= 0
+                                 || last_abr_rtt <= baseline_rtt + 30))
+                    {
+                        if (fresh_rtt || now_ms() - last_abr_drop_ms >= 15000)
+                            ++calm;
+                        if (calm >= 6 && cur_kbps < start_kbps)
+                        {
+                            calm = 0;
+                            const int next = std::min(start_kbps, cur_kbps * 108 / 100);
+                            if (next > cur_kbps && encoder.set_bitrate_kbps(next))
+                            {
+                                cur_kbps = next;
+                                emit_log(std::format("ABR 恢复码率 → {} kbps", cur_kbps));
+                            }
+                        }
+                    }
+                    else
                     {
                         calm = 0;
-                        const int next = std::min(start_kbps, cur_kbps * 112 / 100);
-                        if (next > cur_kbps && encoder.set_bitrate_kbps(next))
-                        {
-                            cur_kbps = next;
-                            emit_log(std::format("ABR 恢复码率 → {} kbps", cur_kbps));
-                        }
                     }
                 }
 
@@ -1845,6 +1907,7 @@ namespace tethrlink::win32
         int static_refine_left = 0;
         std::int64_t last_static_encode_ms = 0;
         int consec_encode_err = 0;
+        int consec_capture_err = 0;
 
         while (!stop_.load(std::memory_order_acquire)
                && !session_stop.load(std::memory_order_acquire))
@@ -1895,6 +1958,7 @@ namespace tethrlink::win32
                     continue;
                 }
                 consec_encode_err = 0;
+                consec_capture_err = 0;
                 static_refine_left = 3;
                 last_static_encode_ms = now_ms();
                 continue;
@@ -1902,6 +1966,7 @@ namespace tethrlink::win32
 
             if (st == DxgiCapture::AcquireStatus::Timeout)
             {
+                consec_capture_err = 0;
                 const auto now = now_ms();
                 // 1) 运动刚停下：间隔 50ms 拷贝最新帧到新 NV12 槽位补编 3 个轻量 P 帧锐化收敛
                 if (static_refine_left > 0 && capture.has_last_frame()
@@ -1966,11 +2031,26 @@ namespace tethrlink::win32
             if (st == DxgiCapture::AcquireStatus::AccessLost)
             {
                 // UAC / 全屏切换 / 锁屏：下次 acquire_nv12 自动重建 Duplication
+                consec_capture_err = 0;
                 encoder.request_keyframe();
                 continue;
             }
-            emit_log("⚠ DXGI 采集返回错误，结束当前会话");
-            break;
+            ++consec_capture_err;
+            emit_log(std::format("⚠ DXGI 采集瞬时错误 ({}/10)，退避重试并重建 Duplication",
+                                 consec_capture_err));
+            if (consec_capture_err >= 10)
+            {
+                emit_log("✗ DXGI 采集持续异常，结束当前会话");
+                break;
+            }
+            if (consec_capture_err % 2 == 0)
+            {
+                capture.reset_duplication();
+                encoder.request_keyframe();
+            }
+            Sleep(100);
+            next_frame_due = std::chrono::steady_clock::now();
+            continue;
         }
 
         if (mmcss != nullptr)

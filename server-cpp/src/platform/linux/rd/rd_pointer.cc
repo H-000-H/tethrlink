@@ -7,6 +7,7 @@
 
 #include "core/constants.hh"
 #include "platform/linux/click_feedback.hh"
+#include "core/safe_print.hh"
 
 namespace tethrlink::rd
 {
@@ -58,8 +59,7 @@ namespace tethrlink::rd
                 if (!logged_no_region)
                 {
                     logged_no_region = true;
-                    std::println(
-                        stderr,
+                    tethrlink::println_stderr(
                         "WARN  EI 找不到 stream 对应 region（mapping-id={}），已拒绝本次移动",
                         mapping_id_);
                 }
@@ -119,6 +119,8 @@ namespace tethrlink::rd
                 sx = dx * (cached_abs_region_.w / static_cast<double>(width_));
                 sy = dy * (cached_abs_region_.h / static_cast<double>(height_));
             }
+            // 相对位移本身已驱动 Mutter 指针移动，标记已落位，避免后续点击被 !ei_has_pos_ 拦截。
+            ei_has_pos_ = true;
         }
         notify_async("NotifyPointerMotionRelative", g_variant_new("(dd)", sx, sy));
         return true;
@@ -199,7 +201,7 @@ namespace tethrlink::rd
                 if (!logged_drop_click)
                 {
                     logged_drop_click = true;
-                    std::println(stderr, "WARN  扩展屏尚未成功落位，已拦截裸按键（防止误点主屏）");
+                    tethrlink::println_stderr( "WARN  扩展屏尚未成功落位，已拦截裸按键（防止误点主屏）");
                 }
                 return false;
             }
@@ -244,7 +246,7 @@ namespace tethrlink::rd
                 axis_probe_done_ = true;
                 axis_smooth_ok_ = invoke("NotifyPointerAxis",
                                          g_variant_new("(sdd)", stream_path_.c_str(), 0.0, 0.0));
-                std::println(stderr, "{} NotifyPointerAxis {}（滚动方式：{}）",
+                tethrlink::println_stderr( "{} NotifyPointerAxis {}（滚动方式：{}）",
                              axis_smooth_ok_ ? "INFO " : "WARN ",
                              axis_smooth_ok_ ? "可用" : "不可用",
                              axis_smooth_ok_ ? "平滑" : "离散，回退");

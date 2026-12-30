@@ -5,6 +5,7 @@
 #include <print>
 #include <utility>
 #include <vector>
+#include "core/safe_print.hh"
 
 namespace tethrlink::sc
 {
@@ -198,7 +199,7 @@ namespace tethrlink::sc
                                             dbus_util::kScreenCastSessionIface, "Stop");
             if (!rc2.is_ok())
             {
-                std::println(stderr,
+                tethrlink::println_stderr(
                              "WARN  会话 {} 拆除失败（{}）—— 虚拟屏可能残留，下次启动会清扫",
                              session_path.c_str(), rc2.error().message.c_str());
             }
@@ -321,7 +322,7 @@ namespace tethrlink::sc
                     g_variant_builder_add(
                         &bare, "{sv}", "cursor-mode",
                         g_variant_new_uint32(static_cast<std::uint32_t>(req.cursor_mode)));
-                    std::println(stderr, "WARN  带 modes 调 RecordVirtual 被拒（{}），退回协商路径",
+                    tethrlink::println_stderr( "WARN  带 modes 调 RecordVirtual 被拒（{}），退回协商路径",
                                  err.message.c_str());
                     auto r2 = dbus_util::call(bus, dbus_util::kScreenCastBus, session_path,
                                               dbus_util::kScreenCastSessionIface, "RecordVirtual",

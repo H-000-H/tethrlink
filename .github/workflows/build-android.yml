@@ -17,19 +17,19 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Setup JDK 17
+      - name: Setup JDK 21
         uses: actions/setup-java@v5
         with:
           distribution: 'temurin'
-          java-version: '17'
+          java-version: '21'
 
-      - name: Install Android SDK components (API 35, CMake 3.22.1, NDK)
+      - name: Install Android SDK components (API 36, Build Tools 37.0.0, CMake 3.22.1, NDK)
         run: |
           SDK_ROOT="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
           SDKMGR="$(command -v sdkmanager || ls "$SDK_ROOT"/cmdline-tools/*/bin/sdkmanager | sort -V | tail -n 1)"
           echo "Using sdkmanager: $SDKMGR (SDK_ROOT=$SDK_ROOT)"
           yes | "$SDKMGR" --licenses >/dev/null || true
-          "$SDKMGR" "platforms;android-35" "build-tools;35.0.0" "cmake;3.22.1" "ndk;26.1.10909125"
+          "$SDKMGR" "platforms;android-36" "build-tools;37.0.0" "cmake;3.22.1" "ndk;26.1.10909125"
 
       - name: Setup Gradle cache
         uses: gradle/actions/setup-gradle@v4

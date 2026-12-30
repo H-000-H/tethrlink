@@ -83,7 +83,10 @@ namespace tethrlink::app
         }
         ctl.set_deferred_notice(std::move(notice));
 
-        return ctl.run();
+        const int rc = ctl.run();
+        // ctl 在 backend 之后声明，栈退出会先析构 ctl；先摘掉回调，避免 ~backend() 收尾打日志用到死引用。
+        backend.set_log_sink({});
+        return rc;
     }
 
 }  // namespace tethrlink::app

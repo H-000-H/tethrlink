@@ -12,6 +12,7 @@
 #include <print>
 
 #include "platform/linux/click_feedback.hh"
+#include "core/safe_print.hh"
 
 namespace tethrlink::rd
 {
@@ -40,7 +41,7 @@ namespace tethrlink::rd
             if (rect.w > 0.0 && rect.h > 0.0)
             {
                 out[mid] = rect;
-                std::println(stderr, "INFO  EI region mapping-id={} 逻辑矩形 ({}, {}) {}x{}", mid,
+                tethrlink::println_stderr( "INFO  EI region mapping-id={} 逻辑矩形 ({}, {}) {}x{}", mid,
                              rect.x, rect.y, rect.w, rect.h);
             }
         }
@@ -214,7 +215,7 @@ namespace tethrlink::rd
             const auto ev_type = ei_event_get_type(ev);
             switch (ev_type)
             {
-            case EI_EVENT_CONNECT: std::println(stderr, "INFO  libei 已连接 Mutter EIS"); break;
+            case EI_EVENT_CONNECT: tethrlink::println_stderr( "INFO  libei 已连接 Mutter EIS"); break;
             case EI_EVENT_SEAT_ADDED:
                 if (ei_seat_ == nullptr)
                 {
@@ -224,7 +225,7 @@ namespace tethrlink::rd
                     const bool has_btn = ei_seat_has_capability(ei_seat_, EI_DEVICE_CAP_BUTTON);
                     const bool has_scr = ei_seat_has_capability(ei_seat_, EI_DEVICE_CAP_SCROLL);
                     const bool has_tch = ei_seat_has_capability(ei_seat_, EI_DEVICE_CAP_TOUCH);
-                    std::println(stderr, "INFO  libei seat 能力：abs={} btn={} scroll={} touch={}",
+                    tethrlink::println_stderr( "INFO  libei seat 能力：abs={} btn={} scroll={} touch={}",
                                  has_abs, has_btn, has_scr, has_tch);
                     // 默认开启 libei 原生多点触控（直连 Mutter EIS Unix socket，零 dbus-daemon
                     // 中转并支持原子 ei_device_frame，对齐 Windows InjectTouchInput 流畅度）；
@@ -277,6 +278,9 @@ namespace tethrlink::rd
                         ei_touch_paused_ = false;
                         ei_collect_regions(dev, ei_touch_regions_);
                         refresh_cached_regions_locked();
+                        tethrlink::println_stderr(
+                            "INFO  libei touch 设备已添加（region={}，等待 RESUMED 后才注入触控）",
+                            ei_touch_regions_.size());
                     }
                 }
                 break;
@@ -290,7 +294,7 @@ namespace tethrlink::rd
                         release_all_touches_locked();
                         ei_touch_paused_ = true;
                         ei_touch_emulating_ = false;
-                        std::println(stderr, "WARN  libei touch 设备被合成器暂停");
+                        tethrlink::println_stderr( "WARN  libei touch 设备被合成器暂停");
                     }
                 }
                 break;
@@ -314,6 +318,9 @@ namespace tethrlink::rd
                         ei_touch_emulating_ = true;
                         ei_collect_regions(dev, ei_touch_regions_);
                         refresh_cached_regions_locked();
+                        tethrlink::println_stderr(
+                            "INFO  libei touch 设备已恢复（region={}，触控可用）",
+                            ei_touch_regions_.size());
                     }
                 }
                 break;
@@ -344,11 +351,13 @@ namespace tethrlink::rd
                         ei_touch_paused_ = false;
                         ei_touch_regions_.clear();
                         refresh_cached_regions_locked();
+                        tethrlink::println_stderr(
+                            "WARN  libei touch 设备被移除（后续触控将回退 D-Bus，直到重新 RESUMED）");
                     }
                 }
                 break;
             case EI_EVENT_DISCONNECT:
-                std::println(stderr, "WARN  libei 收到 EI_EVENT_DISCONNECT");
+                tethrlink::println_stderr( "WARN  libei 收到 EI_EVENT_DISCONNECT");
                 ei_eis_mode_ = false;
                 break;
             default: break;
@@ -370,7 +379,7 @@ namespace tethrlink::rd
                 "(v)");
             if (!p.is_ok())
             {
-                std::println(stderr, "WARN  读取 stream Parameters 失败：{}", p.error().message);
+                tethrlink::println_stderr( "WARN  读取 stream Parameters 失败：{}", p.error().message);
             }
             else
             {
@@ -398,7 +407,7 @@ namespace tethrlink::rd
             dbus_util::kDefaultTimeoutMs, nullptr, &fd_list, nullptr, &gerr);
         if (reply == nullptr)
         {
-            std::println(stderr, "WARN  RemoteDesktop.ConnectToEIS 失败：{}",
+            tethrlink::println_stderr( "WARN  RemoteDesktop.ConnectToEIS 失败：{}",
                          gerr != nullptr ? gerr->message : "?");
             if (gerr != nullptr)
                 g_error_free(gerr);
@@ -414,7 +423,7 @@ namespace tethrlink::rd
             g_object_unref(fd_list);
         if (fd < 0)
         {
-            std::println(stderr, "WARN  ConnectToEIS 返回无效 fd handle={}", handle);
+            tethrlink::println_stderr( "WARN  ConnectToEIS 返回无效 fd handle={}", handle);
             return false;
         }
 
@@ -422,7 +431,7 @@ namespace tethrlink::rd
         if (::pipe2(wake, O_NONBLOCK | O_CLOEXEC) != 0)
         {
             ::close(fd);
-            std::println(stderr, "WARN  EI 唤醒 pipe 创建失败：errno={}", errno);
+            tethrlink::println_stderr( "WARN  EI 唤醒 pipe 创建失败：errno={}", errno);
             return false;
         }
         const int tfd = ::timerfd_create(CLOCK_MONOTONIC, TFD_NONBLOCK | TFD_CLOEXEC);
@@ -438,13 +447,13 @@ namespace tethrlink::rd
                 ei_log_set_handler(ei_, [](struct ei *, enum ei_log_priority prio,
                                            const char *message, struct ei_log_context *) {
                     const char *lvl = (prio >= EI_LOG_PRIORITY_ERROR) ? "ERROR" : "WARN ";
-                    std::println(stderr, "{} libei: {}", lvl, message != nullptr ? message : "");
+                    tethrlink::println_stderr( "{} libei: {}", lvl, message != nullptr ? message : "");
                 });
                 ei_configure_name(ei_, "tethrlink");
             }
             if (ei_ == nullptr || ei_setup_backend_fd(ei_, fd) != 0)
             {
-                std::println(stderr, "WARN  ei_setup_backend_fd 失败");
+                tethrlink::println_stderr( "WARN  ei_setup_backend_fd 失败");
                 if (ei_ != nullptr)
                 {
                     ei_unref(ei_);
@@ -537,7 +546,7 @@ namespace tethrlink::rd
             const bool touch_ready =
                 ei_touch_ != nullptr && ei_touch_emulating_
                 && (ei_touch_regions_.count(mapping_id_) > 0 || ei_regions_.count(mapping_id_) > 0);
-            std::println(stderr,
+            tethrlink::println_stderr(
                          "INFO  libei "
                          "通道初始化：pointer就绪={}，scroll就绪={}，touch就绪={}，mapping-id={}"
                          "，region数={}/{}",

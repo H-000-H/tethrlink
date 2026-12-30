@@ -32,6 +32,8 @@ class PeerCoordinate(
     val udpInput: Boolean = false,
     /** 服务端是否支持 SipHash-2-4 快速分片校验（`fmac=1`，跳过对 GCM 密文的二次 SHA-256）。 */
     val fastMac: Boolean = false,
+    /** 服务端主机平台（caps `os=linux` / `os=win`）；老服务端未下发时为 null。 */
+    val hostOs: String? = null,
 ) {
     val hasExternal: Boolean get() = !externalIp.isNullOrBlank() && externalPort > 0
 
@@ -95,6 +97,7 @@ class PeerCoordinate(
                         extraExternals = extras,
                         udpInput = capItems.any { it == "uinput=1" },
                         fastMac = capItems.any { it == "fmac=1" },
+                        hostOs = capItems.firstOrNull { it.startsWith("os=") }?.substring(3),
                     )
                 } else {
                     PeerCoordinate(
@@ -143,6 +146,10 @@ object NetScope {
             // 构建。真走到这里说明数据不对，保守判 false。
             return false
         }
+        // CGNAT / Tailscale 100.64.0.0/10 属于 VPN 覆盖网，不能按 /16 前缀误当物理同网段直连。
+        val tb = addr.address
+        if (tb.size == 4 && (tb[0].toInt() and 0xFF) == 100 && (tb[1].toInt() and 0xFF) in 64..127)
+            return false
         val target = addr.address
         return try {
             val ifaces = NetworkInterface.getNetworkInterfaces() ?: return false
@@ -153,6 +160,8 @@ object NetScope {
                 if (name.startsWith("docker") || name.startsWith("br-") ||
                     name.startsWith("veth") || name.startsWith("virbr")
                 ) continue
+                // VPN 隧道接口（tun/tap/utun/wg/zt/et 等）不算物理局域网，避免把对端 VPN IP 混进 rank 0。
+                if (com.tethrlink.isVpnOverlayInterfaceName(name)) continue
                 for (ia in iface.interfaceAddresses) {
                     val ip = ia.address
                     if (ip !is Inet4Address) continue

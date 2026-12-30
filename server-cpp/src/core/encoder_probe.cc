@@ -6,11 +6,14 @@
 #include <unistd.h>
 
 #include <cerrno>
+#include <chrono>
+#include <csignal>
 #include <cstdio>
 #include <iostream>
 #include <map>
 #include <mutex>
 #include <print>
+#include <thread>
 #include <vector>
 
 extern char **environ;
@@ -32,7 +35,7 @@ namespace tethrlink::probe
  * 停在"客户端指定编码"之后再无下文（实测复现过）。posix_spawnp 由 libc
  * 用 spawn/CLONE_VFORK 实现，文件重定向走 file_actions，全程不碰 stdio。
  */
-        auto run_quiet(const std::vector<std::string> &argv) -> bool
+        auto run_quiet(const std::vector<std::string> &argv, int timeout_s = 6) -> bool
         {
             if (argv.empty() || argv[0].empty())
                 return false;
@@ -54,14 +57,72 @@ namespace tethrlink::probe
             if (rc != 0)
                 return false;  // spawn 失败按"不可用"处理，失败方向朝保守
 
+            // 有界等待：GPU 编码器/驱动卡死时子进程可能永不退出，这里绝不能让
+            // 握手线程或设置界面无限等待（曾出现 svtav1enc 永久阻塞）。
+            const auto deadline =
+                std::chrono::steady_clock::now() + std::chrono::seconds(timeout_s);
             int status = 0;
-            while (::waitpid(pid, &status, 0) < 0)
+            for (;;)
             {
-                // 被信号打断就重试。其它错误没法恢复，直接当失败。
-                if (errno != EINTR)
+                const pid_t r = ::waitpid(pid, &status, WNOHANG);
+                if (r == pid)
+                    break;
+                if (r < 0 && errno != EINTR)
                     return false;
+                if (r == 0 && std::chrono::steady_clock::now() >= deadline)
+                {
+                    ::kill(pid, SIGKILL);
+                    (void)::waitpid(pid, &status, 0);
+                    return false;
+                }
+                std::this_thread::sleep_for(std::chrono::milliseconds(10));
             }
             return WIFEXITED(status) && WEXITSTATUS(status) == 0;
+        }
+
+        /** 同一元素验证结果（含失败）在进程内只算一次。 */
+        template <typename Fn>
+        auto cached_check(const std::string &key, Fn &&fn) -> bool
+        {
+            static std::mutex mu;
+            static std::map<std::string, bool> cache;
+            {
+                std::lock_guard<std::mutex> lock(mu);
+                if (const auto it = cache.find(key); it != cache.end())
+                    return it->second;
+            }
+            const bool ok = fn();
+            std::lock_guard<std::mutex> lock(mu);
+            cache[key] = ok;
+            return ok;
+        }
+
+        /** VA-API HEVC 实跑验证：只用 gst-inspect 存在不够，属性/驱动不兼容时
+         *  管线会建不出来（画面全黑）或 GPU 挂起。 */
+        auto va_h265_runs() -> bool
+        {
+            return cached_check("va_h265_runs", [] {
+                return run_quiet({"gst-launch-1.0", "-q",
+                                  "videotestsrc", "num-buffers=2", "!",
+                                  "video/x-raw,format=NV12,width=320,height=240,framerate=30/1",
+                                  "!", "vah265enc", "bitrate=2000", "key-int-max=30",
+                                  "rate-control=cbr", "target-usage=7", "!", "h265parse",
+                                  "!", "fakesink", "sync=false"},
+                                   8);
+            });
+        }
+
+        /** VA-API JPEG 实跑验证，失败时回退软件 jpegenc。 */
+        auto va_jpeg_runs() -> bool
+        {
+            return cached_check("va_jpeg_runs", [] {
+                return run_quiet({"gst-launch-1.0", "-q",
+                                  "videotestsrc", "num-buffers=2", "!",
+                                  "video/x-raw,format=NV12,width=320,height=240,framerate=30/1",
+                                  "!", "vajpegenc", "quality=80", "!", "fakesink",
+                                  "sync=false"},
+                                   8);
+            });
         }
 
         /**
@@ -102,9 +163,13 @@ namespace tethrlink::probe
         {
             if (!element_available(el))
                 continue;
-            // VA-API 的额外条件：必须真有渲染节点。
-            if (std::string(el).starts_with("vah") && !render_node_present())
-                continue;
+            // VA-API 的额外条件：必须真有渲染节点，并且实跑 2 帧验证通过
+            // （属性/驱动不兼容时只查元素存在会把会话带进黑屏/GPU 卡死）。
+            if (std::string(el).starts_with("vah"))
+            {
+                if (!render_node_present() || !va_h265_runs())
+                    continue;
+            }
             return std::string(el);
         }
         return std::nullopt;
@@ -127,8 +192,8 @@ namespace tethrlink::probe
         {
             if (!element_available(el))
                 continue;
-            // VA-API 的额外条件：必须真有渲染节点。
-            if (std::string(el).starts_with("va") && !render_node_present())
+            // VA-API 的额外条件：必须真有渲染节点并实跑验证通过。
+            if (std::string(el).starts_with("va") && (!render_node_present() || !va_jpeg_runs()))
                 continue;
             return std::string(el);
         }
@@ -143,14 +208,13 @@ namespace tethrlink::probe
     auto av1_encoder_element() -> std::optional<std::string>
     {
         /**
-     * AV1 编码器：nvav1enc（RTX 40 系起有 NVENC AV1）优先，svtav1enc 兜底
-     * （SVT-AV1 是软件编码器，CPU 占用高，只当没有硬编时的退路）。
+     * AV1 编码器：只允许 nvav1enc（RTX 40 系起有 NVENC AV1）。
      *
-     * 为什么值得接：同画质下 AV1 码率比 HEVC 低 ~25~35%（实测），正好对
-     * 「上限受网络波动」的链路最友好；平板有 c2.mtk.av1.decoder.lowlatency
-     * 硬解，不占 CPU。
+     * 不再把 svtav1enc 作为兜底：实测 svtav1enc 4.3 在本机低延迟实时参数下
+     * 首帧就卡死在 svt_av1_enc_get_packet（画面全黑），收尾 set_state(NULL)
+     * 又被它阻塞导致会话锁永久占用。宁可回退 H.264，也不接这条故障路径。
      */
-        static constexpr const char *kCandidates[] = {"nvav1enc", "svtav1enc"};
+        static constexpr const char *kCandidates[] = {"nvav1enc"};
 
         for (const char *el : kCandidates)
         {

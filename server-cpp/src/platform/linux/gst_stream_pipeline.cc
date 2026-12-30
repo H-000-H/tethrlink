@@ -121,6 +121,7 @@ namespace tethrlink::stream
             bool zero_copy = false;
             std::string encoder;
             std::string pixfmt = "nv12";
+            std::uint8_t notice_mask = 0;
         };
 
         [[nodiscard]] auto should_use_gl_to_cuda(const PipelineOptions &opt) -> bool
@@ -239,14 +240,23 @@ namespace tethrlink::stream
 
             const std::string hevc_profile =
                 use_p010 ? "main-10" : (use_y444 ? "main-444" : "main");
+            const bool openh264 = !hevc && enc.find("openh264enc") != std::string::npos;
             const std::string h264_profile = use_y444 ? "high-4:4:4" : "high";
-            return head + " ! " + enc
+            // 软编 x264enc / openh264enc 只收 I420，不接受上游的 NV12，需显式转格式。
+            const std::string h264_pre =
+                (!hevc && (openh264 || enc.find("x264enc") != std::string::npos)) ?
+                    " ! videoconvert ! video/x-raw,format=I420" :
+                    "";
+            // openh264enc 只输出 constrained-baseline，caps 里钉 profile=high
+            // 会让 h264parse 协商失败（报错落到源端就是 pipewiresrc not-negotiated）。
+            const std::string h264_caps =
+                std::string(" ! video/x-h264,stream-format=byte-stream,alignment=au")
+                + (openh264 ? "" : ",profile=" + h264_profile);
+            return head + h264_pre + " ! " + enc
                  + (hevc ? " ! h265parse config-interval=-1"
                            " ! video/x-h265,stream-format=byte-stream,alignment=au,profile="
                                + hevc_profile :
-                           " ! h264parse config-interval=-1"
-                           " ! video/x-h264,stream-format=byte-stream,alignment=au,profile="
-                               + h264_profile)
+                           " ! h264parse config-interval=-1" + h264_caps)
                  + " ! appsink name=sink emit-signals=true max-buffers=1 drop=false sync=false";
         }
 
@@ -1346,6 +1356,14 @@ namespace tethrlink::stream
         bool init_done = false;
         std::string init_error;
 
+        // 收尾有界 join：runner_thread 退出时置 runner_done 并唤醒 stop()。
+        // 若编码器元素卡在 GStreamer 内部（曾出现 svtav1enc get_packet 永久阻塞，
+        // 导致 set_state(NULL) 死等），stop() 超时后 detach 管线线程，
+        // 保证会话收尾有界、会话锁必被释放。
+        std::mutex runner_mu;
+        std::condition_variable runner_cv;
+        bool runner_done = false;
+
         Impl(PipelineOptions o, const crypto::SessionKeys &keys, net::RudpTunnel *tunnel,
              int tcp_dup)
             : opt(std::move(o)),
@@ -1663,6 +1681,18 @@ namespace tethrlink::stream
 
         void run_pipeline(bool has_tunnel)
         {
+            struct RunnerDoneGuard
+            {
+                Impl *self;
+                ~RunnerDoneGuard()
+                {
+                    {
+                        std::lock_guard<std::mutex> lock(self->runner_mu);
+                        self->runner_done = true;
+                    }
+                    self->runner_cv.notify_all();
+                }
+            } runner_done_guard{this};
             ensure_gst_initialized();
 
             GMainContext *ctx = g_main_context_new();
@@ -1739,7 +1769,7 @@ namespace tethrlink::stream
                         GstElementFactory *fac = gst_element_get_factory(el);
                         const gchar *klass =
                             fac != nullptr ? gst_element_factory_get_klass(fac) : nullptr;
-                        const gchar *name = gst_element_get_name(el);
+                        gchar *name = gst_element_get_name(el);  // 需调用方 g_free
                         const bool is_encoder =
                             (klass != nullptr && std::strstr(klass, "Encoder") != nullptr)
                             || (name != nullptr
@@ -1770,6 +1800,7 @@ namespace tethrlink::stream
                                                         name != nullptr ? name : "?",
                                                         klass != nullptr ? klass : "?"));
                         }
+                        g_free(name);
                     }
                     g_value_unset(&item);
                     if (found)
@@ -1837,6 +1868,8 @@ namespace tethrlink::stream
                                          opt.encoder.empty() ? "x264enc" : opt.encoder));
             events.push_log(std::format("视频管线已启动 ({}fps, {}x{}{})", opt.fps, opt.width,
                                         opt.height, mixer_tag(opt)));
+            if (opt.notice_mask != 0)
+                sender.write_control(proto::kControlSubtypeNotice, opt.notice_mask);
 
             // 仅 TCP 直连模式启对端挂断看门狗；UDP 模式由 RudpTunnel 负责对端保活与断线感知。
             if (!has_tunnel && sender.tcp_fd() >= 0)
@@ -1905,13 +1938,42 @@ namespace tethrlink::stream
                 (void)::write(wd_wake_fd, &one, sizeof(one));
             }
             quit_loop();
-            if (runner_thread.joinable())
-                runner_thread.join();
+            // 先关闭事件队列：即使管线线程卡在 GStreamer 内部，统计线程也能立刻退出。
             events.close();
+            {
+                std::unique_lock<std::mutex> lock(runner_mu);
+                if (runner_thread.joinable())
+                {
+                    if (runner_thread.get_id() == std::this_thread::get_id())
+                    {
+                        // 泄漏兜底路径下由管线线程自己析构 Impl，不能 join 自己。
+                        runner_thread.detach();
+                    }
+                    else
+                    {
+                        // 2s 上限：正常管线收尾只需几十~几百毫秒；同时保证
+                        // 整条会话收尾落在 ServerCore 驱逐等待窗口（3.5s）内。
+                        const bool done = runner_cv.wait_for(
+                            lock, std::chrono::seconds(2), [this] { return runner_done; });
+                        if (done)
+                        {
+                            std::thread t = std::move(runner_thread);
+                            lock.unlock();
+                            t.join();
+                        }
+                        else
+                        {
+                            // 线程卡死在 GStreamer 内部：放弃 join（Impl 由线程 lambda 的
+                            // shared_ptr 保活），绝不让会话锁被永久占用。
+                            runner_thread.detach();
+                        }
+                    }
+                }
+            }
         }
     };
 
-    GstStreamPipeline::GstStreamPipeline(std::unique_ptr<Impl> impl) noexcept
+    GstStreamPipeline::GstStreamPipeline(std::shared_ptr<Impl> impl) noexcept
         : impl_(std::move(impl))
     {
     }
@@ -1947,6 +2009,7 @@ namespace tethrlink::stream
         opt.mirror = spec.mirror;
         opt.encoder = spec.encoder_fragment;
         opt.pixfmt = spec.pixel_format.empty() ? "nv12" : spec.pixel_format;
+        opt.notice_mask = spec.notice_mask;
 
         if (const char *comp = std::getenv("TETHRLINK_COMPOSITOR");
             comp != nullptr && std::strcmp(comp, "0") == 0)
@@ -1964,10 +2027,13 @@ namespace tethrlink::stream
             opt.zero_copy = true;
         }
 
-        auto impl = std::make_unique<Impl>(std::move(opt), spec.keys, spec.udp_tunnel, tcp_dup);
+        auto impl = std::make_shared<Impl>(std::move(opt), spec.keys, spec.udp_tunnel, tcp_dup);
         const bool has_tunnel = (spec.udp_tunnel != nullptr);
-        impl->runner_thread =
-            std::thread([p = impl.get(), has_tunnel] { p->run_pipeline(has_tunnel); });
+        {
+            std::lock_guard<std::mutex> lock(impl->runner_mu);
+            impl->runner_thread =
+                std::thread([p = impl, has_tunnel] { p->run_pipeline(has_tunnel); });
+        }
 
         {
             std::unique_lock<std::mutex> lock(impl->init_mu);

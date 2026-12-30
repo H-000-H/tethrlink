@@ -312,8 +312,13 @@ namespace tethrlink::display
         std::string out = "端口 " + std::to_string(port_) + " 已被占用";
         if (!holder_.empty())
             out += "（" + holder_ + "）";
-        out += "，请先结束上一个 TethrLink 实例"
-               "（pkill -f tethrlink-server）";
+        // 真正占端口的往往不是界面（tethrlink-server），而是它拉起的后端
+        // `tethrlink-core control`：只提示杀界面会让人 pkill 完仍然起不来。
+        out += "，请先结束上一个 TethrLink 实例";
+        if (holder_.find("tethrlink-core") != std::string::npos)
+            out += "（pkill -f tethrlink-core）";
+        else
+            out += "（pkill -f tethrlink-server）";
         return out;
     }
 

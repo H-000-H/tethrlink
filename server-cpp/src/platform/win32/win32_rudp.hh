@@ -19,6 +19,7 @@
 #include <memory>
 #include <mutex>
 #include <span>
+#include <string>
 #include <thread>
 #include <vector>
 
@@ -62,6 +63,8 @@ namespace tethrlink::win32
 
         /** 注册/注销带内 UDP 实时输入回调（`kTypeInput = 9`，含 `extra` 权威状态位图）。 */
         void set_on_input(std::function<void(std::span<const std::uint8_t>, std::uint16_t)> cb);
+        /** 可选日志回调：用于报告对端映射迁移与 TCP 回退（由服务端转发到 GUI 日志）。 */
+        void set_on_log(std::function<void(const std::string &)> cb);
 
         [[nodiscard]] auto push_framed(std::span<const std::uint8_t> framed) -> bool;
         [[nodiscard]] auto push_control(std::uint8_t subtype, std::uint8_t value) -> bool;
@@ -70,6 +73,8 @@ namespace tethrlink::win32
         {
             return stop_.load(std::memory_order_acquire);
         }
+        /** 服务端检测到持续高丢包/高延迟时主动触发无损 TCP 回退（幂等）。 */
+        void request_tcp_fallback() noexcept { trigger_fallback(); }
         [[nodiscard]] auto fallback_active() const noexcept -> bool
         {
             return fallback_.load(std::memory_order_acquire);
@@ -79,6 +84,11 @@ namespace tethrlink::win32
     private:
         [[nodiscard]] auto send_frame(std::span<const std::uint8_t> payload) -> bool;
         [[nodiscard]] auto send_raw(std::span<const std::uint8_t> packet) -> bool;
+        [[nodiscard]] auto send_raw_to(std::span<const std::uint8_t> packet,
+                                      const sockaddr_in &dst) -> bool;
+        [[nodiscard]] auto current_peer() const noexcept -> sockaddr_in;
+        void migrate_peer(const sockaddr_in &src);
+        void log_line(const std::string &msg);
         void handle_nack(const net::RudpPacket &pkt);
         void recv_loop();
         void heartbeat_loop();
@@ -98,6 +108,9 @@ namespace tethrlink::win32
         };
 
         SOCKET udp_sock_ = INVALID_SOCKET;
+        mutable std::mutex peer_mu_;
+        std::mutex log_mu_;
+        std::function<void(const std::string &)> on_log_;
         sockaddr_in peer_{};
         SOCKET tcp_sock_ = INVALID_SOCKET;
         net::RudpCodec codec_;

@@ -22,6 +22,16 @@ project(tethrlink-server LANGUAGES CXX)
 set(CMAKE_CXX_STANDARD 23)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_AUTOMOC ON)
+# 版本号：优先命令行传入（发布流水线按 tag 注入），否则读仓库根目录 VERSION。
+if(NOT DEFINED TETHRLINK_VERSION)
+    file(STRINGS "${CMAKE_CURRENT_SOURCE_DIR}/../VERSION" _tl_ver LIMIT_COUNT 1)
+    string(STRIP "${_tl_ver}" TETHRLINK_VERSION)
+    if(TETHRLINK_VERSION STREQUAL "")
+        set(TETHRLINK_VERSION "0.0.0")
+    endif()
+endif()
+
+set(CMAKE_AUTORCC ON)
 set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
 
 # 公共 Qt 组件（RotatingFile 日志等）
@@ -45,6 +55,28 @@ else()
     set(TL_GUI_FLAG)
 endif()
 
+# Windows exe 资源图标使用，保证 Windows 构建也带图标。
+set(TL_ICON_RESOURCES ${CMAKE_CURRENT_SOURCE_DIR}/packaging/tethrlink-server.qrc)
+if(WIN32)
+    enable_language(RC)
+    set(TETHRLINK_ICON_ICO "${CMAKE_CURRENT_SOURCE_DIR}/packaging/tethrlink-server.ico")
+    # 资源里的版本号：Windows 自升级后由 PowerShell 读取 ProductVersion 校验。
+    string(REPLACE "." ";" _tl_vparts "${TETHRLINK_VERSION}")
+    list(LENGTH _tl_vparts _tl_vlen)
+    while(_tl_vlen LESS 4)
+        list(APPEND _tl_vparts "0")
+        list(LENGTH _tl_vparts _tl_vlen)
+    endwhile()
+    list(GET _tl_vparts 0 _tl_va)
+    list(GET _tl_vparts 1 _tl_vb)
+    list(GET _tl_vparts 2 _tl_vc)
+    list(GET _tl_vparts 3 _tl_vd)
+    set(TETHRLINK_FILEVERSION "${_tl_va},${_tl_vb},${_tl_vc},${_tl_vd}")
+    configure_file(packaging/tethrlink-server.rc.in
+                   ${CMAKE_CURRENT_BINARY_DIR}/tethrlink-server.rc @ONLY)
+    list(APPEND TL_ICON_RESOURCES ${CMAKE_CURRENT_BINARY_DIR}/tethrlink-server.rc)
+endif()
+
 add_executable(tethrlink-server ${TL_GUI_FLAG}
     src/main.cc
     src/mainwindow.cc
@@ -62,6 +94,9 @@ add_executable(tethrlink-server ${TL_GUI_FLAG}
     src/ui/server_theme.hh
     src/ui/server_widgets.cc
     src/ui/server_widgets.hh
+    src/updater.cc
+    src/updater.hh
+    ${TL_ICON_RESOURCES}
 )
 
 target_include_directories(tethrlink-server PRIVATE
@@ -79,6 +114,7 @@ if (QRENCODE_FOUND)
 else()
     message(STATUS "使用项目内 ISO 18004 QR Code 编码器（无需 libqrencode）")
 endif()
+target_compile_definitions(tethrlink-server PRIVATE TETHRLINK_VERSION="${TETHRLINK_VERSION}")
 
 # ── 安装 ────────────────────────────────────────────────────────────────────
 # desktop 文件里的 Exec 是裸名字 `tethrlink-server`，所以必须落在 bin 下。

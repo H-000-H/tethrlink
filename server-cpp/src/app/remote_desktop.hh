@@ -217,6 +217,10 @@ namespace tethrlink::rd
 
         // 同样需要兜底的键盘：键是按下去的，断线时没人替它发 release。
         std::unordered_set<std::uint16_t> held_keys_;
+        // 区分物理按住的修饰键（独立 HID usage 0xE0~0xE7）与 key_hid modifiers 参数临时按下的修饰键，
+        // 防止普通字母抬起时把仍按着的物理 Shift/Ctrl 一并释放。
+        std::uint8_t phys_mod_bits_ = 0;
+        std::uint8_t auto_mod_bits_ = 0;
 
         // 分区滚动累积器。不足一格的部分必须留着。
         float accum_x_ = 0.0F;

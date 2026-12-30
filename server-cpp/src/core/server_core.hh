@@ -11,6 +11,7 @@
 #include <string>
 #include <string_view>
 #include <thread>
+#include <vector>
 
 #include "core/audio_mute.hh"
 #include "core/config.hh"
@@ -92,6 +93,11 @@ namespace tethrlink::core
         // 配置 H.265 但本机没有 HEVC 编码器时，应答仍报 H.265，客户端按 HEVC
         // 去解 H.264 流，全黑。
         proto::CodecPref effective_codec = proto::CodecPref::H264;
+        // 客户端声明接受 kControlSubtypeNotice 提醒（TLX1 flags bit5）。
+        // 老客户端没这一位：绝不向它发 subtype=4，否则会被当成会话结束。
+        bool client_wants_notice = false;
+        // 需要推给客户端（Android）的编码器提醒掩码（proto::kNotice*）。
+        std::uint8_t notice_mask = 0;
     };
 
     /**
@@ -313,9 +319,15 @@ namespace tethrlink::core
 
         // 活跃会话线程计数 + 条件变量：stop() 关闭监听后等待会话收尾归零，
         // 保证 Mutter ScreenCast/RemoteDesktop 与进程内视频管线干净拆除、不留幻影屏。
+        std::mutex stop_mu_;
         std::mutex sessions_mutex_;
         std::condition_variable sessions_cv_;
         int active_sessions_ = 0;
+        // 跟踪所有已创建的会话线程与未关闭的客户端 fd：stop() 必须 join 干净，
+        // 不能留下 detach 游离线程在 ServerCore 析构后继续访问成员。
+        std::vector<std::thread> client_threads_;
+        std::vector<int> client_fds_;
+        void close_client_fd(int fd) noexcept;
 
         // 会话锁。用 mutex + 手写 owner 而不是 try_lock：需要记录"谁持有"
         // 和"何时开始收尾"，才能区分"有活人在用"和"上一会话卡死了"。

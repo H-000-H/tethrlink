@@ -21,6 +21,7 @@
 #include "net/clipboard_server.hh"
 #endif
 #include "net/speedtest_server.hh"
+#include "core/safe_print.hh"
 
 extern char **environ;
 
@@ -182,7 +183,7 @@ namespace tethrlink::app
         {
             // 绑不上就报错退出，由调用方决定是否忽略。错误文本里已经带了
             // 占用者的 pid 与命令行，直接打出来即可。
-            std::println(stderr, "剪贴板端口 {} 监听失败: {}", port, started.error().message);
+            tethrlink::println_stderr( "剪贴板端口 {} 监听失败: {}", port, started.error().message);
             return 1;
         }
         log_line("clipboard", "剪贴板通道已监听 " + std::to_string(port));
@@ -192,7 +193,7 @@ namespace tethrlink::app
         return 0;
 #else
         // 编译期关掉了。仍然给一个明确的答复，而不是让调用方以为"起了但没反应"。
-        std::println(stderr, "剪贴板未编译（TETHRLINK_ENABLE_CLIPBOARD=OFF）：端口 {} 未监听",
+        tethrlink::println_stderr( "剪贴板未编译（TETHRLINK_ENABLE_CLIPBOARD=OFF）：端口 {} 未监听",
                      port);
         return 2;
 #endif
@@ -215,7 +216,7 @@ namespace tethrlink::app
         const auto started = server.start();
         if (!started)
         {
-            std::println(stderr, "音频端口 {} 监听失败: {}", port, started.error().message);
+            tethrlink::println_stderr( "音频端口 {} 监听失败: {}", port, started.error().message);
             return 1;
         }
         log_line("audio", "音频通道已监听 " + std::to_string(port));
@@ -233,7 +234,7 @@ namespace tethrlink::app
         const auto started = server.start();
         if (!started)
         {
-            std::println(stderr, "测速端口 {} 监听失败（不影响投屏）: {}", port,
+            tethrlink::println_stderr( "测速端口 {} 监听失败（不影响投屏）: {}", port,
                          started.error().message);
             // 测速端点不可用不影响投屏。作为独立进程时用退出码 1 让启动器
             // 知道它没起来，但调用方可以忽略。

@@ -20,13 +20,22 @@ namespace tethrlink::net
  * 只用于发现本机 UDP 映射，不承载业务流量；优先放能双向入站的公网出口 STUN，
  * 以便多出口校园网环境下自动发现所有可用外网端点并建立跨出口 P2P 直连。
  */
-    inline constexpr std::array<std::pair<std::string_view, std::uint16_t>, 6> kStunServers{{
-        {"108.131.146.111", 3478},  // fwa.lifesizecloud.com（电信出口友好）
-        {"108.129.196.222", 3478},  // fwa.lifesizecloud.com（移动出口友好）
-        {"77.72.169.211", 3478},    // stun.easyvoip.com（移动出口备选）
-        {"stun.miwifi.com", 3478},  // 国内联通/通用
-        {"stun.chat.bilibili.com", 3478},
-        {"stun.nextcloud.com", 443},
+    // 节点分散到不同运营商/海外地址，覆盖校园网按目标分路由的多个出口。
+    // 同时保留 IP 字面量与域名：域名跟随 DNS 更新，字面量避免 DNS 异常时漏探测。
+    inline constexpr std::array<std::pair<std::string_view, std::uint16_t>, 13> kStunServers{{
+        {"106.12.251.193", 3478},        // B 站国内节点（约 50ms）
+        {"stun.chat.bilibili.com", 3478},// B 站域名（IP 变化可跟随 DNS）
+        {"77.72.169.211", 3478},         // stun.easyvoip.com
+        {"stun.linphone.org", 3478},
+        {"stun.voipzoom.com", 3478},
+        {"46.225.95.169", 443},          // stun.nextcloud.com
+        {"stun.cloudflare.com", 3478},
+        {"stun.hot-chilli.net", 3478},
+        {"stun.antisip.com", 3478},
+        {"stun.sipnet.net", 3478},
+        {"stun.miwifi.com", 3478},       // 国内联通/通用（偶有丢包）
+        {"108.131.146.111", 3478},       // 旧节点保留兜底，校园网路由恢复时自动生效
+        {"108.129.196.222", 3478},
     }};
 
     /**

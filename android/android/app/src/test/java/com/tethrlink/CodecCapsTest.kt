@@ -46,7 +46,7 @@ class CodecCapsTest {
         // [0..3]="TLX1", [4]=0x4F, [5]=payload[0] (caps), [8]=flags
         assertEquals(0x4F.toByte(), ext[4])
         assertEquals((0x01 or 0x02 or caps).toByte(), ext[5])
-        assertEquals(0x18.toByte(), ext[8]) // wantGcm(0x08) | wantFec(0x10)
+        assertEquals(0x38.toByte(), ext[8]) // wantGcm(0x08) | wantFec(0x10) | serverNotice(0x20)
     }
 
     @Test fun inputBatchPacksCompactMotionAndTouchChunks() {

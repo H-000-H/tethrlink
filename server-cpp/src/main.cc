@@ -14,6 +14,7 @@
 #include "app/probe_main.hh"
 #include "app/services.hh"
 #include "core/capture_encoder.hh"
+#include "core/safe_print.hh"
 
 namespace
 {
@@ -262,7 +263,7 @@ namespace
                 const long v = std::strtol(argv[i + 1], &end, 10);
                 if (end != argv[i + 1] && v > 0 && v <= 65535)
                     return static_cast<std::uint16_t>(v);
-                std::println(stderr, "端口不合法：{}（需要 1..65535）", argv[i + 1]);
+                tethrlink::println_stderr( "端口不合法：{}（需要 1..65535）", argv[i + 1]);
                 return 0;  // 0 当作"解析失败"，由调用方报错退出
             }
         }
@@ -294,6 +295,16 @@ namespace
 auto main(int argc, char **argv) -> int
 {
     namespace app = tethrlink::app;
+
+#ifndef TETHRLINK_VERSION
+#define TETHRLINK_VERSION "0.0.0"
+#endif
+    if (argc >= 2
+        && (std::strcmp(argv[1], "--version") == 0 || std::strcmp(argv[1], "-v") == 0))
+    {
+        std::println("TethrLink Core {}", TETHRLINK_VERSION);
+        return 0;
+    }
 
     if (argc <= 1)
         return run_dbus_probe();
@@ -352,7 +363,7 @@ auto main(int argc, char **argv) -> int
         return app::run_speedtest_service(port);
     }
 
-    std::println(stderr, "未知子命令：{}\n", cmd);
+    tethrlink::println_stderr( "未知子命令：{}\n", cmd);
     print_usage(argv[0]);
     return 64;
 }

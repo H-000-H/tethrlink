@@ -107,6 +107,7 @@ namespace tethrlink::core
 
     auto RefreshBoost::boost_on() -> bool
     {
+        std::lock_guard<std::mutex> lock(mu_);
         if (boosted_)
             return true;
         /** 每次调用都过一遍 enabled()，它负责检查 TETHRLINK_NO_ADB_REFRESH。 */
@@ -128,6 +129,7 @@ namespace tethrlink::core
      * 不依赖 boosted_：服务端可能在 boost 期间重启。
      * 永远以"当前实际值"为准。
      */
+        std::lock_guard<std::mutex> lock(mu_);
         if (!io_.enabled || !io_.enabled() || !io_.run || !io_.current)
         {
             boosted_ = false;

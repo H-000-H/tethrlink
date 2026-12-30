@@ -47,6 +47,27 @@ internal fun MainActivityV2.saveAddrFor(mode: String, host: String, port: Int) {
     prefs().edit().putString("manual_addr", "$host:$port").apply()
 }
 
+/**
+ * 清理历史测试写脏的模式地址槽位：Wi-Fi / SSH 槽里出现 Tailscale 100.64/10
+ * 地址且没有对应绑定设备时删除，避免切到该模式后设备编辑器预填/连接
+ * 误用组网地址（例如 Wi-Fi 槽残留 100.x）。
+ */
+internal fun MainActivityV2.sanitizeModeAddrs() {
+    val bound = com.tethrlink.input.DeviceRegistry.loadAll(this)
+    val edit = prefs().edit()
+    for (m in listOf("wifi", "ssh")) {
+        val raw = prefs().getString("addr_$m", null)?.trim().orEmpty()
+        if (raw.isEmpty()) continue
+        val host = raw.substringBefore(':').trim()
+        if (bound.any { it.mode == m && it.host.equals(host, ignoreCase = true) }) continue
+        val p = host.split('.')
+        val cgnat = p.size == 4 && p[0].toIntOrNull() == 100 &&
+            (p[1].toIntOrNull() ?: -1) in 64..127
+        if (cgnat) edit.remove("addr_$m")
+    }
+    edit.apply()
+}
+
 internal fun MainActivityV2.panelMaxRefresh(): Int = runCatching {
     if (android.os.Build.VERSION.SDK_INT >= 30) {
         display?.supportedModes?.maxOfOrNull { it.refreshRate }?.toInt() ?: 60

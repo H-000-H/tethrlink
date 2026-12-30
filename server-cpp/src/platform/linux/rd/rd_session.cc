@@ -5,6 +5,7 @@
 
 #include "platform/linux/click_feedback.hh"
 #include "platform/linux/rd/rd_internal.hh"
+#include "core/safe_print.hh"
 
 namespace tethrlink::rd
 {
@@ -133,7 +134,7 @@ namespace tethrlink::rd
             if (!logged_first_failure_)
             {
                 logged_first_failure_ = true;
-                std::println(stderr, "WARN  RemoteDesktop.{} 失败：{}（stream={}，{}x{}）",
+                tethrlink::println_stderr( "WARN  RemoteDesktop.{} 失败：{}（stream={}，{}x{}）",
                              std::string(method).c_str(), rc.error().message.c_str(),
                              stream_path_.c_str(), width_, height_);
             }
@@ -162,7 +163,7 @@ namespace tethrlink::rd
             if (!logged_first_async_failure_)
             {
                 logged_first_async_failure_ = true;
-                std::println(stderr, "WARN  RemoteDesktop.{} 异步调用失败（stream={}）",
+                tethrlink::println_stderr( "WARN  RemoteDesktop.{} 异步调用失败（stream={}）",
                              std::string(method).c_str(), stream_path_.c_str());
             }
         }
@@ -252,6 +253,8 @@ namespace tethrlink::rd
                          g_variant_new("(ub)", static_cast<std::uint32_t>(code), FALSE));
         }
         held_keys_.clear();
+        phys_mod_bits_ = 0;
+        auto_mod_bits_ = 0;
         has_pending_ = false;
     }
 

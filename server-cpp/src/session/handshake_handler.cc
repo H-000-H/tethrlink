@@ -379,6 +379,8 @@ namespace tethrlink::core
         info.client_draws_cursor = req_caps.has_value() && req_caps->draws_own_cursor();
 
         const auto flags = ext::parse_requested_flags(block.header, block.payload);
+        const bool wants_server_notice = (flags & proto::kFlagServerNotice) != 0;
+        info.client_wants_notice = wants_server_notice;
         const char *env_mode = std::getenv("TETHRLINK_MODE");
         info.mirror =
             (flags & 0x01) != 0 || (env_mode != nullptr && std::strcmp(env_mode, "mirror") == 0);
@@ -417,21 +419,36 @@ namespace tethrlink::core
         {
             proto::CodecPref want =
                 info.client_codec != proto::CodecPref::Auto ? info.client_codec : cfg.codec;
+            std::uint8_t notice = 0;
             if (want == proto::CodecPref::H265 && !probe::hevc_encoder_available())
             {
                 log("要 H.265 但本机没有 HEVC 编码器 → 本次用 H.264");
+                notice |= proto::kNoticeHevcMissing;
                 want = proto::CodecPref::H264;
             }
             if (want == proto::CodecPref::Jpeg && !probe::jpeg_encoder_available())
             {
                 log("要 JPEG 但本机没有 JPEG 编码器 → 本次用 H.264");
+                notice |= proto::kNoticeJpegMissing;
                 want = proto::CodecPref::H264;
             }
             if (want == proto::CodecPref::Av1 && !probe::av1_encoder_available())
             {
                 log("要 AV1 但本机没有 AV1 编码器 → 本次用 H.264");
+                notice |= proto::kNoticeAv1Missing;
                 want = proto::CodecPref::H264;
             }
+            // 启动时 settings 里选了本机缺的编码器，apply_settings 已把 cfg.codec
+            // 降级成 H.264 并记下原本要的是什么。客户端没指定编码（Auto）时也提醒它。
+            if (info.client_codec == proto::CodecPref::Auto && want == proto::CodecPref::H264)
+            {
+                if (cfg.codec_downgraded_from == proto::CodecPref::H265)
+                    notice |= proto::kNoticeHevcMissing;
+                else if (cfg.codec_downgraded_from == proto::CodecPref::Av1)
+                    notice |= proto::kNoticeAv1Missing;
+            }
+            if (wants_server_notice)
+                info.notice_mask = notice;
             info.effective_codec = want;
             info.codec_name = want == proto::CodecPref::H265 ? "H.265" :
                               want == proto::CodecPref::Av1  ? "AV1" :

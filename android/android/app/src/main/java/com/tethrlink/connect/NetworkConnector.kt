@@ -155,6 +155,14 @@ internal fun MainActivityV2.startStateLoop() {
         watchNetworkChanges()
         return
     }
+    // VPN 组网等非 USB 模式不应再跑 USB 状态轮询，否则平板插着线时会误
+    // 进入局域网广播发现，把 Tailscale 的 100.x 目标替换成 172.x 局域网 IP。
+    if (savedMode() != "usb") {
+        stateJob?.cancel()
+        stateJob = null
+        listenJob?.cancel()
+        return
+    }
     stateJob?.cancel()
     listenJob?.cancel()
     stateJob = ioScope.launch {
@@ -342,6 +350,26 @@ internal fun MainActivityV2.startDiscoveryListener(
 
                 if (ip != discoveredIp || port != discoveredPort) {
                     appendLog("Server found: $hostname ($ip)")
+                    // 扫描结果直接沉淀进已注册设备表（而不是独立的临时发现项）。
+                    val devMode = if (savedMode() == "usb" && UsbTether.isTetherIp(ip)) {
+                        "usb"
+                    } else {
+                        com.tethrlink.input.DeviceRegistry.inferModeFromHost(ip)
+                    }
+                    val saved = withContext(Dispatchers.Main) {
+                        val (list, dev) = com.tethrlink.input.DeviceRegistry.upsertDiscovered(
+                            this@startDiscoveryListener,
+                            name,
+                            ip,
+                            port,
+                            devMode,
+                            com.tethrlink.input.PairingStore.load(this@startDiscoveryListener),
+                        )
+                        registeredDevicesState.value = list
+                        if (activeDeviceIdState.value == null) activeDeviceIdState.value = dev.id
+                        dev
+                    }
+                    appendLog("已登记到已注册设备：${saved.name}（${devMode} ${saved.displayAddress()}）")
                 }
 
                 val seen = "$ip:$port"
@@ -436,19 +464,27 @@ internal fun MainActivityV2.startStreamingFromMode() {
         "tail" -> "VPN 组网"
         else -> "USB"
     }
+    // 优先吃当前激活且绑定同一模式的已注册设备，避免旧全局 addr_* 槽位
+    // 被之前的测试改脏（如 tail 槽位残留 172.x 局域网 IP）。
+    val boundDevice = registeredDevicesState.value.firstOrNull {
+        it.id == activeDeviceIdState.value && it.mode == mode &&
+            it.mode != "usb" && it.host.isNotBlank()
+    }
+    val boundAddr = boundDevice?.let { "${it.host}:${it.port}" }
+    val configuredAddr = boundAddr ?: addrFor(mode)
     val target: Pair<String, Int>? = when (mode) {
         "usb" ->
             discoveredIp?.let { it to discoveredPort }
-                ?: parseHostPort(addrFor(mode))
+                ?: parseHostPort(configuredAddr)
         "wifi" ->
             if (preferManualWifiAddr) {
-                parseHostPort(addrFor(mode))
+                parseHostPort(configuredAddr)
                     ?: discoveredIp?.let { it to discoveredPort }
             } else {
                 discoveredIp?.let { it to discoveredPort }
-                    ?: parseHostPort(addrFor(mode))
+                    ?: parseHostPort(configuredAddr)
             }
-        else -> parseHostPort(addrFor(mode))
+        else -> parseHostPort(configuredAddr)
     }
     if (target == null) {
         if (mode == "wifi") {

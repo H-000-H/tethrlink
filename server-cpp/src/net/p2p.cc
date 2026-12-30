@@ -324,13 +324,18 @@ namespace tethrlink::net
         if (sent_count == 0)
             return out;
 
-        const auto deadline =
+        const auto hard_deadline =
             std::chrono::steady_clock::now() + std::chrono::duration<double>(total_timeout_s);
         std::array<std::uint8_t, 2048> buf{};
         int received = 0;
+        // 收到首个响应后再等一个静默窗收集其他出口（不同节点 RTT 可差 150ms+），然后立刻返回：
+        // 失效节点不再拖满总超时，校园网出口变化时也能快速换用仍可达的探测节点。
+        constexpr auto kQuietWindow = std::chrono::milliseconds(280);
+        auto quiet_deadline = hard_deadline;
         while (received < sent_count)
         {
             const auto now = std::chrono::steady_clock::now();
+            const auto deadline = received > 0 ? std::min(hard_deadline, quiet_deadline) : hard_deadline;
             if (now >= deadline)
                 break;
             const auto rem_ms =
@@ -359,6 +364,7 @@ namespace tethrlink::net
             if (!parsed)
                 continue;
             ++received;
+            quiet_deadline = std::chrono::steady_clock::now() + kQuietWindow;
             if (std::find(out.begin(), out.end(), *parsed) == out.end())
                 out.push_back(*parsed);
         }
@@ -367,33 +373,48 @@ namespace tethrlink::net
 
     auto local_addresses() -> std::vector<Ipv4>
     {
-        // 走 getifaddrs，等价于 `ip -4 -o addr show scope global` 的口径：
-        // - 非 loopback；
-        // - IFF_UP 必须有（down 的接口地址不可用）；
-        // - link-local（169.254/16）不算（对端拿到也没用）。
-        // 但 100.64/10 **要保留**（Tailscale），见头文件长注释。
-        std::vector<Ipv4> out;
+        // 收集全部 scope global IPv4（保留 docker/br/100.x 等所有网卡地址供客户端逐个自适应尝试），
+        // 顺序按优先级排：0 = 物理/无线/有线/USB 网卡，1 = 其他非 CGNAT 网卡，2 = Tailscale/CGNAT 100.x。
+        struct Item
+        {
+            int prio;
+            Ipv4 addr;
+        };
+        std::vector<Item> items;
         struct ifaddrs *ifs = nullptr;
         if (::getifaddrs(&ifs) != 0 || ifs == nullptr)
-            return out;
+            return {};
         for (auto *p = ifs; p != nullptr; p = p->ifa_next)
         {
             if (p->ifa_addr == nullptr || p->ifa_addr->sa_family != AF_INET)
                 continue;
-            // down 的接口跳过。
             if ((p->ifa_flags & IFF_UP) == 0)
                 continue;
             const auto *sin = reinterpret_cast<const struct sockaddr_in *>(p->ifa_addr);
             const Ipv4 addr{ntohl(sin->sin_addr.s_addr)};
-            // scope global 的口径：排除 loopback 和 link-local。
-            // 注意**不**排除 CGNAT、**不**排除 RFC1918 —— docker 的 172.x
-            // 也在这份列表里，同网段直连时它是有效候选。
             if (addr.is_loopback() || addr.is_link_local() || addr.is_unspecified())
                 continue;
-            if (std::find(out.begin(), out.end(), addr) == out.end())
-                out.push_back(addr);
+            bool exists = std::any_of(items.begin(), items.end(),
+                                      [&](const Item &it) { return it.addr.value == addr.value; });
+            if (exists)
+                continue;
+            std::string name = p->ifa_name != nullptr ? p->ifa_name : "";
+            const auto o0 = static_cast<unsigned>((addr.value >> 24) & 0xFFu);
+            const auto o1 = static_cast<unsigned>((addr.value >> 16) & 0xFFu);
+            const bool cgnat = (o0 == 100 && o1 >= 64 && o1 <= 127);
+            const bool phys = name.rfind("eth", 0) == 0 || name.rfind("en", 0) == 0
+                           || name.rfind("wl", 0) == 0 || name.rfind("usb", 0) == 0
+                           || name.rfind("rndis", 0) == 0;
+            const int prio = cgnat ? 2 : (phys ? 0 : 1);
+            items.push_back(Item{prio, addr});
         }
         ::freeifaddrs(ifs);
+        std::stable_sort(items.begin(), items.end(),
+                         [](const Item &a, const Item &b) { return a.prio < b.prio; });
+        std::vector<Ipv4> out;
+        out.reserve(items.size());
+        for (const auto &it : items)
+            out.push_back(it.addr);
         return out;
     }
 
@@ -438,13 +459,17 @@ namespace tethrlink::net
             if (!caps.empty())
                 caps.push_back(',');
             caps += "ext=";
-            for (std::size_t i = 0; i < extra_externals.size() && i < 4; ++i)
+            for (std::size_t i = 0; i < extra_externals.size() && i < 8; ++i)
             {
                 if (i != 0)
                     caps.push_back(';');
                 caps += extra_externals[i].to_string();
             }
         }
+        // 主机平台标识：客户端据此选择单指输入通路（Linux 走触控板模型，Windows 保留原生触控）。
+        if (!caps.empty())
+            caps.push_back(',');
+        caps += "os=linux";
         if (!caps.empty())
         {
             out.push_back('|');

@@ -36,32 +36,49 @@ import kotlinx.coroutines.withContext
      *   ② 平板面板参数（分辨率 / 刷新率 / 密度）
      * 然后把每项推荐值列出来，一键应用。
      */
-    internal fun MainActivityV2.testAndRecommend() {
+    internal fun MainActivityV2.testAndRecommend(device: com.tethrlink.input.RegisteredDevice? = null) {
         // withContext/launch 里的 `this` 是 CoroutineScope，不是 Activity。
         // 顶层扩展函数又没有 this@MainActivityV2 这种标签，只能先捕获一份。
         val ctx = this
-        // 候选：发现的地址优先，记忆地址只作兜底 ——
-        // USB 网络共享每次重连 IP 都可能变（实测从 .160 变成 .203），
-        // 直接信记忆地址会连到空气里，测速永远"测不到"。
-        val mode0 = savedMode()
-        val rawAddr = addrFor(mode0)
-
-        val host = resolveHost()
-        if (host == null) {
-            // 广播没收到、记忆地址也不通 → 重启一次监听再等
-            startDiscoveryListener()
+        if (measureJob?.isActive == true) return
+        if (device != null) {
             android.widget.Toast.makeText(
                 this,
-                if (englishState.value) "Server not found — make sure the PC is running TethrLink"
-                else "没找到服务端，请确认电脑端已启动",
-                android.widget.Toast.LENGTH_LONG
+                if (englishState.value) "Testing ${device.name}…" else "正在测速 ${device.name}…",
+                android.widget.Toast.LENGTH_SHORT,
             ).show()
-            return
         }
-        // 记忆地址兜底成功时更新一下，下次直接命中
-        saveAddrFor(mode0, host, DEFAULT_SERVER_PORT)
-        val port = if (rawAddr.contains(':')) rawAddr.substringAfterLast(':').toIntOrNull() ?: DEFAULT_SERVER_PORT
+        val targetMode = device?.mode ?: savedMode()
+        val deviceHost = device?.takeIf { it.mode != "usb" && it.host.isNotBlank() }
+        val host: String
+        val port: Int
+        if (deviceHost != null) {
+            host = deviceHost.host.trim()
+            port = deviceHost.port
+        } else {
+            // 候选：发现的地址优先，记忆地址只作兜底 ——
+            // USB 网络共享每次重连 IP 都可能变（实测从 .160 变成 .203），
+            // 直接信记忆地址会连到空气里，测速永远"测不到"。
+            val mode0 = savedMode()
+            val rawAddr = addrFor(mode0)
+            val resolved = resolveHost()
+            if (resolved == null) {
+                // 广播没收到、记忆地址也不通 → 重启一次监听再等
+                startDiscoveryListener()
+                android.widget.Toast.makeText(
+                    this,
+                    if (englishState.value) "Server not found — make sure the PC is running TethrLink"
+                    else "没找到服务端，请确认电脑端已启动",
+                    android.widget.Toast.LENGTH_LONG
+                ).show()
+                return
+            }
+            // 记忆地址兜底成功时更新一下，下次直接命中
+            saveAddrFor(mode0, resolved, DEFAULT_SERVER_PORT)
+            host = resolved
+            port = if (rawAddr.contains(':')) rawAddr.substringAfterLast(':').toIntOrNull() ?: DEFAULT_SERVER_PORT
                    else DEFAULT_SERVER_PORT
+        }
 
         if (measureJob?.isActive == true) return      // 已在测，别叠加
         measureJob = ioScope.launch {
@@ -124,7 +141,7 @@ import kotlinx.coroutines.withContext
             }
             // 接入方式是**既成事实**（你现在怎么连的），不是可推荐项 ——
             // 之前按 RTT 推成 WIFI/TAIL，用户明明插着 USB 却被告知"推荐 WIFI"，很怪。
-            val mode = savedMode()
+            val mode = targetMode
             ticker.cancel()
             measureStatusState.value = null
             val en = englishState.value
@@ -176,8 +193,10 @@ import kotlinx.coroutines.withContext
                 }
             }
             withContext(Dispatchers.Main) {
+                val titleText = (if (en) "Link test & recommendation" else "测速结果与推荐") +
+                    (device?.let { " · ${it.name}" } ?: "")
                 android.app.AlertDialog.Builder(ctx)
-                    .setTitle(if (en) "Link test & recommendation" else "测速结果与推荐")
+                    .setTitle(titleText)
                     .setMessage(summary)
                     .setPositiveButton(if (en) "Apply" else "应用推荐") { _, _ ->
                         saveFps(fps)
@@ -186,6 +205,13 @@ import kotlinx.coroutines.withContext
                         saveScale("fit")
                         saveMirror(false)
                         saveMode(mode)
+                        if (device != null) {
+                            if (device.mode != "usb" && device.host.isNotBlank()) {
+                                saveAddrFor(device.mode, device.host, device.port)
+                            }
+                            com.tethrlink.input.DeviceRegistry.setActiveId(ctx, device.id)
+                            activeDeviceIdState.value = device.id
+                        }
                         applySettingsToUi()
                         android.widget.Toast.makeText(ctx, "已应用，重新连接后生效", android.widget.Toast.LENGTH_LONG).show()
                     }

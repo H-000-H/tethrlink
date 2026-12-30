@@ -120,9 +120,41 @@ namespace tl
         how->addRow(new ui::ActionRow(QStringLiteral("扫码配对"),
                                       QStringLiteral("密钥与首选 IP 打包在一个二维码里。"), howBtn));
         v->addWidget(how);
+
+        // ── 软件更新（可见 UI；启动时也会自动检查/升级）─────────────────────
+        auto *upd = new ui::Group(
+            QStringLiteral("软件更新"),
+            QStringLiteral("启动后自动检查 GitHub 最新版本，发现新版本自动下载校验并升级，升级后校验失败会自动回滚。"));
+#ifndef TETHRLINK_VERSION
+#define TETHRLINK_VERSION "0.0.0"
+#endif
+        updateBtn_ = new QPushButton(QStringLiteral("检查更新"), upd);
+        updateBtn_->setObjectName(QStringLiteral("ghost"));
+        updateBtn_->setCursor(Qt::PointingHandCursor);
+        updateRow_ = new ui::ActionRow(
+            QStringLiteral("检查更新"),
+            QStringLiteral("当前版本 v%1 · 已配置自动检查与自升级").arg(QStringLiteral(TETHRLINK_VERSION)),
+            updateBtn_);
+        upd->addRow(updateRow_);
+        v->addWidget(upd);
+        connect(updateBtn_, &QPushButton::clicked, this, [this] { emit checkUpdateRequested(); });
         v->addStretch(1);
 
         stack_->addWidget(ui_detail::scrollWrap(content));
+    }
+
+    void ServerWindow::setUpdaterBusy(bool busy)
+    {
+        if (!updateBtn_)
+            return;
+        updateBtn_->setEnabled(!busy);
+        updateBtn_->setText(busy ? QStringLiteral("检查中…") : QStringLiteral("检查更新"));
+    }
+
+    void ServerWindow::setUpdateStatus(const QString &text)
+    {
+        if (updateRow_ && !text.isEmpty())
+            updateRow_->setSubtitle(text);
     }
 
     void ServerWindow::buildVideoPage()

@@ -390,10 +390,12 @@ internal suspend fun MainActivityV2.tryAttachUdp(
     }
 
     if (coord != null) {
+        // 不再把跨子网的服务端网卡地址直接丢弃：很多可互通网段（USB/有线跨 VLAN/直连热点）
+        // 都不同子网但能直接互发 UDP，统一交给下面的排序循环逐个自适应尝试。
         for (a in coord.localAddrs) {
-            val addr = runCatching { java.net.InetAddress.getByName(a) }.getOrNull()
-            // 不同网段的局域网地址试了也是超时，白白拖慢握手
-            if (addr == null || !com.tethrlink.net.NetScope.isSameSubnet(addr)) continue
+            val addr = runCatching { java.net.InetAddress.getByName(a) }.getOrNull() ?: continue
+            if (addr.isLinkLocalAddress) continue
+            if (addr.isLoopbackAddress && ip != "127.0.0.1") continue
             add(a, if (coord.localPort > 0) coord.localPort else port)
         }
         for ((extIp, extPort) in coord.allExternals()) {
@@ -416,36 +418,52 @@ internal suspend fun MainActivityV2.tryAttachUdp(
     //      0 = 非 VPN 同网段物理局域网（2ms 家庭 Wi-Fi，上限 250ms）
     //      1 = 服务端公网/跨出口 P2P（校园网跨出口 15ms 直连，绕过 VPN 中继，单次上限 450ms）
     //      2 = VPN 握手地址（如 10.126.126.1 / 100.89.x.x，稳定兜底）
-    val keyed = candidates.map { ep ->
+    // 记忆该服务端上一次真正打通的 UDP 候选（IP:端口），优先放入对应批次并行探测。
+    val udpPrefs = getSharedPreferences("tethrlink_udp_adaptive", android.content.Context.MODE_PRIVATE)
+    val lastGoodKey = udpPrefs.getString("last_good_" + ip, null)
+
+    // 按网络层次分批并行打洞：物理同网段直连 → 非 VPN 路径（含所有公网/跨出口映射，
+    // 一次 STUN 探测后并行 POKE，谁先通走谁）→ VPN/虚拟组网兜底。
+    // 校园网出口变化时服务端会下发新的一组 STUN 映射，并行探测无需改代码即可自适应。
+    fun isOverlayEndpoint(ep: com.tethrlink.net.UdpEndpoint): Boolean {
         val host = ep.address.hostAddress ?: ""
-        val isHandshake = host == ip && ep.port == port
-        val sameSubnet = com.tethrlink.net.NetScope.isSameSubnet(ep.address)
-        val isOverlay = run {
-            val b = ep.address.address
-            val cgnat = b.size == 4 && (b[0].toInt() and 0xFF) == 100 && (b[1].toInt() and 0xFF) in 64..127
-            cgnat || com.tethrlink.isLocalVpnOverlayPeer(host)
-        }
-        val isExternal = "${host}:${ep.port}" in externalSet
-        val rank = if (handshakeIsOverlay) {
-            when {
-                sameSubnet && !isOverlay -> 0
-                isExternal               -> 1
-                isHandshake              -> 2
-                else                     -> 3
-            }
-        } else {
-            when {
-                isHandshake && sameSubnet -> 0
-                sameSubnet && !isOverlay  -> 1
-                isHandshake               -> 2
-                else                      -> 3
-            }
-        }
-        rank to ep
+        val b = ep.address.address
+        val cgnat = b.size == 4 && (b[0].toInt() and 0xFF) == 100 && (b[1].toInt() and 0xFF) in 64..127
+        return cgnat || com.tethrlink.isLocalVpnOverlayPeer(host)
     }
-    candidates.clear()
-    candidates.addAll(keyed.sortedBy { it.first }.map { it.second })
-    logUdp("候选顺序：" + candidates.joinToString(" → ") { it.toString() })
+    val physicalDirect = ArrayList<com.tethrlink.net.UdpEndpoint>()
+    val wideBatch = ArrayList<com.tethrlink.net.UdpEndpoint>()
+    val overlayBatch = ArrayList<com.tethrlink.net.UdpEndpoint>()
+    for (ep in candidates) {
+        val host = ep.address.hostAddress ?: ""
+        val overlay = isOverlayEndpoint(ep)
+        val sameSubnet = com.tethrlink.net.NetScope.isSameSubnet(ep.address)
+        val key = "$host:${ep.port}"
+        val ep2 = ep
+        when {
+            overlay -> overlayBatch.add(ep2)
+            sameSubnet && !(host == ip && ep.port == port && handshakeIsOverlay) -> physicalDirect.add(ep2)
+            else -> wideBatch.add(ep2)
+        }
+        if (key == lastGoodKey) {
+            logUdp("上次打通的 UDP 端点：$key")
+        }
+    }
+    fun ordered(list: MutableList<com.tethrlink.net.UdpEndpoint>) {
+        list.sortBy { ep ->
+            val key = "${ep.address.hostAddress}:${ep.port}"
+            when {
+                key == lastGoodKey -> 0
+                key in externalSet -> 1   // 服务端 STUN 公网映射优先于其他私网网卡
+                else -> 2
+            }
+        }
+    }
+    ordered(physicalDirect)
+    ordered(wideBatch)
+    ordered(overlayBatch)
+    logUdp("候选分批：直连=${physicalDirect.joinToString(" / ")}；公网/跨出口=${wideBatch.joinToString(" / ")}；组网兜底=${overlayBatch.joinToString(" / ")}")
+    if (externalSet.isNotEmpty()) logUdp("服务端公网出口候选：$externalSet")
 
     if (candidates.isEmpty()) {
         logUdp("没有可用的 UDP 端点，改用 TCP")
@@ -453,14 +471,14 @@ internal suspend fun MainActivityV2.tryAttachUdp(
     }
 
     var attached: com.tethrlink.net.UdpVideoTransport? = null
-    // 整个打洞过程的**总**时限：当存在跨出口公网 P2P 候选时给足 2600ms，
-    // 覆盖一次并行 STUN（<=280ms）+ 2~3 个跨出口直连快测 + VPN 兜底。
+    // 整个打洞过程的**总**时限：多出口并行打洞后不再按候选串行累加，
+    // 2.6~3.2s 覆盖一次 STUN 探测 + 各层次并行 POKE + VPN 兜底。
     val baseBudget = udpPunchBudgetMs(ip)
-    val budget = if (handshakeIsOverlay && externalSet.isNotEmpty()) maxOf(baseBudget, 2600L) else baseBudget
+    val budget = if (handshakeIsOverlay) maxOf(baseBudget, 3200L) else minOf(3200L, maxOf(baseBudget, 2600L))
     val punchDeadline = System.currentTimeMillis() + budget
     logUdp("打洞总预算 ${budget}ms")
 
-    // 复用同一个 UdpVideoTransport（同一个已绑定本地端口）：STUN 只测一次（<=280ms），
+    // 复用同一个 UdpVideoTransport（同一个已绑定本地端口）：STUN 只测一次，
     // 后续所有公网/跨出口候选共享同一个 NAT 端口映射，极大加快打洞速度。
     val transport = com.tethrlink.net.UdpVideoTransport(
         macKey = keys,
@@ -481,32 +499,42 @@ internal suspend fun MainActivityV2.tryAttachUdp(
         },
         enableFastMac = coord.fastMac,
     )
-    for (hole in candidates) {
+
+    suspend fun tryBatch(
+        label: String,
+        batch: List<com.tethrlink.net.UdpEndpoint>,
+        capMs: Long,
+        allowExtendedPoke: Boolean,
+    ): Boolean {
+        if (batch.isEmpty()) return false
         val left = punchDeadline - System.currentTimeMillis()
-        if (left <= 180) {
-            logUdp("UDP 打洞总时限已到，剩余候选不再尝试（改用 TCP）")
-            break
+        if (left <= 180) return false
+        logUdp("并行尝试 $label（${batch.size} 个）：${batch.joinToString(" / ")}")
+        val timeout = minOf(capMs, left).toInt()
+        if (!transport.punchMany(batch, timeout, allowExtendedPoke)) {
+            logUdp("$label 未通")
+            return false
         }
-        val host = hole.address.hostAddress ?: ""
-        val direct = com.tethrlink.net.NetScope.isSameSubnet(hole.address)
-        val isHandshake = host == ip && hole.port == port
-        val isExternal = "${host}:${hole.port}" in externalSet
-        logUdp(if (direct) "尝试 UDP 直连 → $hole …" else "尝试 UDP 打洞 → $hole …")
-        val capMs = when {
-            direct && !isHandshake -> 250L
-            isExternal && handshakeIsOverlay -> 520L
-            else -> UDP_PUNCH_TIMEOUT_MS.toLong()
-        }
-        val thisTimeout = minOf(capMs, left).toInt()
-        if (!transport.punch(hole, thisTimeout)) {
-            logUdp("→ $hole 未通")
-            continue
-        }
+        val win = transport.peerEndpoint
+        val key = if (win != null) "${win.address.hostAddress}:${win.port}" else ""
+        if (key.isNotEmpty()) udpPrefs.edit().putString("last_good_" + ip, key).apply()
         transport.start()
         attached = transport
-        break
+        return true
     }
-    if (attached == null) transport.stop()
+
+    // 1) 物理同网段直连（无需 STUN，最快）：
+    if (!tryBatch("物理直连", physicalDirect, 320L, allowExtendedPoke = false)) {
+        // 2) 非 VPN 全量并行（服务端多出口公网映射 + 其他网卡），一次 STUN 探测后同时打洞：
+        if (!tryBatch("公网/跨出口 P2P", wideBatch, 1000L, allowExtendedPoke = true)) {
+            // 3) VPN/虚拟组网握手地址兜底（无需公网映射）：
+            tryBatch("组网兜底", overlayBatch, 900L, allowExtendedPoke = false)
+        }
+    }
+    if (attached == null) {
+        logUdp("UDP 打洞全部未通，改用 TCP")
+        transport.stop()
+    }
     attached
 }
 

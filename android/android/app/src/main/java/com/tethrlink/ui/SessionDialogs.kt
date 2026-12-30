@@ -191,6 +191,17 @@ internal fun MainActivityV2.showFailBanner(msg: String, ip: String, port: Int) {
     lastFailedPort = port
     runOnUiThread {
         failBannerText.text = msg
+        // 编码器提醒横幅会隐藏重试按钮，这里恢复回来
+        findViewById<View>(com.tethrlink.R.id.failBannerRetry)?.visibility = View.VISIBLE
+        failBanner.visibility = View.VISIBLE
+    }
+}
+
+/** 服务端提醒横幅（编码器缺失/软件编码）：复用顶部提示条但不带「重试」。 */
+internal fun MainActivityV2.showServerNoticeBanner(msg: String) {
+    runOnUiThread {
+        failBannerText.text = msg
+        findViewById<View>(com.tethrlink.R.id.failBannerRetry)?.visibility = View.GONE
         failBanner.visibility = View.VISIBLE
     }
 }

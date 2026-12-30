@@ -12,6 +12,7 @@
          这是普通 WRITE_SETTINGS（用户点一次"允许"即可，无需 adb）；
          WRITE_SECURE_SETTINGS 已被 ColorOS 禁止 pm grant。 -->
     <uses-permission android:name="android.permission.WRITE_SETTINGS" />
+    <uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES" />
 
     <application
         android:allowBackup="true"
@@ -25,7 +26,7 @@
             android:name=".MainActivityV2"
             android:exported="true"
             android:screenOrientation="fullUser"
-            android:configChanges="orientation|screenLayout|keyboardHidden"
+            android:configChanges="orientation|screenLayout|screenSize|smallestScreenSize|keyboardHidden"
             android:windowSoftInputMode="adjustNothing">
             <intent-filter>
                 <action android:name="android.intent.action.MAIN" />
@@ -37,6 +38,16 @@
             android:name=".SettingsActivity"
             android:exported="false"
             android:label="Settings" />
+
+        <provider
+            android:name="androidx.core.content.FileProvider"
+            android:authorities="${applicationId}.fileprovider"
+            android:exported="false"
+            android:grantUriPermissions="true">
+            <meta-data
+                android:name="android.support.FILE_PROVIDER_PATHS"
+                android:resource="@xml/file_paths" />
+        </provider>
 
     </application>
 

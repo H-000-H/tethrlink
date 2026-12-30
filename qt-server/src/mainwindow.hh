@@ -40,6 +40,12 @@ namespace tl
 
         void setSection(int index) { switchSection(index); }
         void toggleService();
+        void appendExternalLog(const QString &line) { appendLog(line); }
+        void setUpdaterBusy(bool busy);
+        void setUpdateStatus(const QString &text);
+
+    signals:
+        void checkUpdateRequested();
 
     private:
         void buildShell();
@@ -110,6 +116,10 @@ namespace tl
         QSpinBox *portSpin_ = nullptr;
         QLineEdit *pskEdit_ = nullptr;
         ui::QrCode *qr_ = nullptr;
+
+        // 软件更新 UI
+        ui::ActionRow *updateRow_ = nullptr;
+        QPushButton *updateBtn_ = nullptr;
 
         ui::StatTile *dFps_ = nullptr;
         ui::StatTile *dDrop_ = nullptr;

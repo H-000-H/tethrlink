@@ -90,7 +90,7 @@ namespace tethrlink::core
                 if (locked)
                     self.release_udp_channel();
                 if (fd >= 0)
-                    ::close(fd);
+                    self.close_client_fd(fd);
                 if (locked)
                     self.release_session_lock();
             }
@@ -179,8 +179,10 @@ namespace tethrlink::core
                 }
                 else
                 {
+                    // vah265enc 的 mbbrc 是 GstVaFeature 枚举而不是布尔值，
+                    // 传 "true" 会让 gst_parse_launch 属性设置失败、编码器元素
+                    // 缺失，会话直接 not-linked 黑屏；默认 auto 即可，不要传。
                     add("target-usage", "7");
-                    add("mbbrc", "true");
                 }
                 spec->rate_control = std::string(enc::rc::kCbr);
             }
@@ -534,6 +536,15 @@ namespace tethrlink::core
             sspec.keys = keys;
             sspec.udp_tunnel = udp_tunnel.get();
             sspec.socket_fd = (udp_tunnel == nullptr) ? conn_fd : -1;
+            // 编码器提醒：回退 H.264 / 只能用软件编码时告诉平板，别让用户对着
+            // 卡顿或"选了 H.265 其实跑 H.264"自己猜。
+            {
+                std::uint8_t notice_mask = info.notice_mask;
+                if (info.client_wants_notice && spec.has_value() && !spec->is_hardware
+                    && use_codec == proto::CodecPref::H264)
+                    notice_mask |= proto::kNoticeSoftwareEncoder;
+                sspec.notice_mask = notice_mask;
+            }
 
             auto proc = stream::StreamProcess::spawn(sspec);
             if (!proc.is_ok())

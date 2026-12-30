@@ -32,6 +32,7 @@ import com.tethrlink.input.PairingStore
 import com.tethrlink.input.applyLongPressActions
 import com.tethrlink.input.cancelActiveNativeTouches
 import com.tethrlink.input.cancelTouchPointerGesture
+import com.tethrlink.input.resetInputStateForNewSession
 import com.tethrlink.linkLabelFor
 import com.tethrlink.lockToLandscape
 import com.tethrlink.unlockOrientation
@@ -98,8 +99,12 @@ internal fun MainActivityV2.startStreaming(ip: String, port: Int, busyRetries: I
     // 发现协程、watchdog、UI 回调里，普通 bool 判断在两两之间都有
     // 竞态窗口。
     if (!connecting.compareAndSet(false, true)) {
+        // 已有连接在跑（常见于旧地址 5 秒超时期间用户切换到另一台设备）：
+        // 不能把新目标直接丢掉，否则旧地址失败后仍停在错误的连接上。
+        // 记下最新请求，旧尝试收尾后立即改连新目标。
+        pendingConnect = ip to port
         android.util.Log.i("TethrLink",
-            "忽略重复的连接请求（已有一个连接在 $ip:$port 进行中）")
+            "已有连接在进行中，排队等待改连 $ip:$port")
         return
     }
     // 新一轮连接开始，上一轮的失败提示条先收掉（成功会再收一次，幂等）
@@ -593,6 +598,7 @@ internal fun MainActivityV2.startStreaming(ip: String, port: Int, busyRetries: I
             }
 
             withContext(Dispatchers.Main) {
+                resetInputStateForNewSession()
                 lockToLandscape()
                 showStreamingScreen()
                 surfaceView.visibility   = View.VISIBLE
@@ -660,6 +666,7 @@ internal fun MainActivityV2.startStreaming(ip: String, port: Int, busyRetries: I
             // 无论客户端是否选择「仅 TCP」都必须读掉该行，避免残留字节造成流长度头失步。
             val rawUdpCoord = readUdpCoordinate(input)
             hostNativeTouch = rawUdpCoord?.nativeTouch == true
+            hostIsLinux = rawUdpCoord?.hostOs == "linux"
             hostUdpInput = rawUdpCoord?.udpInput == true
             if (hostNativeTouch) {
                 android.util.Log.i("TethrLink", "输入通道：服务端支持原生多点触控")
@@ -1109,6 +1116,15 @@ internal fun MainActivityV2.startStreaming(ip: String, port: Int, busyRetries: I
                                 runOnUiThread { applyRemotePrivacy(value != 0) }
                                 continue
                             }
+                            // 服务端编码器提醒（subtype=4，value=位掩码）：不是
+                            // 会话结束，弹横幅提醒后继续读流。
+                            if (subtype == CONTROL_SUBTYPE_NOTICE) {
+                                if (ctl.size < 6) continue
+                                val value = ctl[5].toInt() and 0xFF
+                                ctl = ctl.copyOfRange(6, ctl.size)
+                                runOnUiThread { applyServerNotice(value) }
+                                continue
+                            }
                             // 服务端 UDP 失效 → 视频已切回这条 TCP：退役本地
                             // UDP 通道（不发 BYE），把控制帧之后已到的 TCP
                             // 字节交还给主循环，接着按 4 字节长度读帧。
@@ -1258,6 +1274,18 @@ internal fun MainActivityV2.startStreaming(ip: String, port: Int, busyRetries: I
                         }
                         if (value >= 0) {
                             runOnUiThread { applyRemotePrivacy(value != 0) }
+                        }
+                        continue
+                    }
+                    // 服务端编码器提醒（subtype=4）：读掉掩码字节、弹横幅，继续读帧。
+                    if (subtype == CONTROL_SUBTYPE_NOTICE) {
+                        val value = try {
+                            readByteStream(input)
+                        } catch (_: Exception) {
+                            -1
+                        }
+                        if (value >= 0) {
+                            runOnUiThread { applyServerNotice(value) }
                         }
                         continue
                     }
@@ -1536,6 +1564,26 @@ internal fun MainActivityV2.startStreaming(ip: String, port: Int, busyRetries: I
             // 连接失败正是最需要重试的场景，漏放就会永久锁死。
             connecting.set(false)
 
+            // 旧尝试期间排队的新目标（切换设备 / 手填新地址）：立刻改连，
+            // 不再回到旧地址的发现/自动重连路径。
+            val queued = pendingConnect
+            if (queued != null) {
+                pendingConnect = null
+                streaming = false
+                autoReconnecting = false
+                withContext(Dispatchers.Main) {
+                    hideFailBanner()
+                    unlockOrientation()
+                    applyRefreshRateHint(0)
+                    surfaceView.visibility = View.GONE
+                    hideFpsPill()
+                    streamOverlay.visibility = View.GONE
+                    composeUiContainer.visibility = View.VISIBLE
+                    startStreaming(queued.first, queued.second)
+                }
+                return@launch
+            }
+
             // A retry already owns the session — leave `streaming` set
             // and don't restart discovery underneath it.
             if (!handedOff) {
@@ -1601,7 +1649,7 @@ internal fun MainActivityV2.startStreaming(ip: String, port: Int, busyRetries: I
                     // （服务端一直回 TLBUSY，客户端永远连不上）。
                     // 只有当守护循环真的不在了（被别处取消）才补一个。
                     if (stateJob?.isActive != true) startSshConnectLoop()
-                } else if (com.tethrlink.util.UsbTether.isTetherActive()) {
+                } else if (savedMode() == "usb" && com.tethrlink.util.UsbTether.isTetherActive()) {
                     showConnectionState(ConnectionState.Scanning)
                     // 同一条理由：已经确认连不上的地址不要当成 pendingIp
                     // 又塞回去，否则发现流程一进来就直奔那个死地址。

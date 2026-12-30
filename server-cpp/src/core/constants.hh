@@ -70,7 +70,19 @@ namespace tethrlink::proto
     inline constexpr std::uint8_t kControlSubtypePrivacy = 2;  // 隐私模式（value 0/1）
     /** UDP 通道故障，服务端把视频流切回 TCP（客户端清掉 UDP 残帧后接着读 TCP 帧）。 */
     inline constexpr std::uint8_t kControlSubtypeFallback = 3;
+    /**
+ * 服务端编码器提醒（value 是按位或的 kNotice* 掩码）。只在客户端在
+ * TLX1 flags 里声明 kFlagServerNotice 时才发 —— 老客户端会把未知
+ * subtype 当成"服务端已结束会话"直接断开，所以必须用能力位把关。
+ */
+    inline constexpr std::uint8_t kControlSubtypeNotice = 4;
     inline constexpr std::size_t kControlFrameLen = 6;
+
+    /** 服务端提醒掩码（kControlSubtypeNotice 的 value）。 */
+    inline constexpr std::uint8_t kNoticeHevcMissing = 0x01;
+    inline constexpr std::uint8_t kNoticeAv1Missing = 0x02;
+    inline constexpr std::uint8_t kNoticeJpegMissing = 0x04;
+    inline constexpr std::uint8_t kNoticeSoftwareEncoder = 0x08;
 
     /**
  * ── 能力扩展块（TLX1）──────────────────────────────────────────────────────
@@ -107,6 +119,7 @@ namespace tethrlink::proto
     };
     inline constexpr std::uint8_t kFlagAesGcm = 0x08;  // TLX1 flags bit3
     inline constexpr std::uint8_t kFlagFec = 0x10;     // TLX1 flags bit4: 自适应 XOR FEC + 带内关键帧/批输入
+    inline constexpr std::uint8_t kFlagServerNotice = 0x20;  // TLX1 flags bit5: 接受 kControlSubtypeNotice 提醒
 
     /** 各字段偏移（同一块 payload 内的位置） */
     inline constexpr std::size_t kExtCapsOff = 0;

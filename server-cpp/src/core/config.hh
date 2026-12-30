@@ -29,6 +29,10 @@ namespace tethrlink::config
         // 两套编号一旦漂移，症状是"选了 H.265 结果出来是 JPEG"，
         // 而日志里编码器名字看着完全正常。
         proto::CodecPref codec = proto::CodecPref::H264;
+        // 启动时 settings 里选的编码器因本机缺编码器被降级成 H.264 时，
+        // 记住原本要的是哪个（Auto = 没有降级）。握手时据此通知客户端，
+        // 免得用户在平板上完全不知道跑的是 H.264。
+        proto::CodecPref codec_downgraded_from = proto::CodecPref::Auto;
         // 0 = 按分辨率和帧率自动推导。
         int bitrate = 0;
         int h264_width = 1280;

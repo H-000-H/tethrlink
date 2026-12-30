@@ -2,6 +2,7 @@
 
 #include <cstdint>
 #include <functional>
+#include <mutex>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -139,14 +140,27 @@ namespace tethrlink::core
      */
         auto sweep_orphan() noexcept -> void;
 
-        [[nodiscard]] auto mode() const noexcept -> int { return mode_; }
-        [[nodiscard]] auto null_sink_active() const noexcept -> bool { return !module_id_.empty(); }
-        [[nodiscard]] auto last_error() const -> const std::string & { return last_error_; }
+        [[nodiscard]] auto mode() const noexcept -> int
+        {
+            std::lock_guard<std::mutex> lock(mu_);
+            return mode_;
+        }
+        [[nodiscard]] auto null_sink_active() const noexcept -> bool
+        {
+            std::lock_guard<std::mutex> lock(mu_);
+            return !module_id_.empty();
+        }
+        [[nodiscard]] auto last_error() const -> std::string
+        {
+            std::lock_guard<std::mutex> lock(mu_);
+            return last_error_;
+        }
 
     private:
         [[nodiscard]] auto create_null_sink() -> bool;
         auto destroy_null_sink() noexcept -> void;
 
+        mutable std::mutex mu_;
         AudioMuteIo io_;
         std::string module_id_;     // module-null-sink 的模块号（空 = 没建）
         std::string prev_default_;  // 连接前的默认 sink 名

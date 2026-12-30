@@ -1,5 +1,7 @@
 #include "net/clipboard_server.hh"
 
+#include "core/safe_print.hh"
+
 #include <xcb/xcb.h>
 #include <xcb/xfixes.h>
 
@@ -31,6 +33,14 @@ namespace tethrlink::aux
 {
     namespace
     {
+        struct XcbFreeDeleter
+        {
+            void operator()(void *p) const noexcept { std::free(p); }
+        };
+
+        template <typename T>
+        using XcbPtr = std::unique_ptr<T, XcbFreeDeleter>;
+
         /**
  * X11/XFixes 常驻剪贴板后端。
  *
@@ -203,9 +213,11 @@ namespace tethrlink::aux
             {
                 {
                     std::lock_guard lock(mu_);
-                    if (stopping_)
-                        return;
                     stopping_ = true;
+                    // 必须同时清掉未执行的任务：promise 析构会唤醒 future.get()（抛 broken_promise，
+                    // 由 submit 捕获转成错误返回）。否则 drive() 看到 stopping_ 直接退出，
+                    // 已入队任务永远留在 tasks_ 里，调用方永久挂死。
+                    clear_tasks_locked();
                 }
                 cv_.notify_all();
                 wake();
@@ -214,6 +226,14 @@ namespace tethrlink::aux
             }
 
         private:
+            void clear_tasks_locked() noexcept
+            {
+                // 先 swap 到局部再析构，避免析构 lambda 时仍处于 mu_ 临界区（这里只做 promise 析构，很快）。
+                std::deque<std::function<void()>> doomed;
+                doomed.swap(tasks_);
+                (void)doomed;
+            }
+
             /** 在 driver 线程同步执行 fn，返回其结果（不持有 mu_）。 */
             template<typename F> auto submit(F &&fn) -> decltype(fn())
             {
@@ -224,11 +244,21 @@ namespace tethrlink::aux
                     std::lock_guard lock(mu_);
                     if (stopping_)
                         return R(pse::err(internal("剪贴板后端已停止")));
+                    // 必须把 promise 所有权 move 进任务 lambda：若 submit 栈上仍保留 shared_ptr，
+                    // 清空任务时 promise 不会析构（引用计数不归零），就不会触发 broken_promise 唤醒 future.get()。
                     tasks_.emplace_back(
-                        [fn = std::forward<F>(fn), p = promise]() mutable { p->set_value(fn()); });
+                        [fn = std::forward<F>(fn),
+                         p = std::move(promise)]() mutable { p->set_value(fn()); });
                 }
                 wake();
-                return future.get();
+                try
+                {
+                    return future.get();
+                }
+                catch (const std::future_error &)
+                {
+                    return R(pse::err(internal("剪贴板后端已停止")));
+                }
             }
 
             auto wake() noexcept -> void
@@ -262,7 +292,10 @@ namespace tethrlink::aux
                     {
                         std::lock_guard lock(mu_);
                         if (stopping_)
+                        {
+                            clear_tasks_locked();
                             return;
+                        }
                     }
                     struct pollfd pfds[2] = {};
                     pfds[0].fd = xcb_fd;
@@ -274,10 +307,25 @@ namespace tethrlink::aux
                     {
                         if (errno == EINTR)
                             continue;
+                        {
+                            std::lock_guard lock(mu_);
+                            stopping_ = true;
+                            clear_tasks_locked();
+                        }
+                        cv_.notify_all();
                         return;
                     }
-                    if (pfds[0].revents != 0)
-                        drain_xcb();
+                    if ((pfds[0].revents & (POLLERR | POLLNVAL)) != 0
+                        || (pfds[1].revents & (POLLERR | POLLNVAL)) != 0)
+                    {
+                        {
+                            std::lock_guard lock(mu_);
+                            stopping_ = true;
+                            clear_tasks_locked();
+                        }
+                        cv_.notify_all();
+                        return;
+                    }
                     if (pfds[1].revents & POLLIN)
                     {
                         char buf[256];
@@ -286,6 +334,8 @@ namespace tethrlink::aux
                         }
                         drain_tasks();
                     }
+                    if (pfds[0].revents & POLLIN)
+                        drain_xcb();
                 }
             }
 
@@ -297,7 +347,14 @@ namespace tethrlink::aux
                     batch.swap(tasks_);
                 }
                 for (auto &task : batch)
+                {
+                    {
+                        std::lock_guard lock(mu_);
+                        if (stopping_)
+                            return;  // batch 剩余任务析构 → broken_promise → 调用方立即收到错误
+                    }
                     task();
+                }
             }
 
             /** 分发一条 xcb 事件；select_notify_out 供同步读剪贴板时接收应答。 */
@@ -336,7 +393,7 @@ namespace tethrlink::aux
                     xcb_generic_event_t *raw = ::xcb_poll_for_event(conn_);
                     if (raw == nullptr)
                         break;
-                    std::unique_ptr<xcb_generic_event_t> ev(raw);
+                    XcbPtr<xcb_generic_event_t> ev(raw);
                     dispatch_event(*ev);
                 }
             }
@@ -369,7 +426,7 @@ namespace tethrlink::aux
                                                  ::xcb_get_property(conn_, false, owner, target,
                                                                     XCB_ATOM_ANY, 0, long_length),
                                                  nullptr);
-                    std::unique_ptr<xcb_get_property_reply_t> prop(prop_reply);
+                    XcbPtr<xcb_get_property_reply_t> prop(prop_reply);
                     if (auto text = text_from_property(prop.get()); text.is_ok() && *text)
                         return text;
                 }
@@ -422,7 +479,7 @@ namespace tethrlink::aux
                         xcb_generic_event_t *raw = ::xcb_poll_for_event(conn_);
                         if (raw == nullptr)
                             break;
-                        std::unique_ptr<xcb_generic_event_t> ev(raw);
+                        XcbPtr<xcb_generic_event_t> ev(raw);
                         dispatch_event(*ev, &answer);
                         if (answer == nullptr || answer->requestor != requestor_win_
                             || answer->selection != clipboard_)
@@ -437,7 +494,7 @@ namespace tethrlink::aux
                             ::xcb_get_property(conn_, false, requestor_win_, property_atom_,
                                                XCB_ATOM_ANY, 0, long_length),
                             nullptr);
-                        std::unique_ptr<xcb_get_property_reply_t> prop(prop_reply);
+                        XcbPtr<xcb_get_property_reply_t> prop(prop_reply);
                         ::xcb_delete_property(conn_, requestor_win_, property_atom_);
                         ::xcb_flush(conn_);
                         return text_from_property(prop.get());
@@ -451,7 +508,7 @@ namespace tethrlink::aux
                     return pse::err(io_error("X11 连接断开（读剪贴板）"));
                 auto *owner_reply = ::xcb_get_selection_owner_reply(
                     conn_, ::xcb_get_selection_owner(conn_, clipboard_), nullptr);
-                std::unique_ptr<xcb_get_selection_owner_reply_t> owner(owner_reply);
+                XcbPtr<xcb_get_selection_owner_reply_t> owner(owner_reply);
                 if (owner == nullptr)
                     return pse::err(io_error("X11 查询 CLIPBOARD owner 失败"));
                 if (owner->owner == XCB_WINDOW_NONE)
@@ -551,7 +608,7 @@ namespace tethrlink::aux
         io.write = [backend](std::string_view text) -> Status { return backend->write(text); };
         io.wait_change = [backend]() -> Result<bool> { return backend->wait_change(); };
         io.shutdown = [backend]() { backend->shutdown(); };
-        io.log = [](std::string_view msg) { std::println("[clipboard] {}", msg); };
+        io.log = [](std::string_view msg) { tethrlink::println_stderr("[clipboard] {}", msg); };
 
         // 文本粘贴注入的防回环记录（对齐 RustDesk input_service.rs 的
         // WAYLAND_CLIPBOARD_INPUT_FILTER_WINDOW 机制）：文本写入剪贴板后，合成器

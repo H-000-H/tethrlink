@@ -12,6 +12,7 @@
 #include "core/constants.hh"
 #include "platform/linux/click_feedback.hh"
 #include "platform/linux/rd/rd_internal.hh"
+#include "core/safe_print.hh"
 
 namespace tethrlink::rd
 {
@@ -120,8 +121,36 @@ namespace tethrlink::rd
             std::lock_guard<std::mutex> lk(ei_mu_);
             const bool ei_touch_ready = ei_touch_ != nullptr && ei_touch_emulating_
                                      && !ei_touch_paused_ && has_cached_touch_region_;
+            if (!ei_touch_ready)
+            {
+                static int not_ready_diag = 0;
+                if (++not_ready_diag <= 5 || not_ready_diag % 100 == 0)
+                {
+                    tethrlink::println_stderr(
+                        "WARN  EIS 触控未就绪，回退 D-Bus 注入：touch={} emulating={} paused={} "
+                        "region={}（第 {} 次）",
+                        ei_touch_ != nullptr, ei_touch_emulating_, ei_touch_paused_,
+                        has_cached_touch_region_, not_ready_diag);
+                }
+            }
             if (ei_touch_ready)
             {
+                // 曾经落在 D-Bus 回退路径上的残留触点必须在 EIS 就绪后抬起：
+                // 否则它们会一直按在合成器里，表现为单指点击/滑动全部失效，只能重连恢复。
+                if (!dbus_touch_slots_.empty() || !dbus_pending_moves_.empty())
+                {
+                    dbus_pending_moves_.clear();
+                    if (!stream_path_.empty())
+                    {
+                        for (const std::uint8_t stale_slot : dbus_touch_slots_)
+                        {
+                            notify_async(
+                                "NotifyTouchUp",
+                                g_variant_new("(u)", static_cast<guint32>(stale_slot)));
+                        }
+                    }
+                    dbus_touch_slots_.clear();
+                }
                 if (phase == 3)
                 {
                     if (ei_pending_move_mask_ != 0)
@@ -223,7 +252,7 @@ namespace tethrlink::rd
                     static int fail_diag = 0;
                     if (++fail_diag <= 5 || fail_diag % 100 == 0)
                     {
-                        std::println(stderr,
+                        tethrlink::println_stderr(
                                      "WARN  ei_locate_touch 失败（mapping-id={}，regions={}）",
                                      mapping_id_, ei_touch_regions_.size());
                     }
@@ -239,7 +268,7 @@ namespace tethrlink::rd
                         release_held_buttons_locked();
                         static int auto_rel_diag = 0;
                         if (++auto_rel_diag <= 5 || auto_rel_diag % 50 == 0)
-                            std::println(stderr, "INFO  触控开始前已释放残留鼠标按键（第 {} 次）",
+                            tethrlink::println_stderr( "INFO  触控开始前已释放残留鼠标按键（第 {} 次）",
                                          auto_rel_diag);
                     }
                     if ((ei_deferred_up_mask_ & slot_bit) != 0)
@@ -375,7 +404,7 @@ namespace tethrlink::rd
                 release_held_buttons();
                 static int dbus_auto_rel_diag = 0;
                 if (++dbus_auto_rel_diag <= 5 || dbus_auto_rel_diag % 50 == 0)
-                    std::println(stderr, "INFO  D-Bus 触控前已释放残留鼠标按键（第 {} 次）",
+                    tethrlink::println_stderr( "INFO  D-Bus 触控前已释放残留鼠标按键（第 {} 次）",
                                  dbus_auto_rel_diag);
             }
             dbus_pending_moves_.erase(slot);
@@ -461,7 +490,8 @@ namespace tethrlink::rd
                     ei_device_frame(ei_abs_, ei_now_us());
             }
         }
-        else if (!dbus_touch_slots_.empty() && !stream_path_.empty())
+        // 无论当前走 EIS 还是 D-Bus 回退，都清理 D-Bus 路径上客户端已不再按住的残留触点。
+        if (!dbus_touch_slots_.empty() && !stream_path_.empty())
         {
             for (auto it = dbus_touch_slots_.begin(); it != dbus_touch_slots_.end();)
             {
@@ -497,7 +527,7 @@ namespace tethrlink::rd
             static int reconcile_diag = 0;
             if (++reconcile_diag <= 10 || reconcile_diag % 50 == 0)
             {
-                std::println(stderr,
+                tethrlink::println_stderr(
                              "INFO  UDP 输入状态对账自动释放残留触点 mask=0x{:x}（第 {} 次）",
                              cleared_touch_mask, reconcile_diag);
             }
@@ -522,30 +552,79 @@ namespace tethrlink::rd
             return invoke("NotifyKeyboardKeycode", g_variant_new("(ub)", kc, down ? TRUE : FALSE));
         };
 
+        const auto bit_for_usage = [](std::uint8_t u) -> std::uint8_t {
+            switch (u)
+            {
+                case 0xE0: case 0xE4: return 0x01;  // Left/Right Ctrl
+                case 0xE1: case 0xE5: return 0x02;  // Left/Right Shift
+                case 0xE2: case 0xE6: return 0x04;  // Left/Right Alt
+                case 0xE3: case 0xE7: return 0x08;  // Left/Right Meta
+                default: return 0;
+            }
+        };
+        const std::uint8_t phys_bit = bit_for_usage(usage);
+
         bool ok = true;
         if (pressed)
         {
             for (const auto &[bit, kc] : kMods)
             {
-                if ((modifiers & bit) != 0)
+                if (bit == phys_bit)
                 {
-                    held_keys_.insert(kc);
-                    (void)send(kc, true);
+                    if ((phys_mod_bits_ & bit) == 0)
+                    {
+                        phys_mod_bits_ |= static_cast<std::uint8_t>(bit);
+                        held_keys_.insert(kc);
+                        (void)send(kc, true);
+                    }
+                }
+                else if ((modifiers & bit) != 0 && (auto_mod_bits_ & bit) == 0)
+                {
+                    auto_mod_bits_ |= static_cast<std::uint8_t>(bit);
+                    if ((phys_mod_bits_ & bit) == 0)
+                    {
+                        held_keys_.insert(kc);
+                        (void)send(kc, true);
+                    }
                 }
             }
-            held_keys_.insert(code);
-            ok = send(code, true);
+            if (phys_bit == 0)
+            {
+                held_keys_.insert(code);
+                ok = send(code, true);
+            }
         }
         else
         {
-            ok = send(code, false);
-            held_keys_.erase(code);
-            for (const auto &[bit, kc] : kMods)
+            if (phys_bit != 0)
             {
-                if ((modifiers & bit) != 0 || held_keys_.contains(kc))
+                for (const auto &[bit, kc] : kMods)
                 {
-                    (void)send(kc, false);
-                    held_keys_.erase(kc);
+                    if (bit == phys_bit)
+                    {
+                        phys_mod_bits_ &= static_cast<std::uint8_t>(~bit);
+                        auto_mod_bits_ &= static_cast<std::uint8_t>(~bit);
+                        (void)send(kc, false);
+                        held_keys_.erase(kc);
+                        break;
+                    }
+                }
+            }
+            else
+            {
+                ok = send(code, false);
+                held_keys_.erase(code);
+                for (const auto &[bit, kc] : kMods)
+                {
+                    if ((modifiers & bit) != 0 && (auto_mod_bits_ & bit) != 0)
+                    {
+                        auto_mod_bits_ &= static_cast<std::uint8_t>(~bit);
+                        if ((phys_mod_bits_ & bit) == 0)
+                        {
+                            (void)send(kc, false);
+                            held_keys_.erase(kc);
+                        }
+                    }
                 }
             }
         }

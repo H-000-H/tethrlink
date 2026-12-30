@@ -559,8 +559,10 @@ internal fun MainActivityV2.handleSurfaceTouch(event: MotionEvent): Boolean {
         if (useNativeTouchPath && !twoFingerScrollActive && !pinchActive) {
             // 尚未判定为滚动或缩放的边界窗口内：不把第二指落下/双指微移透传给桌面。
             // 否则 Chrome 会短暂收到原生双触点并弹出文字选中/“复制”浮窗，打断后续滚动。
+            // 第一根手指的 ACTION_DOWN 可能已经发过原生 TOUCH_DOWN / 鼠标左键：
+            // 进入双指未决窗口立即取消它们，防止后续 UP 被本地消费导致远端留下卡住的触点/按键。
+            cancelActiveNativeTouches()
             if (event.actionMasked == MotionEvent.ACTION_CANCEL) {
-                cancelActiveNativeTouches()
                 pinchConsumedGesture = false
                 zoomPrevSpan = 0f
                 zoomBaseSpan = 0f
@@ -585,9 +587,14 @@ internal fun MainActivityV2.handleSurfaceTouch(event: MotionEvent): Boolean {
             twoFingerScrollActive = false
             twoFingerScrollCooldown = false
             settleZoomIfNearOne()
-            if (wasMultiFinger) return true
+            if (wasMultiFinger) {
+                cancelActiveNativeTouches()
+                return true
+            }
         } else if (multiFingerConsumed) {
-            // 多指手势还没全部抬起时的剩余手指移动：继续本地消费，不发给远端。
+            // 多指手势还没全部抬起时的剩余手指移动：继续本地消费，不发给远端；
+            // 同时兜底清掉任何未收干净的原生触点/按键状态（幂等）。
+            cancelActiveNativeTouches()
             return true
         } else if (zoomBaseSpan > 1f) {
             zoomBaseSpan = 0f
@@ -630,7 +637,9 @@ internal fun MainActivityV2.handleSurfaceTouch(event: MotionEvent): Boolean {
                         event.x, event.y, viewW, viewH,
                         streamWidthPx, streamHeightPx, streamLetterboxed)
                     if (p0 != null) {
-                        if (mode == "touch" || hostNativeTouch) {
+                        // Windows 服务端原生触控（InjectTouchInput）支持完善，保持原生物理轻点；
+                        // Linux 及其他服务端走触控板模型（鼠标左键），避免 Electron/Chromium 吞原生触摸。
+                        if (mode == "touch" || (hostNativeTouch && !hostIsLinux && mode != "mouse")) {
                             dispatchTouchBatch(listOf(
                                 TouchWireEvent(InputCodec.TOUCH_DOWN, 0, p0.x, p0.y),
                                 TouchWireEvent(InputCodec.TOUCH_UP, 0, p0.x, p0.y)))
@@ -654,10 +663,14 @@ internal fun MainActivityV2.handleSurfaceTouch(event: MotionEvent): Boolean {
     }
 
     if (mode == "mouse") return true
-    // Windows（InjectTouchInput）与 Linux（libei EIS 原生触控）均在握手时声明 nt=1：
-    // 在默认 both 模式下直接走原生触控通路，窗口标题栏单指即拖、网页单指原生惯性滚、滑块直拖，
-    // 物理鼠标照常独立工作；仅老服务端（hostNativeTouch=false）回退 TouchPointerRecognizer。
-    if (mode == "touch" || hostNativeTouch) return handleNativeTouch(event, viewW, viewH)
+    // 「仅触控」保持原生触控通路（不向桌面发送鼠标事件）。
+    if (mode == "touch") return handleNativeTouch(event, viewW, viewH)
+    // Windows 服务端原生 InjectTouchInput 触控支持完善，保持原原生单指路径不动。
+    if (!hostIsLinux && hostNativeTouch) return handleNativeTouch(event, viewW, viewH)
+    // 默认 both 模式单指走 TouchPointerRecognizer（桌面触控板语义）：
+    // 轻点 = 鼠标左键、单指滑动 = 滚轮跟手滚动（带惯性）、按住/轻点后拖动 = 左键拖拽、长按 = 右键。
+    // 不再用原生单指触控：Electron/Chromium 在 touch-action:none 区域（Trae/Monaco 面板）会忽略原生轻点与滑动，
+    // 且残留原生触点会让单指点击/上滑永久失效；鼠标/滚轮事件在所有应用里都稳定生效。
     return handlePointerModelTouch(event, viewW, viewH)
 }
 
@@ -733,8 +746,11 @@ internal fun MainActivityV2.syncMouseButtons(newState: Int, prefixMove: PointerA
 
 internal fun MainActivityV2.allocTouchSlot(pointerId: Int): Int {
     pointerSlotMap[pointerId]?.let { return it }
+    // 协议 stateExtra 触控位图仅 10 位（bit0..9）：不能分配 >=10 的槽位，
+    // 否则服务端收到本包后会立刻按位图对账把该触点当孤儿释放。
     var slot = 0
-    while (pointerSlotMap.containsValue(slot) && slot < 31) slot++
+    while (pointerSlotMap.containsValue(slot) && slot < 10) slot++
+    if (slot >= 10) return -1
     pointerSlotMap[pointerId] = slot
     return slot
 }
@@ -776,6 +792,7 @@ internal fun MainActivityV2.handleNativeTouch(event: MotionEvent, viewW: Int, vi
                 event.getX(0), event.getY(0), p.x, p.y, nowMs,
             )
             val slot = allocTouchSlot(event.getPointerId(0))
+            if (slot < 0) return true
             val bit = 1 shl slot
             touchCoordX[slot] = p.x
             touchCoordY[slot] = p.y
@@ -807,6 +824,7 @@ internal fun MainActivityV2.handleNativeTouch(event: MotionEvent, viewW: Int, vi
             val idx = event.actionIndex
             val p = normAt(idx) ?: return true
             val slot = allocTouchSlot(event.getPointerId(idx))
+            if (slot < 0) return true
             val bit = 1 shl slot
             touchCoordX[slot] = p.x
             touchCoordY[slot] = p.y
@@ -1042,6 +1060,36 @@ internal fun MainActivityV2.cancelTouchPointerGesture() {
     inputHandler.removeCallbacks(touchRecognizerTimer)
     dispatchRecognizerCommands(touchPointerRecognizer.onCancel())
     touchGestureActive = false
+}
+
+/**
+ * 新会话建连/重连时复位本地视图与手势状态：
+ * 上一场残留的 viewZoom > 1.05 会把单指输入一直拦截成本地平移（单指点击/上滑全部失效），
+ * 残留的原生触点、拖拽按键与惯性也必须清掉，否则只能重启进程才能恢复。
+ */
+internal fun MainActivityV2.resetInputStateForNewSession() {
+    cancelActiveNativeTouches()
+    cancelTouchPointerGesture()
+    stopTwoFingerFling()
+    setZoom(1f)
+    zoomDragPrimed = false
+    zoomDragged = false
+    zoomPrevSpan = 0f
+    zoomBaseSpan = 0f
+    zoomBaseCx = 0f
+    zoomBaseCy = 0f
+    zoomPanPrevCx = 0f
+    zoomPanPrevCy = 0f
+    pinchActive = false
+    pinchConsumedGesture = false
+    twoFingerScrollLocked = false
+    twoFingerScrollActive = false
+    twoFingerScrollCooldown = false
+    multiFingerConsumed = false
+    if (mouseButtonsHeld != 0 || mouseSyntheticPrimary) {
+        mouseSyntheticPrimary = false
+        syncMouseButtons(0)
+    }
 }
 
 internal fun MainActivityV2.handlePointerModelTouch(event: MotionEvent, viewW: Int, viewH: Int): Boolean {

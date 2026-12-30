@@ -60,8 +60,10 @@ namespace tethrlink::stream
 
     private:
         struct Impl;
-        explicit GstStreamPipeline(std::unique_ptr<Impl> impl) noexcept;
-        std::unique_ptr<Impl> impl_;
+        explicit GstStreamPipeline(std::shared_ptr<Impl> impl) noexcept;
+        // 共享所有权：管线线程卡死在 GStreamer 内部被 detach 时，由线程自身持有
+        // 最后一个引用，避免 Impl 被提前析构造成悬空访问。
+        std::shared_ptr<Impl> impl_;
     };
 
 }  // namespace tethrlink::stream

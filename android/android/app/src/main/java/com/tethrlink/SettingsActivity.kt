@@ -34,12 +34,12 @@ class SettingsActivity : AppCompatActivity() {
         // 用户看到「关于」写着 0.9.4 而安装包是 2.0.2，只会以为装错了。
         // 注意不能用 const：const 要求编译期常量，而 BuildConfig 是静态字段。
         val APP_VERSION           = "v" + BuildConfig.VERSION_NAME
-        const val GITHUB_URL      = "https://github.com/princesavsaviya/TethrLink"
+        const val GITHUB_URL      = "https://github.com/H-000-H/tethrlink"
         // ── 上游署名（GPL-3.0 要求保留来源与版权声明，不要删）──────────────
         // 本应用是 princesavsaviya/TethrLink 的派生作品，整体同样以 GPL-3.0
         // 分发。界面上必须能看出来源，仓库里另有 LICENSE / NOTICE 两份全文。
-        const val UPSTREAM_AUTHOR  = "princesavsaviya"
-        const val UPSTREAM_PROJECT = "TethrLink"
+        const val UPSTREAM_AUTHOR  = "H-000-H"
+        const val UPSTREAM_PROJECT = "tethrlink"
         const val LICENSE_NAME     = "GNU General Public License v3.0"
     }
 
@@ -100,7 +100,7 @@ class SettingsActivity : AppCompatActivity() {
 
         // 上游署名行：来源 + 许可，一眼可见（GPL-3.0 的署名要求）
         findViewById<TextView>(R.id.tvUpstream).text =
-            "派生自 $UPSTREAM_AUTHOR/$UPSTREAM_PROJECT（$LICENSE_NAME）\n" +
+            "$UPSTREAM_AUTHOR/$UPSTREAM_PROJECT（$LICENSE_NAME）\n" +
             "本应用同样以 GPL-3.0 分发"
 
         findViewById<Button>(R.id.btnLicense).setOnClickListener { showLicense() }

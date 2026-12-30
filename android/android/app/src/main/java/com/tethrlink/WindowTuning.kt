@@ -6,6 +6,7 @@ import android.view.View
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
+import com.tethrlink.settings.reapplySurfaceScaling
 /**
  * 从 MainActivityV2 拆出来的。
  *
@@ -168,8 +169,32 @@ import androidx.core.view.WindowInsetsControllerCompat
 
     // ── Orientation helpers ───────────────────────────────────────────────────
 
+    /**
+     * 投屏期间锁定屏幕方向（默认横屏），按 [MainActivityV2.streamLandscape]
+     * 选横/竖。用固定的 LANDSCAPE / PORTRAIT 而不是 SENSOR_LANDSCAPE：
+     * 投屏中不能跟着平板的自动旋转/传感器乱转。
+     */
+    internal fun MainActivityV2.applyStreamOrientation() {
+        requestedOrientation = if (streamLandscape)
+            ActivityInfo.SCREEN_ORIENTATION_LANDSCAPE
+        else
+            ActivityInfo.SCREEN_ORIENTATION_PORTRAIT
+        findViewById<android.widget.Button>(R.id.orientationBtn)?.text =
+            if (streamLandscape) "竖屏" else "横屏"
+        // 旋转会改父容器尺寸，重新按当前缩放模式铺一次画面
+        surfaceView.post { reapplySurfaceScaling() }
+    }
+
+    /** 进入投屏：默认横屏并锁定。 */
     internal fun MainActivityV2.lockToLandscape() {
-        requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
+        streamLandscape = true
+        applyStreamOrientation()
+    }
+
+    /** 看板里的横/竖切换按钮。 */
+    internal fun MainActivityV2.toggleStreamOrientation() {
+        streamLandscape = !streamLandscape
+        applyStreamOrientation()
     }
 
 

@@ -48,6 +48,7 @@ jobs:
             dist/tethrlink-linux-amd64.deb
             dist/tethrlink-linux-x86_64.rpm
             dist/tethrlink-linux-x86_64.pkg.tar.zst
+            dist/tethrlink-linux-x64.tar.gz
 
   windows:
     name: Windows exe bundle
@@ -86,14 +87,18 @@ jobs:
       - name: Configure & Build tethrlink-core.exe (MSVC)
         shell: pwsh
         run: |
+          $ver = "$env:RELEASE_TAG" -replace '^v',''
           cmake -S server-cpp -B server-cpp/build -G Ninja -DCMAKE_BUILD_TYPE=Release `
-            -DOPUS_ROOT="$PWD/build/opus-win/install"
+            -DOPUS_ROOT="$PWD/build/opus-win/install" `
+            -DTETHRLINK_VERSION="$ver"
           cmake --build server-cpp/build --parallel
 
       - name: Configure & Build tethrlink-server.exe (Qt 6 UI)
         shell: pwsh
         run: |
-          cmake -S qt-server -B qt-server/build -G Ninja -DCMAKE_BUILD_TYPE=Release
+          $ver = "$env:RELEASE_TAG" -replace '^v',''
+          cmake -S qt-server -B qt-server/build -G Ninja -DCMAKE_BUILD_TYPE=Release `
+            -DTETHRLINK_VERSION="$ver"
           cmake --build qt-server/build --parallel
 
       - name: Package portable Windows bundle
@@ -102,13 +107,26 @@ jobs:
           New-Item -ItemType Directory -Force -Path dist/tethrlink-win64 | Out-Null
           Copy-Item server-cpp/build/tethrlink-core.exe dist/tethrlink-win64/
           Copy-Item qt-server/build/tethrlink-server.exe dist/tethrlink-win64/
+          Copy-Item qt-server/packaging/tethrlink-server.svg dist/tethrlink-win64/
+          Copy-Item qt-server/packaging/tethrlink-server.png dist/tethrlink-win64/
+          Copy-Item qt-server/packaging/tethrlink-server.ico dist/tethrlink-win64/
           windeployqt --release --no-translations --no-opengl-sw dist/tethrlink-win64/tethrlink-server.exe
-          Compress-Archive -Path dist/tethrlink-win64/* -DestinationPath dist/tethrlink-windows-x64.zip -Force
+
+          # 打成 NSIS 单文件 exe（双击静默解压并启动，不再产出 zip 压缩包）
+          $makensis = "C:\Program Files (x86)\NSIS\makensis.exe"
+          if (-not (Test-Path $makensis)) {
+            choco install nsis -y --no-progress
+          }
+          if (-not (Test-Path $makensis)) {
+            $makensis = (Get-Command makensis.exe -ErrorAction SilentlyContinue).Source
+          }
+          if (-not $makensis) { throw "makensis.exe not found" }
+          & $makensis /D"OUTFILE=$PWD\dist\tethrlink-windows-x64.exe" /D"BUNDLEDIR=$PWD\dist\tethrlink-win64" /D"ICONFILE=$PWD\qt-server\packaging\tethrlink-server.ico" packaging\windows\tethrlink-installer.nsi
 
       - uses: actions/upload-artifact@v4
         with:
           name: windows-bundle
-          path: dist/tethrlink-windows-x64.zip
+          path: dist/tethrlink-windows-x64.exe
 
   android:
     name: Android APK
@@ -116,19 +134,19 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Setup JDK 17
+      - name: Setup JDK 21
         uses: actions/setup-java@v5
         with:
           distribution: 'temurin'
-          java-version: '17'
+          java-version: '21'
 
-      - name: Install Android SDK components (API 35, CMake 3.22.1, NDK)
+      - name: Install Android SDK components (API 36, Build Tools 37.0.0, CMake 3.22.1, NDK)
         run: |
           SDK_ROOT="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
           SDKMGR="$(command -v sdkmanager || ls "$SDK_ROOT"/cmdline-tools/*/bin/sdkmanager | sort -V | tail -n 1)"
           echo "Using sdkmanager: $SDKMGR (SDK_ROOT=$SDK_ROOT)"
           yes | "$SDKMGR" --licenses >/dev/null || true
-          "$SDKMGR" "platforms;android-35" "build-tools;35.0.0" "cmake;3.22.1" "ndk;26.1.10909125"
+          "$SDKMGR" "platforms;android-36" "build-tools;37.0.0" "cmake;3.22.1" "ndk;26.1.10909125"
 
       - name: Setup Gradle cache
         uses: gradle/actions/setup-gradle@v4
@@ -136,6 +154,13 @@ jobs:
       - name: Build Debug APK
         working-directory: android/android
         run: |
+          ver="${RELEASE_TAG#v}"
+          ifs_old="$IFS"; IFS=.; set -- $ver; IFS="$ifs_old"
+          code=$(( ${1:-0} * 10000 + ${2:-0} * 100 + ${3:-0} ))
+          sed -i -E \
+            -e "s/versionCode   = [0-9]+/versionCode   = ${code}/" \
+            -e "s/versionName   = \"[^\"]+\"/versionName   = \"${ver}\"/" \
+            app/build.gradle.kts
           chmod +x ./gradlew
           ./gradlew :app:assembleDebug --no-daemon
 
@@ -164,8 +189,10 @@ jobs:
           mv dist/tethrlink-linux-amd64.deb "release/tethrlink-${ver}-linux-amd64.deb"
           mv dist/tethrlink-linux-x86_64.rpm "release/tethrlink-${ver}-linux-x86_64.rpm"
           mv dist/tethrlink-linux-x86_64.pkg.tar.zst "release/tethrlink-${ver}-linux-x86_64.pkg.tar.zst"
-          mv dist/tethrlink-windows-x64.zip "release/tethrlink-${ver}-windows-x64.zip"
+          mv dist/tethrlink-linux-x64.tar.gz "release/tethrlink-${ver}-linux-x64.tar.gz"
+          mv dist/tethrlink-windows-x64.exe "release/tethrlink-${ver}-windows-x64.exe"
           mv dist/app-debug.apk "release/tethrlink-${ver}-android.apk"
+          (cd release && sha256sum *.deb *.rpm *.pkg.tar.zst *.tar.gz *.exe *.apk > SHA256SUMS)
           sed -e "s/__TAG__/${RELEASE_TAG}/g" -e "s/__VER__/${ver}/g" \
             .github/release-notes.md > release-notes.md
           ls -lh release/

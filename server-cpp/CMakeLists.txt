@@ -33,6 +33,15 @@ project(tethrlink-server
     DESCRIPTION "TethrLink 服务端（C++ 重写，逐步从 Python 迁移）"
     LANGUAGES C CXX)
 
+# 版本号：优先命令行传入（发布流水线按 tag 注入），否则读仓库根目录 VERSION。
+if(NOT DEFINED TETHRLINK_VERSION)
+    file(STRINGS "${CMAKE_CURRENT_SOURCE_DIR}/../VERSION" _tl_ver LIMIT_COUNT 1)
+    string(STRIP "${_tl_ver}" TETHRLINK_VERSION)
+    if(TETHRLINK_VERSION STREQUAL "")
+        set(TETHRLINK_VERSION "0.0.0")
+    endif()
+endif()
+
 set(CMAKE_CXX_STANDARD 23)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 # 要标准库行为一致，不要 gnu++23 的方言扩展
@@ -95,6 +104,7 @@ if(WIN32)
         WINVER=0x0A00
         NOMINMAX
         UNICODE
+        TETHRLINK_VERSION="${TETHRLINK_VERSION}"
     )
     target_link_libraries(tethrlink-server PRIVATE
         parson
@@ -383,7 +393,9 @@ target_compile_options(tethrlink-server PRIVATE
     -Wformat=2
 )
 
-target_compile_definitions(tethrlink-server PRIVATE _GLIBCXX_ASSERTIONS)
+target_compile_definitions(tethrlink-server PRIVATE
+    _GLIBCXX_ASSERTIONS
+    TETHRLINK_VERSION="${TETHRLINK_VERSION}")
 
 # ── 测试 ────────────────────────────────────────────────────────────────────
 enable_testing()

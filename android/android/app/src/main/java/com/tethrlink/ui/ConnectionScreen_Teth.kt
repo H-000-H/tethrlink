@@ -61,7 +61,7 @@ fun ConnectionScreen_Teth(
     discoveredAddress: String? = null,
     onEnableTether: () -> Unit,
     onStartExtending: () -> Unit,
-    onTestAndRecommend: () -> Unit = {},
+    onTestDevice: (RegisteredDevice) -> Unit = {},
     measureStatus: String? = null,
     onConnectToLastKnown: () -> Unit,
     onConnectManual: (String, String, Int) -> Unit = { _, _, _ -> },
@@ -169,9 +169,9 @@ fun ConnectionScreen_Teth(
                 // ── 已注册设备表（屏幕墙快速切换）────────────────────────────
                 TethGroup(
                     title = L("已注册设备（屏幕墙）", "Registered Devices"),
-                    subtitle = L(
-                        "每台电脑独立记住地址、接入方式与配对密钥；点击即可一键切换并连接，无需反复手填。",
-                        "Each PC keeps its own address, transport, and pairing key. Tap to switch and connect.",
+                    subtitle = measureStatus ?: L(
+                        "每台电脑独立记住地址、接入方式与配对密钥；发现/扫描到的电脑会自动登记到这里，点「测速」对单台设备测链路并推荐配置。",
+                        "Each PC keeps its own address, transport, and pairing key. Discovered PCs are registered here automatically; tap Test on a device to measure its link.",
                     ),
                     headerAction = {
                         Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
@@ -273,6 +273,13 @@ fun ConnectionScreen_Teth(
                                     primary = false,
                                     compact = true,
                                     onClick = { editingDevice = dev },
+                                )
+                                Spacer(Modifier.width(6.dp))
+                                TethButton(
+                                    text = L("测速", "Test"),
+                                    primary = false,
+                                    compact = true,
+                                    onClick = { onTestDevice(dev) },
                                 )
                                 Spacer(Modifier.width(6.dp))
                                 TethButton(
@@ -488,6 +495,27 @@ fun ConnectionScreen_Teth(
                                          1 to L("仅 TCP", "TCP only"),
                                          2 to L("仅 UDP", "UDP only")),
                         onSelect = onTransportChange,
+                    )
+                    TethDivider()
+                    TethExplainRow(
+                        title = L("P2P（UDP 直连）触发条件", "P2P / UDP trigger conditions"),
+                        chip = L("说明", "Info"),
+                        body = L(
+                            "同时满足才会尝试 P2P：① 电脑端启用 UDP 通道，并在握手后返回 UDP 坐标；" +
+                                "② 本端传输没有选「仅 TCP」。\n" +
+                                "尝试顺序：同网段直连 → 公网 STUN 地址打洞 → 握手地址（虚拟组网/兜底）打洞；" +
+                                "跨网段总预算约 2.6 秒，并给兜底地址预留 0.7 秒。\n" +
+                                "只有双向打洞确认成功，视频才走 UDP；失败或超时会自动回落 TCP（选「仅 UDP」则直接报错）。" +
+                                "运行中 UDP 中断时，服务端会通知回退，客户端自动切回 TCP 不断流。",
+                            "P2P is attempted only when: ① the PC has UDP enabled and returns a UDP " +
+                                "coordinate after the handshake; ② the transport is not set to TCP only.\n" +
+                                "Candidate order: same-subnet direct → public STUN hole punch → " +
+                                "handshake address (overlay/fallback); the WAN budget is ~2.6s with 0.7s " +
+                                "reserved for the fallback address.\n" +
+                                "Video uses UDP only after the punch is confirmed both ways; otherwise it " +
+                                "falls back to TCP (UDP-only mode reports an error). If UDP drops mid-session " +
+                                "the server signals a fallback and the client switches to TCP without stalling.",
+                        ),
                     )
                     if (tailscaleAddr) {
                         TethDivider()
@@ -743,19 +771,6 @@ fun ConnectionScreen_Teth(
                 }
                 Spacer(Modifier.height(TethSpace.section))
 
-                TethGroup(L("链路", "Link")) {
-                    TethRow(
-                        title = L("测速并推荐配置", "Speed test & recommend"),
-                        subtitle = measureStatus ?: L(
-                            "测一遍链路带宽，自动给出帧率/分辨率/码率",
-                            "Measure the link and pick fps/resolution/bitrate",
-                        ),
-                        onClick = onTestAndRecommend,
-                        trailing = { Text("›", color = TethColor.textThird, fontSize = 18.sp) },
-                    )
-                }
-                Spacer(Modifier.height(TethSpace.section))
-
                 TethGroup(
                     L("运行日志", "Log"),
                     subtitle = L("${logLines.size} 条记录",
@@ -796,8 +811,8 @@ fun ConnectionScreen_Teth(
                 TethGroup(L("关于", "About")) {
                     TethRow(
                         title = L("版本", "Version"),
-                        subtitle = L("派生自 princesavsaviya/TethrLink · GPL-3.0",
-                                     "Derived from princesavsaviya/TethrLink · GPL-3.0"),
+                        subtitle = L("H-000-H/tethrlink · GPL-3.0",
+                                     "H-000-H/tethrlink · GPL-3.0"),
                         trailing = {
                             Text("v" + BuildConfig.VERSION_NAME,
                                  color = TethColor.textThird, fontSize = 13.sp)
@@ -805,8 +820,16 @@ fun ConnectionScreen_Teth(
                     )
                     TethDivider()
                     TethRow(
-                        title = L("上游项目", "Upstream project"),
-                        subtitle = "github.com/princesavsaviya/TethrLink",
+                        title = L("检查更新", "Check for updates"),
+                        subtitle = L("当前 v${BuildConfig.VERSION_NAME} · 检查 GitHub 并安装最新版本",
+                                     "Current v${BuildConfig.VERSION_NAME} · Check GitHub and install the latest version"),
+                        onClick = { com.tethrlink.update.UpdateManager.checkAndPrompt(ctx, true) },
+                        trailing = { Text("↻", color = TethColor.textThird, fontSize = 16.sp) },
+                    )
+                    TethDivider()
+                    TethRow(
+                        title = L("项目主页", "Project"),
+                        subtitle = "github.com/H-000-H/tethrlink",
                         onClick = { openUrl(ctx, UPSTREAM_URL) },
                         trailing = { Text("↗", color = TethColor.textThird, fontSize = 14.sp) },
                     )
@@ -1063,6 +1086,8 @@ fun ConnectionScreen_Teth(
             initialMode = defaultMode,
             initialAddr = fallbackAddr,
             initialPsk = defaultPsk,
+            modeAddrs = addrs,
+            discoveredAddr = discoveredAddress.orEmpty(),
             canDelete = isEdit,
             onDismiss = {
                 if (isQr) onDismissPendingQr()
@@ -1098,6 +1123,8 @@ private fun DeviceEditorDialog(
     initialMode: String,
     initialAddr: String,
     initialPsk: String,
+    modeAddrs: Map<String, String> = emptyMap(),
+    discoveredAddr: String = "",
     canDelete: Boolean,
     onDismiss: () -> Unit,
     onDelete: () -> Unit,
@@ -1158,7 +1185,21 @@ private fun DeviceEditorDialog(
                             Modifier
                                 .clip(RoundedCornerShape(8.dp))
                                 .background(if (on) TethColor.accent else TethColor.surfaceAlt)
-                                .clickableNoRipple { devMode = m }
+                                .clickableNoRipple {
+                                    if (devMode != m) {
+                                        devMode = m
+                                        if (m != "usb") {
+                                            // 切换绑定模式时同步切换该模式已记住的地址，
+                                            // 没有则用发现的局域网地址（避免沿用上一模式的 100.x / 172.x）。
+                                            val saved = modeAddrs[m].orEmpty().trim()
+                                            addrText = when {
+                                                saved.isNotBlank() -> saved
+                                                m == "wifi" && discoveredAddr.isNotBlank() -> discoveredAddr
+                                                else -> ""
+                                            }
+                                        }
+                                    }
+                                }
                                 .padding(horizontal = 12.dp, vertical = 6.dp),
                         ) {
                             Text(
@@ -1370,7 +1411,7 @@ private fun StatusCard(
 
 private data class Quad<A, B, C, D>(val a: A, val b: B, val c: C, val d: D)
 
-private const val UPSTREAM_URL = "https://github.com/princesavsaviya/TethrLink"
+private const val UPSTREAM_URL = "https://github.com/H-000-H/tethrlink"
 
 private fun openUrl(ctx: android.content.Context, url: String) {
     runCatching {

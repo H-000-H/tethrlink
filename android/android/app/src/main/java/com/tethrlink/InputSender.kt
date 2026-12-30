@@ -239,7 +239,9 @@ internal fun keyCodeToHid(kc: Int): Int? {
 internal fun MainActivityV2.hidForKey(e: android.view.KeyEvent): Pair<Int, Int>? {
         val meta = e.metaState
         val m = (if ((meta and android.view.KeyEvent.META_CTRL_ON) != 0) InputCodec.Mods.CTRL else 0) or
-                (if ((meta and android.view.KeyEvent.META_ALT_ON) != 0) InputCodec.Mods.ALT else 0)
+                (if ((meta and android.view.KeyEvent.META_ALT_ON) != 0) InputCodec.Mods.ALT else 0) or
+                (if ((meta and android.view.KeyEvent.META_SHIFT_ON) != 0) InputCodec.Mods.SHIFT else 0) or
+                (if ((meta and android.view.KeyEvent.META_META_ON) != 0) InputCodec.Mods.META else 0)
         // 修饰键：HID 里它们是**独立的 usage**（0xE0~0xE7），没有 unicodeChar。
         // 以前它们走到 `u < 0x20` 那一行被直接丢掉，所以 Ctrl / Shift / Alt
         // 从来没发到过电脑 —— 组合键"只有修饰键、没有字母"的另一半原因就在
@@ -285,10 +287,11 @@ internal fun MainActivityV2.hidForKey(e: android.view.KeyEvent): Pair<Int, Int>?
 
 
     /** 纯命令键（退格/回车/方向键/快捷组合键），HID 用法码。 */
-internal fun MainActivityV2.sendKeyHid(usage: Int, ctrl: Boolean = false, alt: Boolean = false) {
+internal fun MainActivityV2.sendKeyHid(usage: Int, ctrl: Boolean = false, alt: Boolean = false, meta: Boolean = false) {
         if (!inputSupported) return
         val out = inputOutputStream ?: return
-        val m = (if (ctrl) InputCodec.Mods.CTRL else 0) or (if (alt) InputCodec.Mods.ALT else 0)
+        val m = (if (ctrl) InputCodec.Mods.CTRL else 0) or (if (alt) InputCodec.Mods.ALT else 0) or
+                (if (meta) InputCodec.Mods.META else 0)
         ioScope.launch {
             try {
                 synchronized(inputWriteLock) {
@@ -547,9 +550,30 @@ internal fun MainActivityV2.pumpInputWrites(out: java.io.OutputStream) {
                     val stateExtra = 0x8000 or
                         (udpTrackTouchMask and 0x03FF) or
                         ((udpTrackMouseMask and 0x07) shl 10)
-                    if (udpRtBatch.isNotEmpty() && !udp.sendInput(udpRtBatch, hasEdge, stateExtra, releasedAny)) {
-                        // UDP 瞬时发送失败时无缝回退 TCP，绝不丢事件。
-                        tcpBatch.addAll(0, udpRtBatch)
+                    if (udpRtBatch.isNotEmpty()) {
+                        // 按单包载荷上限分组，每组恰好一个 UDP 报文（原子成败）：
+                        // 避免一个大包拆成多报文后部分发出再失败，整批重走 TCP 导致点击/滚轮重复执行。
+                        val failedRt = ArrayList<ByteArray>()
+                        var s = 0
+                        while (s < udpRtBatch.size) {
+                            var e = s
+                            var bytes = 0
+                            while (e < udpRtBatch.size) {
+                                val sz = udpRtBatch[e].size
+                                if (e > s && bytes + sz > com.tethrlink.net.Rudp.MAX_CHUNK) break
+                                bytes += sz
+                                e++
+                            }
+                            val group = udpRtBatch.subList(s, e)
+                            val lastGroup = e == udpRtBatch.size
+                            val groupHasEdge = hasEdge && (group.any { isEdgeRealtimeFrame(it) })
+                            if (!udp.sendInput(group, groupHasEdge, stateExtra, lastGroup && releasedAny)) {
+                                failedRt.addAll(group)
+                            }
+                            s = e
+                        }
+                        // 仅把未发出的组无缝回退 TCP，绝不丢事件也不重发已发出的帧。
+                        if (failedRt.isNotEmpty()) tcpBatch.addAll(0, failedRt)
                     }
                     if (tcpBatch.isEmpty()) continue
                 } else {

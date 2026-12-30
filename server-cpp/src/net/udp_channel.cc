@@ -32,7 +32,7 @@ namespace tethrlink::net
         if (!is_poke(data))
             return out;
         std::size_t off = kPokeMagic.size();
-        while (off + 6 <= data.size() && out.size() < 4)
+        while (off + 6 <= data.size() && out.size() < 8)
         {
             const std::uint32_t ip = (static_cast<std::uint32_t>(data[off]) << 24)
                                    | (static_cast<std::uint32_t>(data[off + 1]) << 16)

@@ -69,6 +69,9 @@ namespace tethrlink::win32
 
         void shutdown() noexcept;
 
+        /** 仅释放 Desktop Duplication（保留 D3D11 设备与纹理池），下次 acquire 自动重建。 */
+        void reset_duplication() noexcept { release_duplication(); }
+
         enum class AcquireStatus
         {
             FrameReady,  // 成功抓取并已 GPU 转为 NV12 写入当前输出纹理

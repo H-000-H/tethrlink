@@ -14,6 +14,7 @@ namespace tethrlink::app
           core_(cfg_, core::SessionSink{
                           .log =
                               [this](const std::string &line) {
+                                  std::lock_guard<std::mutex> lk(log_mutex_);
                                   if (log_sink_)
                                       log_sink_(line);
                               },
@@ -31,12 +32,14 @@ namespace tethrlink::app
 
     ServerBackend::~ServerBackend()
     {
-        // ServerCore 的析构自己会 stop()，这里不用重复调 ——
-        // 但显式写一句是为了提醒：本类没有别的资源要在析构里收。
+        // core_ 声明在 state_ / log_sink_ 之前，成员逆序析构会先销毁 log_sink_。
+        // 必须在析构函数体里先停掉 core_ 并 join 所有会话线程，防止收尾回调踩到已析构成员。
+        core_.stop();
     }
 
     void ServerBackend::set_log_sink(std::function<void(const std::string &)> sink)
     {
+        std::lock_guard<std::mutex> lk(log_mutex_);
         log_sink_ = std::move(sink);
     }
 

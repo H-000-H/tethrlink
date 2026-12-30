@@ -55,6 +55,7 @@ import com.tethrlink.settings.requestedResolution
 import com.tethrlink.settings.requestedTouchMode
 import com.tethrlink.settings.requestedTransport
 import com.tethrlink.settings.resolveMirrorDefault
+import com.tethrlink.settings.sanitizeModeAddrs
 import com.tethrlink.settings.saveAdapt
 import com.tethrlink.settings.saveAdaptFloor
 import com.tethrlink.settings.saveAddrFor
@@ -130,6 +131,7 @@ import com.tethrlink.ui.confirmPower
 import com.tethrlink.ui.hideFailBanner
 import com.tethrlink.ui.showConnectFailureDialog
 import com.tethrlink.ui.showFailBanner
+import com.tethrlink.ui.showServerNoticeBanner
 import com.tethrlink.ui.showTailscaleFailureDialog
 // 新版连接页：版式照桌面服务端重写（白底卡片、标题在卡片外、一行一个设置项）。
 // 旧的 ConnectionScreen_OptionC 仍保留在工程里，需要回退时只改这一行。
@@ -206,6 +208,16 @@ class MainActivityV2 : AppCompatActivity() {
      * 继续，不重连、不重建管线。
      */
     internal val CONTROL_SUBTYPE_FALLBACK = 3
+
+    /**
+     * 带内信令 subtype=4：服务端编码器提醒（value 是位掩码，见下）。
+     * 只在握手 flags bit5 置位时才会收到；不是会话结束，弹顶部横幅提醒用户。
+     */
+    internal val CONTROL_SUBTYPE_NOTICE = 4
+    internal val SERVER_NOTICE_HEVC_MISSING = 0x01
+    internal val SERVER_NOTICE_AV1_MISSING = 0x02
+    internal val SERVER_NOTICE_JPEG_MISSING = 0x04
+    internal val SERVER_NOTICE_SOFTWARE_ENCODER = 0x08
 
     // ── Timeout constants ─────────────────────────────────────────────────────
     internal val CONNECT_TIMEOUT_MS    = 5000
@@ -462,6 +474,8 @@ class MainActivityV2 : AppCompatActivity() {
      * 读-判断-写三步之间都有竞态窗口。
      */
     internal val connecting = java.util.concurrent.atomic.AtomicBoolean(false)
+    /** 连接进行中又收到的新目标（切换设备/手填地址），旧尝试结束后立即改连。 */
+    @Volatile internal var pendingConnect: Pair<String, Int>? = null
 
     /** UDP 帧解密失败计数（见 onUdpFrame 里的说明）。 */
     internal val udpDecryptFails = java.util.concurrent.atomic.AtomicLong(0)
@@ -498,6 +512,8 @@ class MainActivityV2 : AppCompatActivity() {
     // finally block that restarts discovery, so a fresh listener could see
     // "still streaming" and exit before its first receive().
     @Volatile internal var streaming = false
+    /** 投屏期间锁定的方向：true = 横屏（默认），false = 竖屏；不跟随系统自动旋转。 */
+    @Volatile internal var streamLandscape = true
         set(value) {
             field = value
             // 投屏开关直接决定"要不要藏起 Android 自己的鼠标箭头"，
@@ -603,6 +619,10 @@ class MainActivityV2 : AppCompatActivity() {
                 startStreamingFromMode()
             } else if (dev.host.isNotBlank()) {
                 if (dev.mode == "wifi") preferManualWifiAddr = true
+                // 目标明确：同步更新重试/失败提示使用的地址，避免沿用上一次
+                // 测试遗留的局域网 IP（例如 Tailscale 模式下却显示 172.x）。
+                lastKnownIp = dev.host
+                lastKnownPort = dev.port
                 startStreaming(dev.host, dev.port)
             }
         }
@@ -939,9 +959,10 @@ class MainActivityV2 : AppCompatActivity() {
         installCrashLogger()
         setContentView(R.layout.activity_main)
         com.tethrlink.ui.TethTheme.load(this)
+        com.tethrlink.update.UpdateManager.checkAndPrompt(this)
 
         // 首次升级自动迁移旧版地址与 PSK 到多设备注册表
-        registeredDevicesState.value = com.tethrlink.input.DeviceRegistry.seedFromLegacyIfEmpty(
+        com.tethrlink.input.DeviceRegistry.seedFromLegacyIfEmpty(
             ctx = this,
             legacyMode = savedMode(),
             legacyAddrs = mapOf(
@@ -951,7 +972,25 @@ class MainActivityV2 : AppCompatActivity() {
             ),
             legacyPsk = com.tethrlink.input.PairingStore.load(this),
         )
-        activeDeviceIdState.value = com.tethrlink.input.DeviceRegistry.activeId(this)
+        // 修复旧测试遗留的错误绑定（如 Wi-Fi 条目填了 100.x 组网地址），
+        // 并让全局"模式 + 地址"始终吃当前激活设备的绑定，而不是被测试
+        // 改脏的旧 addr_* 槽位覆盖。
+        val devices = com.tethrlink.input.DeviceRegistry.repairBindings(this)
+        registeredDevicesState.value = devices
+        val activeId = com.tethrlink.input.DeviceRegistry.activeId(this)
+        val active = devices.firstOrNull { it.id == activeId } ?: devices.firstOrNull()
+        if (active != null) {
+            if (active.id != activeId) com.tethrlink.input.DeviceRegistry.setActiveId(this, active.id)
+            if (savedMode() != active.mode) saveMode(active.mode)
+            if (active.mode != "usb" && active.host.isNotBlank()) {
+                saveAddrFor(active.mode, active.host, active.port)
+            }
+            reloadSettingsForMode()
+            activeDeviceIdState.value = active.id
+        } else {
+            activeDeviceIdState.value = null
+        }
+        sanitizeModeAddrs()
 
         composeUiContainer = findViewById(R.id.composeUiContainer)
         composeUiContainer.setContent {
@@ -972,7 +1011,7 @@ class MainActivityV2 : AppCompatActivity() {
                         startActivity(Intent(Settings.ACTION_WIRELESS_SETTINGS))
                     }
                 },
-                onTestAndRecommend = { testAndRecommend() },
+                onTestDevice = { dev -> testAndRecommend(dev) },
                 measureStatus = measureStatusState.value,
                 onStartExtending = { startStreamingFromMode() },
                 onConnectToLastKnown = {
@@ -987,6 +1026,8 @@ class MainActivityV2 : AppCompatActivity() {
                     // 别让自动发现抢走。手填值优先。
                     if (m == "wifi") preferManualWifiAddr = true
                     userEndedSession = false   // 用户明确要连，解除封锁
+                    lastKnownIp = host
+                    lastKnownPort = port
                     startStreaming(host, port)
                 },
                 initialAddrs = mapOf(
@@ -997,9 +1038,22 @@ class MainActivityV2 : AppCompatActivity() {
                 initialMode = savedMode(),
                 onModeChange = { m ->
                     saveMode(m)          // 先把模式落盘，pKey() 才会指向新模式的键
-                    // 这里**不做**"用上次连接地址预填"：USB 下的 lastKnownIp 是
-                    // 10.18.25.x（USB 共享网段），填进 Tailscale 必然连不上，
-                    // 比空着更容易误导。空着时界面会显示"未设置"，点一下就能填。
+                    // 模式选择与已注册设备绑定：切到某模式时，如果注册表里
+                    // 有绑定该模式的设备，自动切到最近使用的那台并采用它的
+                    // 地址，后续连接直接吃已注册设备的绑定。
+                    val devices = registeredDevicesState.value
+                    val current = devices.firstOrNull { it.id == activeDeviceIdState.value }
+                    if (current != null && current.mode != m) {
+                        val same = devices.filter { it.mode == m }
+                            .maxByOrNull { it.lastConnectedMs }
+                        if (same != null) {
+                            if (same.mode != "usb" && same.host.isNotBlank()) {
+                                saveAddrFor(same.mode, same.host, same.port)
+                            }
+                            com.tethrlink.input.DeviceRegistry.setActiveId(this, same.id)
+                            activeDeviceIdState.value = same.id
+                        }
+                    }
                     reloadSettingsForMode()
                 },
                 selectedFps = fpsState.value,
@@ -1350,6 +1404,10 @@ class MainActivityV2 : AppCompatActivity() {
             resetViewBtn.text = "视图 100%"
             streamOverlay.visibility = View.GONE
         }
+        findViewById<android.view.View>(R.id.orientationBtn)?.setOnClickListener {
+            toggleStreamOrientation()
+            streamOverlay.visibility = View.GONE
+        }
 
         // 触摸常用键行：Esc / 桌面(Win) / 回车 / 退格
         findViewById<android.view.View>(R.id.keyEscBtn)?.setOnClickListener {
@@ -1357,7 +1415,8 @@ class MainActivityV2 : AppCompatActivity() {
             streamOverlay.visibility = View.GONE
         }
         findViewById<android.view.View>(R.id.keyWinBtn)?.setOnClickListener {
-            sendKeyHid(0xE3)
+            // 「PC 桌面」= 显示桌面：发送 Win+D（HID 'd' = 0x07，修饰位 META），不是单按 Win 打开开始菜单。
+            sendKeyHid(0x07, meta = true)
             streamOverlay.visibility = View.GONE
         }
         findViewById<android.view.View>(R.id.keyEnterBtn)?.setOnClickListener {
@@ -1616,6 +1675,8 @@ class MainActivityV2 : AppCompatActivity() {
     internal val twoFingerSensState = mutableStateOf(1.0f)
     /** 当前会话的服务端是否原生支持多点触控（Windows InjectTouchInput / Linux libei → nt=1）。 */
     @Volatile internal var hostNativeTouch = false
+    /** 当前会话的服务端是否为 Linux（caps `os=linux`）：单指改走触控板模型，Windows 保留原生触控。 */
+    @Volatile internal var hostIsLinux = false
     @Volatile internal var hostUdpInput = false
     @Volatile internal var activeGcmSession = false
 
@@ -1806,6 +1867,30 @@ class MainActivityV2 : AppCompatActivity() {
         // Snapshot — the caller keeps mutating `logLines`, and Compose needs
         // a value that won't change underneath it.
         logState.value = logLines.toList()
+    }
+
+    /**
+     * 服务端编码器提醒（带内信令 subtype=4）。调用点已包在 runOnUiThread 里。
+     *
+     * 电脑端缺 H.265/AV1/JPEG 编码器只能回退 H.264，或者只能用软件 H.264
+     * （卡顿、CPU 高）时，以前只有电脑端日志里有一行，平板上完全无感 ——
+     * 用户根本不知道自己在跑什么编码。这里用顶部常驻横幅 + 日志提醒。
+     */
+    internal fun applyServerNotice(mask: Int) {
+        val parts = mutableListOf<String>()
+        if ((mask and SERVER_NOTICE_HEVC_MISSING) != 0)
+            parts += "电脑端缺少 HEVC (H.265) 编码器，本次已回退到 H.264"
+        if ((mask and SERVER_NOTICE_AV1_MISSING) != 0)
+            parts += "电脑端缺少 AV1 编码器，本次已回退到 H.264"
+        if ((mask and SERVER_NOTICE_JPEG_MISSING) != 0)
+            parts += "电脑端缺少 JPEG 编码器，本次已回退到 H.264"
+        if ((mask and SERVER_NOTICE_SOFTWARE_ENCODER) != 0)
+            parts += "电脑端没有可用的硬件 H.264 编码器，正在用软件编码（可能卡顿/CPU 占用高）"
+        if (parts.isEmpty())
+            parts += "电脑端编码器异常（code=$mask）"
+        val msg = "⚠ " + parts.joinToString("；")
+        appendLog(msg)
+        showServerNoticeBanner(msg)
     }
 
     /** "host:port" / "host" → Pair；主机名为空时返回 null。 */
@@ -2236,6 +2321,13 @@ class MainActivityV2 : AppCompatActivity() {
     // refreshDropChip() 已迁至 session/StatsBoard.kt
 
     // ── Device ID ─────────────────────────────────────────────────────────────
+
+    override fun onConfigurationChanged(newConfig: android.content.res.Configuration) {
+        super.onConfigurationChanged(newConfig)
+        // 看板里切换横/竖屏后父容器尺寸变了：重新按缩放模式铺画面并同步按钮文案
+        surfaceView.post { reapplySurfaceScaling() }
+        findViewById<Button>(R.id.orientationBtn)?.text = if (streamLandscape) "竖屏" else "横屏"
+    }
 
     override fun onDestroy() {
         super.onDestroy()

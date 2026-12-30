@@ -14,6 +14,7 @@
 #include <charconv>
 #include <cstddef>
 #include <functional>
+#include <mutex>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -78,7 +79,7 @@ namespace tethrlink::core
  */
     [[nodiscard]] auto make_refresh_io() -> RefreshIo;
 
-    /** 状态机。boost_on / boost_off 都持锁（由调用方保证），这里只做判定。 */
+    /** 状态机。boost_on / boost_off / boosted 内部持锁，可跨线程并发调用。 */
     class RefreshBoost
     {
     public:
@@ -90,10 +91,15 @@ namespace tethrlink::core
         /** 会话结束：确认是我们设的值才 delete。 */
         auto boost_off() -> bool;
 
-        [[nodiscard]] auto boosted() const noexcept -> bool { return boosted_; }
+        [[nodiscard]] auto boosted() const noexcept -> bool
+        {
+            std::lock_guard<std::mutex> lock(mu_);
+            return boosted_;
+        }
 
     private:
         RefreshIo io_;
+        mutable std::mutex mu_;
         bool boosted_ = false;
     };
 

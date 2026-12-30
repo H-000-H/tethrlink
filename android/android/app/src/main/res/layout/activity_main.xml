@@ -115,6 +115,17 @@
         android:paddingHorizontal="14dp"
         android:paddingVertical="10dp"
         android:visibility="gone">
+        <!-- 退出/关闭按钮放最左侧（含缺少编码器提醒条），避免被右侧长文案挤出屏幕 -->
+        <androidx.appcompat.widget.AppCompatButton
+            android:id="@+id/failBannerClose"
+            android:layout_width="wrap_content"
+            android:layout_height="34dp"
+            android:layout_marginEnd="10dp"
+            android:background="@drawable/bg_codec_unselected"
+            android:stateListAnimator="@null"
+            android:text="×"
+            android:textColor="@color/text_hint"
+            android:textSize="14sp"/>
         <TextView
             android:id="@+id/failBannerText"
             android:layout_width="0dp"
@@ -133,16 +144,6 @@
             android:textColor="@color/brand_light"
             android:textSize="12sp"
             android:textStyle="bold"/>
-        <androidx.appcompat.widget.AppCompatButton
-            android:id="@+id/failBannerClose"
-            android:layout_width="wrap_content"
-            android:layout_height="34dp"
-            android:layout_marginStart="6dp"
-            android:background="@drawable/bg_codec_unselected"
-            android:stateListAnimator="@null"
-            android:text="×"
-            android:textColor="@color/text_hint"
-            android:textSize="14sp"/>
     </LinearLayout>
 
     <!-- FPS pill -->
@@ -506,6 +507,16 @@
                     android:layout_weight="1"
                     android:tag="btn"
                     android:text="视图 100%"
+                    android:textSize="12sp"/>
+                <androidx.appcompat.widget.AppCompatButton
+                    android:id="@+id/orientationBtn"
+                    style="@style/OverlaySmallButton"
+                    android:layout_width="0dp"
+                    android:layout_height="40dp"
+                    android:layout_marginStart="8dp"
+                    android:layout_weight="0.8"
+                    android:tag="btn"
+                    android:text="竖屏"
                     android:textSize="12sp"/>
                 <androidx.appcompat.widget.AppCompatButton
                     android:id="@+id/androidHomeBtn"

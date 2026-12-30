@@ -1,16 +1,36 @@
 #include "mainwindow.hh"
 #include "ui/server_theme.hh"
+#include "updater.hh"
 
 #include <QApplication>
 #include <QCommandLineParser>
+#include <QEventLoop>
+#include <QIcon>
+#include <QProcess>
+#include <cstdio>
 #include <QStyleHints>
 #include <QTimer>
 
+#ifndef TETHRLINK_VERSION
+#define TETHRLINK_VERSION "0.0.0"
+#endif
+
 int main(int argc, char **argv)
 {
+    // --version 必须在 QApplication 之前处理：无显示环境也能用于自升级后的版本校验。
+    for (int i = 1; i < argc; ++i)
+    {
+        if (QString::fromLocal8Bit(argv[i]) == QStringLiteral("--version")
+            || QString::fromLocal8Bit(argv[i]) == QStringLiteral("-v"))
+        {
+            std::printf("TethrLink Server %s\n", TETHRLINK_VERSION);
+            return 0;
+        }
+    }
     QApplication app(argc, argv);
     app.setApplicationName(QStringLiteral("TethrLink Server"));
     app.setOrganizationName(QStringLiteral("tethrlink"));
+    app.setWindowIcon(QIcon(QStringLiteral(":/tethrlink-server.png")));
     tl::sui::applySaved(app);
     QObject::connect(app.styleHints(), &QStyleHints::colorSchemeChanged, &app,
                      [](Qt::ColorScheme) { tl::sui::applySaved(*qApp); });
@@ -27,17 +47,70 @@ int main(int argc, char **argv)
                                  QStringLiteral("纯界面预览，不启动后端进程"));
     QCommandLineOption autoStart(QStringLiteral("autostart"),
                                  QStringLiteral("已废弃：服务启动即自动开启"));
-    parser.addOptions({shot, secs, page, noBackend, autoStart});
+    QCommandLineOption checkUpdate(QStringLiteral("check-update"),
+                                   QStringLiteral("检查 GitHub 是否有新版本后退出"));
+    QCommandLineOption selfUpdate(QStringLiteral("self-update"),
+                                  QStringLiteral("检查并自动安装新版本（可与 --check-update 同用）"));
+    QCommandLineOption noUpdate(QStringLiteral("no-auto-update"),
+                                QStringLiteral("本次启动不自动检查更新"));
+    parser.addOptions({shot, secs, page, noBackend, autoStart, checkUpdate, selfUpdate, noUpdate});
     parser.process(app);
 
     if (parser.isSet(noBackend))
         qputenv("TETHRLINK_UI_PREVIEW", "1");
 
+    tl::Updater updater;
+    const bool cliCheck = parser.isSet(checkUpdate) || parser.isSet(selfUpdate);
+    if (cliCheck)
+    {
+        // 命令行检查/升级模式不创建主窗口，避免启动后端与界面带来的收尾问题。
+        QObject::connect(&updater, &tl::Updater::logLine, &app, [](const QString &line) {
+            qInfo("[updater] %s", qPrintable(line));
+        });
+        QEventLoop loop;
+        QObject::connect(&updater, &tl::Updater::finished, &loop, &QEventLoop::quit);
+        updater.check(parser.isSet(selfUpdate), false);
+        loop.exec();
+        return updater.lastResult().ok ? 0 : 1;
+    }
+
     tl::ServerWindow w;
-    w.setWindowTitle(QStringLiteral("TethrLink 服务端"));
+    w.setWindowTitle(QStringLiteral("TethrLink 服务端 v") + tl::Updater::currentVersion());
     w.resize(1060, 780);
     w.show();
     w.setSection(parser.value(page).toInt());
+    QObject::connect(&updater, &tl::Updater::logLine, &w, [&w](const QString &line) {
+        qInfo("[updater] %s", qPrintable(line));
+        w.appendExternalLog(line);
+    });
+
+    QObject::connect(&updater, &tl::Updater::finished, &w,
+                     [&w](const tl::Updater::Result &r) {
+                         w.setUpdaterBusy(false);
+                         w.setUpdateStatus(r.message);
+                     });
+    if (!parser.isSet(noUpdate))
+    {
+        QObject::connect(&w, &tl::ServerWindow::checkUpdateRequested, &updater,
+                         [&updater, &w] {
+                             w.setUpdaterBusy(true);
+                             updater.check(true, true);
+                         });
+        QObject::connect(&updater, &tl::Updater::restartRequested, &app, [&app] {
+            QStringList args = app.arguments();
+            if (!args.isEmpty())
+                args.removeAt(0);
+            args.removeAll(QStringLiteral("--check-update"));
+            args.removeAll(QStringLiteral("--self-update"));
+            QProcess::startDetached(app.applicationFilePath(), args);
+            app.quit();
+        });
+        QObject::connect(&updater, &tl::Updater::quitRequested, &app, &QCoreApplication::quit);
+        QTimer::singleShot(8000, &updater, [&updater, &w] {
+            w.setUpdaterBusy(true);
+            updater.check(true, true);
+        });
+    }
 
     if (parser.isSet(shot))
     {

@@ -255,8 +255,8 @@ namespace tethrlink::core
 
     void ServerCore::stop()
     {
-        if (!running_.exchange(false, std::memory_order_acq_rel))
-            return;
+        std::lock_guard<std::mutex> stop_guard(stop_mu_);
+        running_.store(false, std::memory_order_release);
 
         {
             std::unique_ptr<::tethrlink::aux::AudioServer> audio;
@@ -267,8 +267,6 @@ namespace tethrlink::core
             if (audio)
                 audio->stop();
         }
-        audio_router_.restore();
-        refresh_boost_.boost_off();
         if (broadcaster_)
         {
             broadcaster_->stop();
@@ -289,11 +287,6 @@ namespace tethrlink::core
         paste_clipboard_write_ = nullptr;
         paste_clipboard_mark_ = nullptr;
 
-        if (udp_fd_ >= 0)
-        {
-            ::close(udp_fd_);
-            udp_fd_ = -1;
-        }
         if (listen_fd_ >= 0)
         {
             ::shutdown(listen_fd_, SHUT_RDWR);
@@ -303,20 +296,53 @@ namespace tethrlink::core
         if (accept_thread_.joinable())
             accept_thread_.join();
 
+        // 唤醒仍在会话循环或会话锁等待中的线程，并 shutdown 未关闭的客户端 fd，
+        // 让阻塞在 recv 上的握手线程立即返回。close 统一由 close_client_fd 在持锁下做。
+        session_evict_.store(true, std::memory_order_release);
+        session_loop_cv_.notify_all();
+        session_wait_cv_.notify_all();
+
+        std::vector<std::thread> threads;
         {
-            std::unique_lock<std::mutex> lock(sessions_mutex_);
-            const bool drained = sessions_cv_.wait_for(lock, std::chrono::seconds(3),
-                                                       [this] { return active_sessions_ <= 0; });
-            if (!drained)
-            {
-                const int left = active_sessions_;
-                lock.unlock();
-                log("⚠ 停止时仍有 " + std::to_string(left)
-                    + " 个会话未收尾（等待 3s 超时），可能有残留子进程");
-            }
+            std::lock_guard<std::mutex> lock(sessions_mutex_);
+            for (const int fd : client_fds_)
+                ::shutdown(fd, SHUT_RDWR);
+            threads = std::move(client_threads_);
+            client_threads_.clear();
+        }
+        for (auto &t : threads)
+            if (t.joinable())
+                t.join();
+        active_sessions_ = 0;
+
+        // 必须在所有会话线程退出之后再关 udp_fd_：握手打洞与 release_udp_channel
+        // 都直接使用这个 fd，提前 close 会撞上 recv 或复用到别的 socket。
+        if (udp_fd_ >= 0)
+        {
+            ::close(udp_fd_);
+            udp_fd_ = -1;
         }
 
+        audio_router_.restore();
+        refresh_boost_.boost_off();
+
         log("服务已停止");
+    }
+
+    void ServerCore::close_client_fd(int fd) noexcept
+    {
+        if (fd < 0)
+            return;
+        std::lock_guard<std::mutex> lock(sessions_mutex_);
+        for (auto it = client_fds_.begin(); it != client_fds_.end(); ++it)
+        {
+            if (*it == fd)
+            {
+                client_fds_.erase(it);
+                break;
+            }
+        }
+        ::close(fd);
     }
 
     auto ServerCore::session_active() const -> bool
@@ -409,8 +435,8 @@ namespace tethrlink::core
             ::inet_ntop(AF_INET, &addr.sin_addr, ip_buf, sizeof(ip_buf));
             const std::string peer_ip(ip_buf);
 
-            const bool allow_any = std::getenv("TETHRLINK_ALLOW_ANY") != nullptr
-                                && std::strcmp(std::getenv("TETHRLINK_ALLOW_ANY"), "1") == 0;
+            const char *allow_env = std::getenv("TETHRLINK_ALLOW_ANY");
+            const bool allow_any = allow_env != nullptr && std::strcmp(allow_env, "1") == 0;
             if (!allow_any && !link::is_tether_peer(peer_ip))
             {
                 log("拒绝 " + peer_ip
@@ -440,18 +466,31 @@ namespace tethrlink::core
             }
 
             log("Incoming from " + peer_ip);
-            {
-                std::lock_guard<std::mutex> lock(sessions_mutex_);
-                ++active_sessions_;
-            }
-            std::thread([this, conn, peer_ip] {
+            std::lock_guard<std::mutex> lock(sessions_mutex_);
+            ++active_sessions_;
+            client_fds_.push_back(conn);
+            client_threads_.emplace_back([this, conn, peer_ip] {
                 client_thread(conn, peer_ip);
+                std::thread self_handle;
                 {
                     std::lock_guard<std::mutex> lock(sessions_mutex_);
                     --active_sessions_;
+                    sessions_cv_.notify_all();
+                    for (auto it = client_threads_.begin(); it != client_threads_.end(); ++it)
+                    {
+                        if (it->get_id() == std::this_thread::get_id())
+                        {
+                            self_handle = std::move(*it);
+                            client_threads_.erase(it);
+                            break;
+                        }
+                    }
                 }
-                sessions_cv_.notify_all();
-            }).detach();
+                // 已把自己移出 client_threads_，此后不再访问任何 ServerCore 成员；
+                // detach 回收句柄，stop()/析构函数只需 join 向量里仍在跑的线程。
+                if (self_handle.joinable())
+                    self_handle.detach();
+            });
         }
     }
 

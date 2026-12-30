@@ -24,6 +24,27 @@ namespace tethrlink::win32
                        std::chrono::steady_clock::now().time_since_epoch())
                 .count();
         }
+        /** 公网 IPv4（排除 RFC1918 / CGNAT 100.64/10 / 回环 / 链路本地 / 组播）。 */
+        [[nodiscard]] bool is_public_src_ipv4(const sockaddr_in &sa) noexcept
+        {
+            if (sa.sin_family != AF_INET)
+                return false;
+            const std::uint32_t ip = ntohl(sa.sin_addr.s_addr);
+            const unsigned a = (ip >> 24) & 0xFFu;
+            const unsigned b = (ip >> 16) & 0xFFu;
+            if (a == 0 || a == 10 || a == 127 || (a == 172 && b >= 16 && b <= 31)
+                || (a == 192 && b == 168) || (a == 169 && b == 254)
+                || (a == 100 && b >= 64 && b <= 127) || a >= 224)
+                return false;
+            return true;
+        }
+
+        [[nodiscard]] auto sockaddr_to_string(const sockaddr_in &sa) -> std::string
+        {
+            char ip[INET_ADDRSTRLEN]{};
+            (void)InetNtopA(AF_INET, &sa.sin_addr, ip, sizeof(ip));
+            return std::string(ip) + ":" + std::to_string(ntohs(sa.sin_port));
+        }
     }  // namespace
 
     Win32RudpTunnel::Win32RudpTunnel(SOCKET udp_sock, const sockaddr_in &peer,
@@ -52,6 +73,15 @@ namespace tethrlink::win32
         (void)WSAIoctl(udp_sock_, SIO_UDP_CONNRESET, &new_behavior, sizeof(new_behavior), nullptr,
                        0, &bytes_returned, nullptr, nullptr);
 
+        // TCP 发送超时 2s（SO_SNDTIMEO 只影响 send 不影响同 socket 输入线程的 recv）：
+        // 防止回退 TCP / 拥塞时 send() 无限阻塞把发送环与内核缓冲拖成秒级延迟黑洞。
+        if (tcp_sock_ != INVALID_SOCKET)
+        {
+            const DWORD snd_to = 2000;
+            (void)setsockopt(tcp_sock_, SOL_SOCKET, SO_SNDTIMEO,
+                             reinterpret_cast<const char *>(&snd_to), sizeof(snd_to));
+        }
+        last_recv_ms_.store(now_ms(), std::memory_order_relaxed);
         udp_event_ = WSACreateEvent();
         wake_event_ = WSACreateEvent();
         if (udp_sock_ != INVALID_SOCKET && udp_event_ != WSA_INVALID_EVENT)
@@ -84,6 +114,46 @@ namespace tethrlink::win32
         if (wake_event_ != WSA_INVALID_EVENT)
             (void)WSASetEvent(wake_event_);
         hb_cv_.notify_all();
+    }
+
+    void Win32RudpTunnel::set_on_log(std::function<void(const std::string &)> cb)
+    {
+        std::lock_guard<std::mutex> lock(log_mu_);
+        on_log_ = std::move(cb);
+    }
+
+    void Win32RudpTunnel::log_line(const std::string &msg)
+    {
+        std::function<void(const std::string &)> cb;
+        {
+            std::lock_guard<std::mutex> lock(log_mu_);
+            cb = on_log_;
+        }
+        if (cb)
+            cb(msg);
+    }
+
+    auto Win32RudpTunnel::current_peer() const noexcept -> sockaddr_in
+    {
+        std::lock_guard<std::mutex> lock(peer_mu_);
+        return peer_;
+    }
+
+    void Win32RudpTunnel::migrate_peer(const sockaddr_in &src)
+    {
+        if (!is_public_src_ipv4(src))
+            return;
+        std::string old_str;
+        std::string new_str;
+        {
+            std::lock_guard<std::mutex> lock(peer_mu_);
+            if (src.sin_addr.s_addr == peer_.sin_addr.s_addr && src.sin_port == peer_.sin_port)
+                return;
+            old_str = sockaddr_to_string(peer_);
+            peer_ = src;
+            new_str = sockaddr_to_string(src);
+        }
+        log_line("UDP 对端映射迁移 " + old_str + " → " + new_str);
     }
 
     void Win32RudpTunnel::start()
@@ -132,11 +202,17 @@ namespace tethrlink::win32
 
     auto Win32RudpTunnel::send_raw(std::span<const std::uint8_t> packet) -> bool
     {
+        return send_raw_to(packet, current_peer());
+    }
+
+    auto Win32RudpTunnel::send_raw_to(std::span<const std::uint8_t> packet,
+                                     const sockaddr_in &dst) -> bool
+    {
         for (int attempt = 0; attempt < 3; ++attempt)
         {
             const int n = sendto(udp_sock_, reinterpret_cast<const char *>(packet.data()),
                                  static_cast<int>(packet.size()), 0,
-                                 reinterpret_cast<const sockaddr *>(&peer_), sizeof(peer_));
+                                 reinterpret_cast<const sockaddr *>(&dst), sizeof(dst));
             if (n == static_cast<int>(packet.size()))
                 return true;
             if (WSAGetLastError() != WSAEWOULDBLOCK)
@@ -162,7 +238,8 @@ namespace tethrlink::win32
             (void)write_tcp_all(ctl, sizeof(ctl));
             fallback_.store(true, std::memory_order_release);
         }
-    }
+            log_line("⚠ UDP 心跳超时/链路失效，视频已回退到 TCP 通道（会话保持不中断）");
+}
 
     auto Win32RudpTunnel::write_tcp_all(const std::uint8_t *data, std::size_t len) -> bool
     {
@@ -183,13 +260,13 @@ namespace tethrlink::win32
             if (err == WSAEWOULDBLOCK)
             {
                 const auto elapsed = now_ms() - start_ms;
-                if (elapsed >= 5000)
+                if (elapsed >= 2000)
                     return false;
                 WSAPOLLFD pfd{};
                 pfd.fd = tcp_sock_;
                 pfd.events = POLLWRNORM;
                 const int pr =
-                    WSAPoll(&pfd, 1, static_cast<INT>(std::min<std::int64_t>(200, 5000 - elapsed)));
+                    WSAPoll(&pfd, 1, static_cast<INT>(std::min<std::int64_t>(200, 2000 - elapsed)));
                 if (pr < 0)
                     return false;
                 continue;
@@ -404,8 +481,9 @@ namespace tethrlink::win32
                                        reinterpret_cast<sockaddr *>(&src), &src_len);
                 if (n <= 0)
                     break;
-                const bool src_match = (src.sin_addr.s_addr == peer_.sin_addr.s_addr
-                                        && src.sin_port == peer_.sin_port);
+                const sockaddr_in cur_peer = current_peer();
+                const bool src_match = (src.sin_addr.s_addr == cur_peer.sin_addr.s_addr
+                                        && src.sin_port == cur_peer.sin_port);
                 if (!src_match
                     && (static_cast<std::size_t>(n) < net::kRudpMagic.size()
                         || std::memcmp(buf.data(), net::kRudpMagic.data(), net::kRudpMagic.size())
@@ -419,6 +497,8 @@ namespace tethrlink::win32
                     continue;
                 last_recv_ms_.store(now_ms(), std::memory_order_relaxed);
                 hb_fail_.store(0, std::memory_order_relaxed);
+                if (is_public_src_ipv4(src))
+                    migrate_peer(src);
 
                 switch (pkt->header.type)
                 {
@@ -517,68 +597,120 @@ namespace tethrlink::win32
 
     auto probe_stun_mappings(SOCKET udp_sock, int total_timeout_ms) -> std::vector<StunEndpoint>
     {
+        // probe_stun_mappings rewritten marker
         std::vector<StunEndpoint> out;
         if (udp_sock == INVALID_SOCKET || total_timeout_ms <= 0)
             return out;
 
-        static constexpr std::array<std::pair<const char *, std::uint16_t>, 6> kServers{{
-            {"108.131.146.111", 3478},
-            {"108.129.196.222", 3478},
-            {"77.72.169.211", 3478},
-            {"stun.miwifi.com", 3478},
+        // 关键修复 1：禁用 SIO_UDP_CONNRESET。校园网中向多个 STUN 并发探测，部分不可达目标返回
+        // ICMP 端口不可达，Windows 默认会把它变成 WSAECONNRESET 让 recvfrom/WSAPoll 直接报错退出，
+        // 导致约 50ms 就回了的 STUN 结果永远读不到（此前 TLPI1 公网映射恒为空的直接原因）。
+        BOOL new_behavior = FALSE;
+        DWORD bytes_returned = 0;
+        (void)WSAIoctl(udp_sock, SIO_UDP_CONNRESET, &new_behavior, sizeof(new_behavior), nullptr,
+                       0, &bytes_returned, nullptr, nullptr);
+
+        // 实测可达性筛选（剔除校园网下超时率高的 108.131.x.x / stun.miwifi.com），B 站 3478 国内约 50ms。
+        // 直接用验证过开放 3478 的 STUN 节点 IP：避免 stun.chat.bilibili.com 轮询 DNS 解析到
+        // 未开 STUN 的其他 CDN 节点导致 900ms 零回包。同时兼容 IPv4 字面量，getaddrinfo 无需走 DNS。
+        // 节点分散到多个目标网络，覆盖校园网按目标分路由的多出口；域名跟随 DNS 更新。
+        static const std::array<std::pair<const char *, std::uint16_t>, 11> kServers{{
+            {"106.12.251.193", 3478},
             {"stun.chat.bilibili.com", 3478},
-            {"stun.nextcloud.com", 443},
+            {"77.72.169.211", 3478},
+            {"stun.linphone.org", 3478},
+            {"stun.voipzoom.com", 3478},
+            {"46.225.95.169", 443},
+            {"stun.cloudflare.com", 3478},
+            {"stun.hot-chilli.net", 3478},
+            {"stun.antisip.com", 3478},
+            {"stun.sipnet.net", 3478},
+            {"stun.miwifi.com", 3478},
         }};
-        static constexpr std::array<std::uint8_t, 4> kMagic{0x21, 0x12, 0xA4, 0x42};
+        static constexpr std::uint8_t kMagic[4] = {0x21, 0x12, 0xA4, 0x42};
 
-        int sent_count = 0;
-        std::uint32_t tid_seed = static_cast<std::uint32_t>(now_ms() & 0xFFFFFFFFULL);
-        for (const auto &[host, port] : kServers)
+        // DNS 解析做进程内静态缓存，避免每次握手同步 getaddrinfo 卡住拖慢连接。
+        static std::mutex dns_mu;
+        static std::vector<sockaddr_in> cached_dsts;
+        std::vector<sockaddr_in> dsts;
         {
-            addrinfo hints{};
-            hints.ai_family = AF_INET;
-            hints.ai_socktype = SOCK_DGRAM;
-            addrinfo *res = nullptr;
-            if (getaddrinfo(host, nullptr, &hints, &res) != 0 || res == nullptr)
-                continue;
-            sockaddr_in dst{};
-            std::memcpy(&dst, res->ai_addr, sizeof(dst));
-            freeaddrinfo(res);
-            dst.sin_port = htons(port);
-
-            std::array<std::uint8_t, 20> req{};
-            req[0] = 0x00;
-            req[1] = 0x01;  // Binding Request
-            std::memcpy(req.data() + 4, kMagic.data(), 4);
-            ++tid_seed;
-            for (std::size_t i = 0; i < 12; ++i)
-                req[8 + i] = static_cast<std::uint8_t>((tid_seed * 2654435761u + i * 31u) & 0xFFu);
-
-            if (sendto(udp_sock, reinterpret_cast<const char *>(req.data()),
-                       static_cast<int>(req.size()), 0, reinterpret_cast<const sockaddr *>(&dst),
-                       sizeof(dst))
-                == static_cast<int>(req.size()))
+            std::lock_guard<std::mutex> lock(dns_mu);
+            dsts = cached_dsts;
+        }
+        if (dsts.empty())
+        {
+            for (const auto &[host, port] : kServers)
             {
-                ++sent_count;
+                addrinfo hints{};
+                hints.ai_family = AF_INET;
+                hints.ai_socktype = SOCK_DGRAM;
+                addrinfo *res = nullptr;
+                if (getaddrinfo(host, nullptr, &hints, &res) != 0 || res == nullptr)
+                    continue;
+                for (addrinfo *it = res; it != nullptr; it = it->ai_next)
+                {
+                    if (it->ai_family != AF_INET)
+                        continue;
+                    sockaddr_in dst{};
+                    std::memcpy(&dst, it->ai_addr, sizeof(dst));
+                    dst.sin_port = htons(port);
+                    dsts.push_back(dst);
+                    break;
+                }
+                freeaddrinfo(res);
+            }
+            if (!dsts.empty())
+            {
+                std::lock_guard<std::mutex> lock(dns_mu);
+                cached_dsts = dsts;
             }
         }
-        if (sent_count == 0)
+
+        std::uint32_t tid_seed = static_cast<std::uint32_t>(now_ms() & 0xFFFFFFFFULL);
+        int sent_count = 0;
+        for (const auto &dst : dsts)
+        {
+            std::array<std::uint8_t, 20> req{};
+            req[0] = 0x00;
+            req[1] = 0x01;
+            std::memcpy(req.data() + 4, kMagic, 4);
+            ++tid_seed;
+            for (std::size_t k = 0; k < 12; ++k)
+                req[8 + k] = static_cast<std::uint8_t>(
+                    ((tid_seed + k) * 2654435761u + k * 31u) & 0xFFu);
+            if (sendto(udp_sock, reinterpret_cast<const char *>(req.data()),
+                       static_cast<int>(req.size()), 0,
+                       reinterpret_cast<const sockaddr *>(&dst), sizeof(dst))
+                == static_cast<int>(req.size()))
+                ++sent_count;
+        }
+        if (dsts.empty())
             return out;
 
-        const auto deadline = now_ms() + total_timeout_ms;
+        const auto start_t = now_ms();
+        const auto deadline = start_t + total_timeout_ms;
         std::array<std::uint8_t, 2048> buf{};
-        int received = 0;
-        while (received < sent_count)
+        std::int64_t last_reply_ms = 0;
+        while (true)
         {
-            const auto remain = deadline - now_ms();
-            if (remain <= 0)
+            const auto now = now_ms();
+            // 多出口校园网下尽量收齐各出口映射（与 Linux resolve_mappings_multi 对齐），
+            // 收齐所有发送目标后立即返回；已拿到 >=2 个且静默 150ms 后也可提前返回，不拖慢握手。
+            const bool all_replied = static_cast<int>(out.size()) >= sent_count && !out.empty();
+            const bool enough = all_replied || (out.size() >= 2 && last_reply_ms > 0
+                                                && (now - last_reply_ms) >= 150)
+                              || (out.size() >= 1 && (now - start_t) >= 450);
+            if (enough || now >= deadline)
                 break;
+            const auto remain = deadline - now;
+
             WSAPOLLFD pfd{};
             pfd.fd = udp_sock;
             pfd.events = POLLRDNORM;
-            const int pr = WSAPoll(&pfd, 1, static_cast<INT>(remain));
+            const int pr = WSAPoll(&pfd, 1, static_cast<INT>(std::min<std::int64_t>(remain, 100)));
+            // 关键修复 2：WSAPoll 偶发 <0 不退出循环，受总 deadline 约束继续收。
             if (pr <= 0)
-                break;
+                continue;
 
             sockaddr_in from{};
             int from_len = sizeof(from);
@@ -587,17 +719,16 @@ namespace tethrlink::win32
                                    reinterpret_cast<sockaddr *>(&from), &from_len);
             if (n < 20)
                 continue;
-            const std::uint16_t msg_type =
-                static_cast<std::uint16_t>((static_cast<std::uint16_t>(buf[0]) << 8) | buf[1]);
-            const std::uint16_t msg_len =
-                static_cast<std::uint16_t>((static_cast<std::uint16_t>(buf[2]) << 8) | buf[3]);
+            const std::uint16_t msg_type = static_cast<std::uint16_t>(
+                (static_cast<std::uint16_t>(buf[0]) << 8) | buf[1]);
+            const std::uint16_t msg_len = static_cast<std::uint16_t>(
+                (static_cast<std::uint16_t>(buf[2]) << 8) | buf[3]);
             if ((msg_type & 0x3F80u) != 0x0100u
-                || std::memcmp(buf.data() + 4, kMagic.data(), 4) != 0
+                || std::memcmp(buf.data() + 4, kMagic, 4) != 0
                 || static_cast<std::size_t>(20) + msg_len > static_cast<std::size_t>(n))
             {
                 continue;
             }
-            ++received;
 
             std::size_t off = 20;
             const std::size_t end = 20 + msg_len;
@@ -614,16 +745,18 @@ namespace tethrlink::win32
                 const std::uint8_t *v = buf.data() + off + 4;
                 if ((atype == 0x0020u || atype == 0x0001u) && alen >= 8 && v[1] == 0x01)
                 {
-                    std::uint16_t p =
-                        static_cast<std::uint16_t>((static_cast<std::uint16_t>(v[2]) << 8) | v[3]);
+                    std::uint16_t p = static_cast<std::uint16_t>(
+                        (static_cast<std::uint16_t>(v[2]) << 8) | v[3]);
                     std::array<std::uint8_t, 4> ip{v[4], v[5], v[6], v[7]};
                     if (atype == 0x0020u)
                     {
                         p ^= 0x2112u;
-                        for (std::size_t i = 0; i < 4; ++i)
-                            ip[i] ^= kMagic[i];
+                        for (std::size_t k = 0; k < 4; ++k)
+                            ip[k] ^= kMagic[k];
                     }
-                    if (ip[0] >= 1 && ip[0] <= 223 && ip[0] != 127 && p > 0)
+                    if (ip[0] >= 1 && ip[0] <= 223 && ip[0] != 10 && ip[0] != 127
+                        && !(ip[0] == 172 && ip[1] >= 16 && ip[1] <= 31)
+                        && !(ip[0] == 192 && ip[1] == 168) && p > 0)
                     {
                         mapped.ip = std::to_string(ip[0]) + "." + std::to_string(ip[1]) + "."
                                   + std::to_string(ip[2]) + "." + std::to_string(ip[3]);
@@ -641,7 +774,10 @@ namespace tethrlink::win32
                     return e.ip == mapped.ip && e.port == mapped.port;
                 });
                 if (!dup)
+                {
                     out.push_back(std::move(mapped));
+                    last_reply_ms = now_ms();
+                }
             }
         }
         return out;
@@ -654,24 +790,31 @@ namespace tethrlink::win32
         if (udp_sock == INVALID_SOCKET)
             return false;
 
+        // 打洞窗口内禁用 SIO_UDP_CONNRESET，避免旧候选 NAT 映射 ICMP 拒绝打断 WSAPoll/recvfrom
+        {
+            BOOL nb = FALSE;
+            DWORD br = 0;
+            (void)WSAIoctl(udp_sock, SIO_UDP_CONNRESET, &nb, sizeof(nb), nullptr, 0, &br, nullptr,
+                           nullptr);
+        }
+
         // 与 Linux udp_channel.cc / Android UdpVideoTransport.kt 逐字节对齐：
         //   阶段 1：收客户端 "TLP2P" POKE（可携带客户端外网映射），向 src 发 seq=0 PONG、
         //           向客户端各外网映射发 seq=1..k PONG；
         //   阶段 2：等客户端发回合法签名 RUDP 包，按 base 字段（1..k）精确锁定双向可达对端。
         static constexpr std::string_view kPokeMagic = "TLP2P";
         static constexpr std::string_view kHello = "hello";
-        static constexpr std::int64_t kConfirmMs = 1200;
 
         const net::RudpCodec codec(keys);
         const auto poke_deadline = now_ms() + timeout_ms;
-        std::int64_t confirm_deadline = 0;
         std::vector<sockaddr_in> poke_return_eps;
         std::array<std::uint8_t, 2048> buf{};
 
         while (!stop.load(std::memory_order_acquire))
         {
             const auto now = now_ms();
-            const auto active_deadline = (confirm_deadline > 0) ? confirm_deadline : poke_deadline;
+            // 保留完整 punch 窗口等待确认包（不再被首个 POKE 后的 1200ms 硬截断）
+            const auto active_deadline = poke_deadline;
             const auto remain = active_deadline - now;
             if (remain <= 0)
                 return false;
@@ -700,7 +843,7 @@ namespace tethrlink::win32
             {
                 std::vector<sockaddr_in> parsed;
                 std::size_t off = kPokeMagic.size();
-                while (off + 6 <= data.size() && parsed.size() < 4)
+                while (off + 6 <= data.size() && parsed.size() < 8)
                 {
                     const std::uint8_t b0 = data[off];
                     const std::uint8_t b1 = data[off + 1];
@@ -755,15 +898,18 @@ namespace tethrlink::win32
                         }
                     }
                 }
-                if (any_sent && confirm_deadline == 0)
-                    confirm_deadline = now_ms() + kConfirmMs;
+                (void)any_sent;
                 continue;
             }
 
             if (const auto pkt = codec.open(data); pkt.has_value())
             {
+                // 公网 src 是客户端刚向本 udp_sock 发包的真实源映射，回程 NAT pinhole 已天然打开，
+                // 优先锁定 src（修复对称 NAT 下被 STUN 外部映射覆盖而锁错端口的问题）；
+                // 仅当 src 是内网私网地址（DNAT-无-SNAT 撞 AP 隔离场景）才用回包外网映射兜底。
                 sockaddr_in chosen = src;
-                if (pkt->header.base >= 1 && pkt->header.base <= poke_return_eps.size())
+                if (!is_public_src_ipv4(src) && pkt->header.base >= 1
+                    && pkt->header.base <= poke_return_eps.size())
                     chosen = poke_return_eps[pkt->header.base - 1];
                 if (out_fast_mac != nullptr)
                     *out_fast_mac = (pkt->header.flags & net::kFlagFastMac) != 0U;
@@ -788,28 +934,37 @@ namespace tethrlink::win32
 
     auto enumerate_local_ipv4s() -> std::vector<std::string>
     {
-        std::vector<std::string> out;
+        // 收集全部可用网卡 IPv4（不丢弃跨子网网卡，交给客户端逐个自适应尝试），
+        // 排序优先级：0 = 带默认网关的物理网卡（Wi-Fi/以太网），1 = 其他非 CGNAT 网卡（直连/USB/虚拟机网卡），
+        // 2 = Tailscale/CGNAT 100.64/10 覆盖网地址（放到本机列表末尾，避免 VPN 地址抢在物理网卡前）。
+        struct Cand
+        {
+            int prio;
+            std::string ip;
+        };
+        std::vector<Cand> items;
         ULONG sz = 16384;
         std::vector<std::uint8_t> buf(sz);
         auto *addrs = reinterpret_cast<IP_ADAPTER_ADDRESSES *>(buf.data());
-        ULONG rc = GetAdaptersAddresses(
-            AF_INET, GAA_FLAG_SKIP_ANYCAST | GAA_FLAG_SKIP_MULTICAST | GAA_FLAG_SKIP_DNS_SERVER,
-            nullptr, addrs, &sz);
+        const ULONG gaa_flags = GAA_FLAG_SKIP_ANYCAST | GAA_FLAG_SKIP_MULTICAST
+                              | GAA_FLAG_SKIP_DNS_SERVER | GAA_FLAG_INCLUDE_GATEWAYS;
+        ULONG rc = GetAdaptersAddresses(AF_INET, gaa_flags, nullptr, addrs, &sz);
         if (rc == ERROR_BUFFER_OVERFLOW)
         {
             buf.resize(sz);
             addrs = reinterpret_cast<IP_ADAPTER_ADDRESSES *>(buf.data());
-            rc = GetAdaptersAddresses(
-                AF_INET, GAA_FLAG_SKIP_ANYCAST | GAA_FLAG_SKIP_MULTICAST | GAA_FLAG_SKIP_DNS_SERVER,
-                nullptr, addrs, &sz);
+            rc = GetAdaptersAddresses(AF_INET, gaa_flags, nullptr, addrs, &sz);
         }
         if (rc != NO_ERROR)
-            return out;
+            return {};
 
         for (auto *a = addrs; a != nullptr; a = a->Next)
         {
             if (a->OperStatus != IfOperStatusUp || a->IfType == IF_TYPE_SOFTWARE_LOOPBACK)
                 continue;
+            const bool physical =
+                (a->IfType == IF_TYPE_IEEE80211 || a->IfType == IF_TYPE_ETHERNET_CSMACD)
+                && a->FirstGatewayAddress != nullptr;
             for (auto *u = a->FirstUnicastAddress; u != nullptr; u = u->Next)
             {
                 if (u->Address.lpSockaddr == nullptr || u->Address.lpSockaddr->sa_family != AF_INET)
@@ -822,14 +977,23 @@ namespace tethrlink::win32
                     continue;
                 char str[INET_ADDRSTRLEN]{};
                 if (InetNtopA(AF_INET, const_cast<in_addr *>(&sin->sin_addr), str, sizeof(str))
-                    != nullptr)
-                {
-                    const std::string s(str);
-                    if (std::find(out.begin(), out.end(), s) == out.end())
-                        out.push_back(s);
-                }
+                    == nullptr)
+                    continue;
+                const std::string ips(str);
+                if (std::any_of(items.begin(), items.end(),
+                                [&](const Cand &c) { return c.ip == ips; }))
+                    continue;
+                const bool cgnat = (b0 == 100 && b1 >= 64 && b1 <= 127);
+                const int prio = cgnat ? 2 : (physical ? 0 : 1);
+                items.push_back(Cand{prio, ips});
             }
         }
+        std::stable_sort(items.begin(), items.end(),
+                         [](const Cand &x, const Cand &y) { return x.prio < y.prio; });
+        std::vector<std::string> out;
+        out.reserve(items.size());
+        for (auto &it : items)
+            out.push_back(std::move(it.ip));
         return out;
     }
 

@@ -314,7 +314,12 @@ namespace tethrlink::control
             if (const auto fps = json::get_number(obj, "fps"); fps.has_value())
                 cfg_.fps = static_cast<int>(*fps);
             if (const auto codec = json::get_number(obj, "codec"); codec.has_value())
+            {
                 cfg_.codec = proto::parse_codec_pref(static_cast<std::uint8_t>(*codec));
+                // 运行期显式改编码后，启动期那次"降级成 H.264"的提醒不再适用；
+                // 若这里选了本机缺的编码，握手阶段会重新探测并通知客户端。
+                cfg_.codec_downgraded_from = proto::CodecPref::Auto;
+            }
             if (const auto br = json::get_number(obj, "bitrate"); br.has_value())
                 cfg_.bitrate = static_cast<int>(*br);
             // 键名两种都认：界面（mainwindow.cc）发的是 `touch_enabled`
@@ -454,7 +459,7 @@ namespace tethrlink::control
                 std::string msg = R"({"ev":"log","msg":)";
                 json::append_quoted(msg, "无法启动：" + r.error
                                              + "｜多半是上一次的 TethrLink 没退干净，"
-                                               "先 pkill -f tethrlink-server 再启动");
+                                               "按上面提示结束旧实例后再启动");
                 msg += "}";
                 emit(msg);
                 return r;

@@ -119,11 +119,14 @@ object InputCodec {
             // bit3 = 支持 AES-128-GCM（AEAD）。服务端据此在同一条连接上切 GCM，
             // 并在应答魔数里用 TLOG/TLOG2 变体告知结果；老服务端不认识这一位，
             // 会继续发 TLOK/TLOK2 → 客户端留在 CTR+HMAC，不会错配。
+            // bit5 = 支持服务端编码器提醒（控制帧 subtype=4）。服务端只在这
+            // 一位置位时发送，保证老 App 连新服务端不会把 subtype=4 当成结束会话。
             ((if (mirror) 0x01 else 0x00) or
              (if (adaptNetwork) 0x02 else 0x00) or
              (if (transport == 1) 0x04 else 0x00) or
              (if (wantGcm) 0x08 else 0x00) or
-             (if (wantFec) 0x10 else 0x00)).toByte(),
+             (if (wantFec) 0x10 else 0x00) or
+             0x20).toByte(),
             ((br shr 8) and 0xFF).toByte(),  // bitrate hi (kbps)
             (br and 0xFF).toByte(),          // bitrate lo
             ((w shr 8) and 0xFF).toByte(),   // width hi

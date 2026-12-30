@@ -24,6 +24,7 @@
 #include <thread>
 #include <utility>
 #include <vector>
+#include "core/safe_print.hh"
 
 namespace tethrlink::rd
 {
@@ -279,7 +280,7 @@ namespace tethrlink::rd
             timer_fd_ = ::timerfd_create(CLOCK_MONOTONIC, TFD_NONBLOCK | TFD_CLOEXEC);
             if (wake_fd_ < 0 || timer_fd_ < 0)
             {
-                std::println(stderr,
+                tethrlink::println_stderr(
                              "WARN  ClickFeedback 创建 eventfd/timerfd 失败，点击特效不可用");
                 broken_ = true;
                 if (wake_fd_ >= 0)
@@ -461,7 +462,7 @@ namespace tethrlink::rd
         xcb_connection_t *conn = xcb_connect(nullptr, &scr_num);
         if (xcb_connection_has_error(conn))
         {
-            std::println(stderr, "WARN  ClickFeedback 无法连接 XWayland（DISPLAY），点击特效关闭");
+            tethrlink::println_stderr( "WARN  ClickFeedback 无法连接 XWayland（DISPLAY），点击特效关闭");
             xcb_disconnect(conn);
             broken_.store(true, std::memory_order_relaxed);
             return;
@@ -490,7 +491,7 @@ namespace tethrlink::rd
         const xcb_query_extension_reply_t *xfixes = xcb_get_extension_data(conn, &xcb_xfixes_id);
         if (xfixes == nullptr || !xfixes->present)
         {
-            std::println(stderr, "WARN  ClickFeedback 缺少 XFIXES 扩展，无法做鼠标穿透，已关闭");
+            tethrlink::println_stderr( "WARN  ClickFeedback 缺少 XFIXES 扩展，无法做鼠标穿透，已关闭");
             xcb_disconnect(conn);
             broken_.store(true, std::memory_order_relaxed);
             return;
@@ -499,7 +500,7 @@ namespace tethrlink::rd
             xcb_xfixes_query_version_reply(conn, xcb_xfixes_query_version(conn, 3, 0), nullptr);
         if (ver_reply == nullptr)
         {
-            std::println(stderr, "WARN  ClickFeedback XFIXES 版本协商失败，点击特效关闭");
+            tethrlink::println_stderr( "WARN  ClickFeedback XFIXES 版本协商失败，点击特效关闭");
             xcb_disconnect(conn);
             broken_.store(true, std::memory_order_relaxed);
             return;
@@ -527,7 +528,7 @@ namespace tethrlink::rd
 
         if (vis_id == 0)
         {
-            std::println(stderr, "WARN  ClickFeedback 未找到 32-bit ARGB visual，点击特效关闭");
+            tethrlink::println_stderr( "WARN  ClickFeedback 未找到 32-bit ARGB visual，点击特效关闭");
             xcb_disconnect(conn);
             broken_.store(true, std::memory_order_relaxed);
             return;
@@ -574,7 +575,7 @@ namespace tethrlink::rd
             xcb_generic_error_t *err = xcb_request_check(conn, ck);
             if (err != nullptr)
             {
-                std::println(stderr, "WARN  ClickFeedback 创建窗口失败 X err={}，点击特效关闭",
+                tethrlink::println_stderr( "WARN  ClickFeedback 创建窗口失败 X err={}，点击特效关闭",
                              static_cast<int>(err->error_code));
                 free(err);
                 pool_ok = false;
@@ -619,11 +620,11 @@ namespace tethrlink::rd
             }
             xcb_disconnect(conn);
             broken_.store(true, std::memory_order_relaxed);
-            std::println(stderr, "WARN  ClickFeedback 池窗口初始化不完整，已关闭");
+            tethrlink::println_stderr( "WARN  ClickFeedback 池窗口初始化不完整，已关闭");
             return;
         }
 
-        std::println(stderr,
+        tethrlink::println_stderr(
                      "INFO  Linux 点击/触控特效已就绪（轻量落点提示，池 {} 窗口，鼠标穿透）",
                      kPoolSize);
 
@@ -646,7 +647,7 @@ namespace tethrlink::rd
             {
                 if (errno == EINTR)
                     continue;
-                std::println(stderr, "WARN  ClickFeedback poll 失败 errno={}，关闭特效", errno);
+                tethrlink::println_stderr( "WARN  ClickFeedback poll 失败 errno={}，关闭特效", errno);
                 break;
             }
 
@@ -673,7 +674,7 @@ namespace tethrlink::rd
                     if (err_log_count < 5)
                     {
                         ++err_log_count;
-                        std::println(stderr, "WARN  ClickFeedback 收到 X11 错误 code={} major={}",
+                        tethrlink::println_stderr( "WARN  ClickFeedback 收到 X11 错误 code={} major={}",
                                      static_cast<int>(err->error_code),
                                      static_cast<int>(err->major_code));
                     }
@@ -682,7 +683,7 @@ namespace tethrlink::rd
             }
             if (xcb_connection_has_error(conn))
             {
-                std::println(stderr, "WARN  ClickFeedback XWayland 连接断开，关闭点击特效");
+                tethrlink::println_stderr( "WARN  ClickFeedback XWayland 连接断开，关闭点击特效");
                 break;
             }
 

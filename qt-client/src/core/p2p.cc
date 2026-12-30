@@ -22,11 +22,17 @@ namespace tl::p2p
             const char *host;
             quint16 port;
         };
-        constexpr std::array<StunServer, 4> kStun{{
-            {"stun.miwifi.com", 3478},
-            {"stun.qq.com", 3478},
-            {"stun.cloudflare.com", 3478},
-            {"stun.l.google.com", 19302},
+        // 使用可直接解析的 IPv4 字面量（QHostAddress 不解析域名）并覆盖多个出口；
+        // 失效节点只作为末尾兜底，首个可达节点即可返回。
+        constexpr std::array<StunServer, 8> kStun{{
+            {"106.12.251.193", 3478},
+            {"77.72.169.211", 3478},
+            {"46.225.95.169", 443},
+            {"144.76.136.87", 3478},
+            {"5.39.72.109", 3478},
+            {"212.53.40.40", 3478},
+            {"176.31.202.28", 3478},
+            {"108.131.146.111", 3478},
         }};
 
         constexpr quint16 kStunMagicCookieHi = 0x2112;

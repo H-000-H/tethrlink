@@ -329,7 +329,11 @@ namespace tethrlink::bridge
         // 还没就绪），等于白放。上一轮无论是断线、被杀还是客户端切后台，
         // 留下的 Shift/Ctrl/Super 都在 XKB 里，evdev 查不到；卡住的 Super
         // 会让后续每个按键都变成 GNOME 快捷键，表现就是"打字跳走、Dock 乱弹"。
-        input_->release_all();
+        {
+            std::lock_guard<std::mutex> lk(input_dispatch_mu_);
+            if (input_ != nullptr)
+                input_->release_all();
+        }
 
         // 累积缓冲：TCP 是字节流，一次 recv 可能拿到半帧或多帧。
         std::array<std::uint8_t, kReadChunk> chunk{};
@@ -375,7 +379,7 @@ namespace tethrlink::bridge
             // 这个 reader 线程，很容易得出"没收到"的错误结论。
             // 节流：前 5 次 + 每 200 次，正常使用不会刷屏。
             {
-                static int recv_diag = 0;
+                thread_local int recv_diag = 0;
                 if (++recv_diag <= 5 || recv_diag % 200 == 0)
                 {
                     log(1, "输入流：收到 " + std::to_string(n)

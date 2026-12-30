@@ -160,7 +160,9 @@ namespace tethrlink::core
 
     auto parse_mute_enabled(std::string_view json_text) -> bool
     {
-        JSON_Value *root = json_parse_string(json_text.data());
+        // parson 按 NUL 结尾解析，string_view 切片末尾不保证有 \0，先拷贝成 std::string。
+        const std::string text(json_text);
+        JSON_Value *root = json_parse_string(text.c_str());
         if (root == nullptr)
             return true;  // 解析失败 → 保持默认（开）
         JSON_Object *obj = json_value_get_object(root);
@@ -196,7 +198,8 @@ namespace tethrlink::core
 
     auto parse_route_mode(std::string_view json_text) -> int
     {
-        JSON_Value *root = json_parse_string(json_text.data());
+        const std::string text(json_text);
+        JSON_Value *root = json_parse_string(text.c_str());
         if (root == nullptr)
             return kAudioRoutePhoneOnly;
         JSON_Object *obj = json_value_get_object(root);
@@ -419,6 +422,7 @@ namespace tethrlink::core
 
     auto AudioRouter::apply(int mode) -> bool
     {
+        std::lock_guard<std::mutex> lock(mu_);
         mode_ = (mode == kAudioRouteBoth) ? kAudioRouteBoth : kAudioRoutePhoneOnly;
         if (mode_ == kAudioRoutePhoneOnly)
         {
@@ -442,6 +446,7 @@ namespace tethrlink::core
      * 都要多跑三四条命令；pactl 每条都可能卡到 1.5 秒超时，收尾时间直接
      * 翻倍，而下一个连接就卡在会话锁上等。
      */
+        std::lock_guard<std::mutex> lock(mu_);
         if (module_id_.empty() && prev_default_.empty())
             return;
         destroy_null_sink();
@@ -451,11 +456,13 @@ namespace tethrlink::core
 
     auto AudioRouter::capture_target() const -> std::string
     {
-        return null_sink_active() ? std::string(kNullSinkName) : std::string{};
+        std::lock_guard<std::mutex> lock(mu_);
+        return !module_id_.empty() ? std::string(kNullSinkName) : std::string{};
     }
 
     auto AudioRouter::sweep_orphan() noexcept -> void
     {
+        std::lock_guard<std::mutex> lock(mu_);
         if (!io_.run)
             return;
         const auto listing = io_.run({"pactl", "list", "short", "sinks"}).value_or("");

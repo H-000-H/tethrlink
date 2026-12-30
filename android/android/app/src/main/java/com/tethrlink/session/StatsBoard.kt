@@ -179,16 +179,20 @@ internal fun MainActivityV2.describeActiveLink(): ActiveLinkStatus {
     val rttMs = if (udp != null) {
         val snap = udp.snapshot()
         when {
-            snap.lastRttMs >= 0 -> snap.lastRttMs.toInt()
             snap.rtt.n > 0 -> snap.rtt.p50
+            snap.lastRttMs >= 0 -> snap.lastRttMs.toInt()
             else -> -1
         }
     } else -1
 
     val udpInputActive = canSendRealtimeInputOverUdp()
     val udpInputPkts = udp?.udpInputSentCount?.get() ?: 0L
+    // Tailscale/虚拟组网 IP 本身既可能是 DERP 中继（300ms+），也可能是 P2P 直达（~19ms）：
+    // 按实测链路 RTT 区分底层路径，避免直达时误标 VPN、中继时又误当成低延迟。
+    val overlayDirect = udpIsVpn && rttMs in 1..45
+
     val inputMode = when {
-        udpInputActive && !udpIsVpn ->
+        udpInputActive && (!udpIsVpn || overlayDirect) ->
             if (udpInputPkts > 0) "P2P 直连 UDP（低延迟 · $udpInputPkts 包）" else "P2P 直连 UDP（低延迟）"
         udpInputActive ->
             if (udpInputPkts > 0) "VPN UDP 带内（$udpInputPkts 包）" else "VPN UDP 带内"
@@ -198,14 +202,14 @@ internal fun MainActivityV2.describeActiveLink(): ActiveLinkStatus {
 
     if (udp == null) {
         val chip = when {
-            tcpHost == null -> "TCP"
-            tcpIsVpn -> "VPN TCP · $tcpHost"
-            else -> "TCP · $tcpHost"
+            tcpHost == null -> "纯 TCP"
+            tcpIsVpn -> "纯 VPN 隧道 TCP（未走 P2P）· $tcpHost"
+            else -> "TCP 直连（未走 P2P）· $tcpHost"
         }
         return ActiveLinkStatus(
-            badge = "TCP",
+            badge = if (tcpIsVpn) "VPN·TCP" else "TCP",
             chipText = chip,
-            detailMode = if (tcpIsVpn) "VPN 隧道 TCP（未启用 P2P）" else "TCP 直连",
+            detailMode = if (tcpIsVpn) "纯 VPN 隧道 TCP（未启用 P2P 视频直连）" else "TCP 直连（未走 UDP/P2P）",
             inputMode = inputMode,
             color = if (tcpIsVpn) COLOR_WARN else COLOR_NORMAL,
             rttMs = -1,
@@ -216,8 +220,8 @@ internal fun MainActivityV2.describeActiveLink(): ActiveLinkStatus {
     if (!udpIsVpn && tcpIsVpn) {
         return ActiveLinkStatus(
             badge = "P2P",
-            chipText = "P2P 直连 · ${udpHost ?: "--"}",
-            detailMode = "P2P 跨出口直连（绕过 VPN）",
+            chipText = "P2P 视频直连（VPN 仅信令）· ${udpHost ?: "--"}",
+            detailMode = "VPN 信令 + 公网 UDP P2P 视频直连（视频已绕过 VPN）",
             inputMode = inputMode,
             color = COLOR_GOOD,
             rttMs = rttMs,
@@ -246,10 +250,21 @@ internal fun MainActivityV2.describeActiveLink(): ActiveLinkStatus {
             isP2pDirect = true,
         )
     }
+    if (overlayDirect) {
+        return ActiveLinkStatus(
+            badge = "P2P",
+            chipText = "P2P 覆盖网直达 · ${udpHost ?: "--"}",
+            detailMode = "P2P 覆盖网 UDP 直达（虚拟组网内直连，未走 DERP 中继）",
+            inputMode = inputMode,
+            color = COLOR_GOOD,
+            rttMs = rttMs,
+            isP2pDirect = true,
+        )
+    }
     return ActiveLinkStatus(
-        badge = "VPN",
-        chipText = "VPN 隧道 · ${udpHost ?: "--"}",
-        detailMode = "VPN 虚拟组网隧道 UDP",
+        badge = "VPN·UDP",
+        chipText = "VPN 隧道 UDP（DERP 中继）· ${udpHost ?: "--"}",
+        detailMode = "VPN 隧道内 UDP（经 DERP 中继转发，未建立直达 P2P）",
         inputMode = inputMode,
         color = if (rttMs in 0..45) COLOR_GOOD else COLOR_WARN,
         rttMs = rttMs,

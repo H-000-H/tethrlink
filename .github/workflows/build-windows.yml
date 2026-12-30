@@ -67,10 +67,23 @@ jobs:
           New-Item -ItemType Directory -Force -Path dist/tethrlink-win64 | Out-Null
           Copy-Item server-cpp/build/tethrlink-core.exe dist/tethrlink-win64/
           Copy-Item qt-server/build/tethrlink-server.exe dist/tethrlink-win64/
+          Copy-Item qt-server/packaging/tethrlink-server.svg dist/tethrlink-win64/
+          Copy-Item qt-server/packaging/tethrlink-server.png dist/tethrlink-win64/
+          Copy-Item qt-server/packaging/tethrlink-server.ico dist/tethrlink-win64/
           windeployqt --release --no-translations --no-opengl-sw dist/tethrlink-win64/tethrlink-server.exe
-          Compress-Archive -Path dist/tethrlink-win64/* -DestinationPath dist/tethrlink-windows-x64.zip -Force
+
+          # 打成 NSIS 单文件 exe（双击静默解压并启动，不再产出 zip 压缩包）
+          $makensis = "C:\Program Files (x86)\NSIS\makensis.exe"
+          if (-not (Test-Path $makensis)) {
+            choco install nsis -y --no-progress
+          }
+          if (-not (Test-Path $makensis)) {
+            $makensis = (Get-Command makensis.exe -ErrorAction SilentlyContinue).Source
+          }
+          if (-not $makensis) { throw "makensis.exe not found" }
+          & $makensis /D"OUTFILE=$PWD\dist\tethrlink-windows-x64.exe" /D"BUNDLEDIR=$PWD\dist\tethrlink-win64" /D"ICONFILE=$PWD\qt-server\packaging\tethrlink-server.ico" packaging\windows\tethrlink-installer.nsi
 
       - uses: actions/upload-artifact@v4
         with:
           name: tethrlink-windows-x64
-          path: dist/tethrlink-windows-x64.zip
+          path: dist/tethrlink-windows-x64.exe

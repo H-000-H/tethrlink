@@ -57,10 +57,7 @@ namespace tethrlink::app
         mutable std::mutex state_mutex_;
         config::ServerState state_;
 
-        /**
-     * 日志出口。std::function 本身非线程安全地可读，但这里只在构造
-     * 阶段赋值、之后只读，所以不需要额外加锁。
-     */
+        std::mutex log_mutex_;
         std::function<void(const std::string &)> log_sink_;
     };
 

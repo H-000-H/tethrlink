@@ -9,7 +9,7 @@ TethrLink 主力客户端：与 Linux / Windows 服务端完成 `TLHELO` + `TLX1
 ```sh
 cd android/android
 export ANDROID_HOME=$HOME/Android/Sdk
-export JAVA_HOME=/usr/lib/jvm/java-17-openjdk   # Gradle 8.7 需 JDK 17
+export JAVA_HOME=/usr/lib/jvm/java-27-openjdk   # Gradle 9.9.4，本机默认 JDK 27 即可
 
 ./gradlew testDebugUnitTest assembleDebug --no-daemon
 adb install -r -d app/build/outputs/apk/debug/app-debug.apk
@@ -17,9 +17,9 @@ adb install -r -d app/build/outputs/apk/debug/app-debug.apk
 
 | 项 | 配置 |
 |---|---|
-| Gradle / AGP | 8.7 / 8.6.1 |
-| Kotlin / Compose Compiler | 1.9.20 / 1.5.4 |
-| SDK / ABI | `compileSdk` & `targetSdk` 35，`minSdk` 21，`arm64-v8a` |
+| Gradle / AGP | 9.9.4 / 9.5.3 |
+| Kotlin（AGP 内置） / Compose Compiler 插件 | 2.2.10 / 2.2.10 |
+| SDK / ABI | `compileSdk` & `targetSdk` 36，`minSdk` 21，`arm64-v8a` |
 
 ## 核心特性
 

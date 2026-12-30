@@ -1,12 +1,15 @@
 TethrLink
 =========
 
-本仓库是下列上游项目的派生作品（derivative work）：
+本仓库是下列最上游项目的派生作品（derivative work）：
 
-    上游项目    TethrLink
-    作者        princesavsaviya
-    源码        https://github.com/princesavsaviya/TethrLink
+    最上游项目  TethrLink
+    原作者      princesavsaviya
+    原源码      https://github.com/princesavsaviya/TethrLink
     许可        GNU General Public License v3.0
+
+当前仓库（本仓库）：
+    https://github.com/H-000-H/tethrlink
 
 上游的版权声明与许可声明继续有效，不因本仓库的修改而改变。
 

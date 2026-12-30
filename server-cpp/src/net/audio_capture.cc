@@ -18,6 +18,7 @@
 #include <vector>
 
 #include "core/audio_mute.hh"
+#include "core/safe_print.hh"
 
 extern char **environ;
 
@@ -81,7 +82,7 @@ namespace tethrlink::aux
                 (void)run_pactl({"set-sink-volume", std::string(core::kNullSinkName), "100%"});
                 // 留痕：静音/归零是"手机也没声音"的直接原因，下次排查能省掉
                 // 一整套"是不是编码器坏了"的弯路。
-                std::println(stderr, "tethrlink: 虚拟声卡音量为 0，已恢复到 100%");
+                tethrlink::println_stderr( "tethrlink: 虚拟声卡音量为 0，已恢复到 100%");
             }
         }
 

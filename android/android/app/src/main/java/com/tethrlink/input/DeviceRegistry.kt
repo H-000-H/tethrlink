@@ -188,11 +188,92 @@ object DeviceRegistry {
         return sorted to merged
     }
 
+    /**
+     * 广播发现到的设备直接写入已注册设备表：
+     * - 同 host+port 原地更新；USB 模式按“唯一 USB 设备”原地更新地址；
+     * - 否则新增一条，并保留 PairingStore 里已有的配对密钥。
+     */
+    fun upsertDiscovered(
+        ctx: Context,
+        name: String,
+        host: String,
+        port: Int,
+        mode: String,
+        psk: String,
+    ): Pair<List<RegisteredDevice>, RegisteredDevice> {
+        val list = loadAll(ctx).toMutableList()
+        var idx = list.indexOfFirst {
+            it.host.equals(host, ignoreCase = true) && it.port == port
+        }
+        if (idx < 0 && mode == "usb") {
+            idx = list.indexOfFirst { it.mode == "usb" }
+        }
+        val cleanHost = host.trim()
+        val cleanName = name.trim().ifBlank { cleanHost }
+        val merged = if (idx >= 0) {
+            val prev = list[idx]
+            prev.copy(
+                name = prev.name.ifBlank { cleanName },
+                host = cleanHost,
+                port = port,
+                mode = mode,
+                psk = psk.ifBlank { prev.psk },
+            ).also { list[idx] = it }
+        } else {
+            RegisteredDevice(
+                name = cleanName,
+                host = cleanHost,
+                port = port,
+                mode = mode,
+                psk = psk,
+            ).also { list.add(0, it) }
+        }
+        val sorted = list.sortedByDescending { it.lastConnectedMs }
+        saveAll(ctx, sorted)
+        if (activeId(ctx) == null) setActiveId(ctx, merged.id)
+        return sorted to merged
+    }
+
     fun remove(ctx: Context, id: String): List<RegisteredDevice> {
         val next = loadAll(ctx).filterNot { it.id == id }
         saveAll(ctx, next)
         if (activeId(ctx) == id) setActiveId(ctx, next.firstOrNull()?.id)
         return next
+    }
+
+    /** Tailscale / CGNAT 地址段 100.64.0.0/10。 */
+    private fun isCgnatHost(host: String): Boolean {
+        val p = host.trim().split('.')
+        if (p.size != 4) return false
+        val a = p[0].toIntOrNull() ?: return false
+        val b = p[1].toIntOrNull() ?: return false
+        return a == 100 && b in 64..127
+    }
+
+    /**
+     * 修复历史测试/迁移遗留的错误绑定：
+     * - Wi-Fi 模式却填了 Tailscale 100.x 地址 → 归正为 tail；
+     * - 同一 (mode, host, port) 的重复设备去重（保留最近连接的）；
+     * - activeId 失效时回落到列表第一项。
+     */
+    fun repairBindings(ctx: Context): List<RegisteredDevice> {
+        val before = loadAll(ctx)
+        val seen = mutableSetOf<String>()
+        val repaired = before.mapNotNull { dev ->
+            var d = dev
+            if (d.mode == "wifi" && isCgnatHost(d.host)) d = d.copy(mode = "tail")
+            val host = d.host.trim()
+            if (d.mode != "usb" && host.isEmpty()) return@mapNotNull null
+            val key = if (d.mode == "usb") "usb" else "${d.mode}|${host.lowercase()}|${d.port}"
+            if (!seen.add(key)) return@mapNotNull null
+            d
+        }.sortedByDescending { it.lastConnectedMs }
+        if (repaired != before) saveAll(ctx, repaired)
+        val aid = activeId(ctx)
+        if (aid == null || repaired.none { it.id == aid }) {
+            setActiveId(ctx, repaired.firstOrNull()?.id)
+        }
+        return repaired
     }
 
     fun activeId(ctx: Context): String? =

@@ -37,6 +37,7 @@ for entry in "server-cpp:tethrlink-server" "qt-server:tethrlink-server" "qt-clie
     cmake -S "$root/$d" -B "$bdir" -G Ninja \
         -DCMAKE_BUILD_TYPE=Release \
         -DCMAKE_INSTALL_PREFIX=/usr \
+        -DTETHRLINK_VERSION="$ver" \
         -DCMAKE_C_COMPILER="$cc_bin" \
         -DCMAKE_CXX_COMPILER="$cxx_bin" \
         "${cxx_stdlib_flags[@]}"
@@ -45,19 +46,27 @@ for entry in "server-cpp:tethrlink-server" "qt-server:tethrlink-server" "qt-clie
     echo "  $d ok"
 done
 
+# 把 Qt / GStreamer / FFmpeg 等运行时依赖全部收进 /opt/tethrlink（开箱即用）
+echo "== 打包运行时依赖 =="
+bash "$root/packaging/linux/bundle-runtime.sh" "$stage"
+
+# 自升级用精简 tarball（仅真实可执行文件，运行库由 /opt/tethrlink/lib 提供）
+tar_stage="$root/packaging/linux/stage-tar"
+rm -rf "$tar_stage"
+mkdir -p "$tar_stage"
+cp -f "$stage/opt/tethrlink/bin/tethrlink-core" "$stage/opt/tethrlink/bin/tethrlink-server" "$stage/opt/tethrlink/bin/tethrlink-qt" "$tar_stage/"
+tar -C "$tar_stage" -czf "$out_dir/tethrlink-linux-x64.tar.gz" .
+rm -rf "$tar_stage"
+echo "生成：$out_dir/tethrlink-linux-x64.tar.gz"
+
 # ── 1. Debian 包 (.deb) ──────────────────────────────────────────────────────
 echo "== 生成 .deb =="
 deb_root="$stage/DEBIAN"
 mkdir -p "$deb_root"
 
-depends="libglib2.0-0t64, libgstreamer1.0-0, libgstreamer-plugins-base1.0-0, libpipewire-0.3-0t64, libssl3t64, libxcb1, libxcb-xfixes0, libcairo2, libei1, libopus0, libqt6core6t64, libqt6gui6t64, libqt6widgets6t64, libqt6network6t64, libqt6multimedia6, libavcodec60, libavformat60, libavutil58, libswscale7"
-if command -v dpkg-shlibdeps >/dev/null 2>&1; then
-    shlib_out="$(cd "$stage" && dpkg-shlibdeps -O ./usr/bin/tethrlink-core ./usr/bin/tethrlink-server ./usr/bin/tethrlink-qt 2>/dev/null || true)"
-    detected="${shlib_out#shlibs:Depends=}"
-    if [[ -n "$detected" && "$detected" != "$shlib_out" ]]; then
-        depends="$detected"
-    fi
-fi
+# Qt / GStreamer / FFmpeg 等已随包打进 /opt/tethrlink，这里只依赖目标系统
+# 必需的 glibc、GPU 图形库（与驱动匹配）和 PipeWire / VA-API 运行时。
+depends="libc6, libgl1, libegl1, libva2, libpipewire-0.3-0t64"
 
 cat > "$deb_root/control" <<EOF
 Package: tethrlink
@@ -67,7 +76,6 @@ Priority: optional
 Architecture: amd64
 Maintainer: TethrLink <noreply@example.com>
 Depends: $depends
-Recommends: gstreamer1.0-plugins-base, gstreamer1.0-plugins-good, gstreamer1.0-plugins-bad, gstreamer1.0-libav
 Description: TethrLink - 把平板当作第二块显示器
  GNOME/Wayland 下新建虚拟屏，编码后通过 TCP/UDP 推到客户端；支持输入注入、
  音频回传与跨设备剪贴板。包含服务端界面（tethrlink-server）、C++ 后端
@@ -96,8 +104,7 @@ License:        MIT
 BuildArch:      x86_64
 AutoReq:        no
 AutoProv:       no
-Requires:       qt6-qtbase, qt6-qtmultimedia, glib2, gstreamer1, gstreamer1-plugins-base, openssl-libs, libxcb, cairo, libei, opus, pipewire-libs
-Requires:       (ffmpeg-libs or ffmpeg-free)
+Requires:       glibc, mesa-libGL, mesa-libEGL, libva, pipewire-libs
 
 %description
 GNOME/Wayland 下新建虚拟屏，编码后推到平板客户端；支持输入注入、音频回传与跨设备剪贴板。
@@ -112,9 +119,10 @@ GNOME/Wayland 下新建虚拟屏，编码后推到平板客户端；支持输入
 %install
 rm -rf %{buildroot}
 mkdir -p %{buildroot}
-cp -a "$stage"/usr %{buildroot}/
+cp -a "$stage"/usr "$stage"/opt %{buildroot}/
 
 %files
+/opt/tethrlink
 /usr/bin/tethrlink-core
 /usr/bin/tethrlink-server
 /usr/bin/tethrlink-qt
@@ -143,8 +151,8 @@ echo "== 生成 .pkg.tar.zst =="
 arch_dir="$root/packaging/linux/archpkg"
 rm -rf "$arch_dir"
 mkdir -p "$arch_dir"
-cp -a "$stage/usr" "$arch_dir/usr"
-arch_size="$(du -sk "$arch_dir/usr" | cut -f1)"
+cp -a "$stage/usr" "$stage/opt" "$arch_dir/"
+arch_size="$(du -sk "$arch_dir/usr" "$arch_dir/opt" | awk '{s+=$1} END{print s}')"
 cat > "$arch_dir/.PKGINFO" <<EOF
 pkgname = tethrlink
 pkgbase = tethrlink
@@ -156,20 +164,12 @@ packager = TethrLink <noreply@example.com>
 size = $arch_size
 arch = x86_64
 license = GPL-3.0-only
-depend = qt6-base
-depend = qt6-multimedia
-depend = glib2
-depend = gstreamer
-depend = gstreamer-plugins-base
-depend = openssl
-depend = libxcb
-depend = cairo
-depend = libei
-depend = opus
+depend = glibc
+depend = libglvnd
+depend = libva
 depend = pipewire
-optdepend = ffmpeg: Qt 桌面客户端视频解码
 EOF
 arch_file="$out_dir/tethrlink-linux-x86_64.pkg.tar.zst"
 rm -f "$arch_file"
-tar -C "$arch_dir" --zstd -cf "$arch_file" .PKGINFO usr
+tar -C "$arch_dir" --zstd -cf "$arch_file" .PKGINFO usr opt
 echo "生成：$arch_file"

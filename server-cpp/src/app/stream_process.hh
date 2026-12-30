@@ -63,6 +63,8 @@ namespace tethrlink::stream
         crypto::SessionKeys keys{};
         // 目标像素格式："nv12"（默认 8-bit 4:2:0）、"p010"（10-bit 4:2:0）、"y444"（8-bit 4:4:4）。
         std::string pixel_format;
+        // 需要推给客户端的编码器提醒掩码（proto::kNotice*，0 = 不发）。
+        std::uint8_t notice_mask = 0;
     };
 
     /**

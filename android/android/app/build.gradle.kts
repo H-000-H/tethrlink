@@ -1,18 +1,20 @@
 plugins {
     alias(libs.plugins.android.application)
-    alias(libs.plugins.kotlin.android)
+    alias(libs.plugins.kotlin.compose)
 }
 
 android {
-    namespace  = "com.tethrlink"
-    compileSdk = 35
+    namespace         = "com.tethrlink"
+    compileSdk        = 36
+    buildToolsVersion = "37.0.0"
+    ndkVersion        = "26.1.10909125"
 
     defaultConfig {
         applicationId = "com.tethrlink"
         minSdk        = 21
-        targetSdk     = 35
-        versionCode   = 6
-        versionName   = "2.1.0"
+        targetSdk     = 36
+        versionCode   = 10001
+        versionName   = "1.0.1"
     }
 
     signingConfigs {
@@ -41,19 +43,11 @@ android {
         targetCompatibility = JavaVersion.VERSION_17
     }
 
-    kotlinOptions {
-        jvmTarget = "17"
-    }
-
     buildFeatures {
         compose = true
         // SettingsActivity 的「关于」要从 BuildConfig.VERSION_NAME 读版本，
         // 不开这个开关 BuildConfig 类根本不会生成，编译直接失败。
         buildConfig = true
-    }
-
-    composeOptions {
-        kotlinCompilerExtensionVersion = "1.5.4"
     }
 
     // libopus 解码（app/src/main/jni）：音频从裸 PCM 换 Opus 后客户端需解
