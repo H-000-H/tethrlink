@@ -1,0 +1,838 @@
+#ifdef _WIN32
+
+#include "platform/win32/win32_rudp.hh"
+
+#include <iphlpapi.h>
+#include <mswsock.h>
+
+#ifndef SIO_UDP_CONNRESET
+#define SIO_UDP_CONNRESET _WSAIOW(IOC_VENDOR, 12)
+#endif
+
+#include <algorithm>
+#include <chrono>
+#include <cstring>
+#include <string_view>
+
+namespace tethrlink::win32
+{
+    namespace
+    {
+        [[nodiscard]] auto now_ms() noexcept -> std::int64_t
+        {
+            return std::chrono::duration_cast<std::chrono::milliseconds>(
+                       std::chrono::steady_clock::now().time_since_epoch())
+                .count();
+        }
+    }  // namespace
+
+    Win32RudpTunnel::Win32RudpTunnel(SOCKET udp_sock, const sockaddr_in &peer,
+                                     const crypto::SessionKeys &keys, SOCKET tcp_sock,
+                                     bool enable_fec, std::function<void()> on_keyframe,
+                                     std::function<void(int, int, int)> on_link_stats,
+                                     bool fast_mac)
+        : udp_sock_(udp_sock),
+          peer_(peer),
+          tcp_sock_(tcp_sock),
+          codec_(keys, fast_mac),
+          fec_enabled_(enable_fec),
+          on_keyframe_(std::move(on_keyframe)),
+          on_link_stats_(std::move(on_link_stats)),
+          ring_(std::make_unique<RingSlot[]>(net::kSendRing))
+    {
+        const int sndbuf = 2 * 1024 * 1024;
+        const int rcvbuf = 4 * 1024 * 1024;
+        (void)setsockopt(udp_sock_, SOL_SOCKET, SO_SNDBUF, reinterpret_cast<const char *>(&sndbuf),
+                         sizeof(sndbuf));
+        (void)setsockopt(udp_sock_, SOL_SOCKET, SO_RCVBUF, reinterpret_cast<const char *>(&rcvbuf),
+                         sizeof(rcvbuf));
+        // 禁用 Windows UDP SIO_UDP_CONNRESET，防止偶发 ICMP 不可达打断 recv_loop 收包
+        BOOL new_behavior = FALSE;
+        DWORD bytes_returned = 0;
+        (void)WSAIoctl(udp_sock_, SIO_UDP_CONNRESET, &new_behavior, sizeof(new_behavior), nullptr,
+                       0, &bytes_returned, nullptr, nullptr);
+
+        udp_event_ = WSACreateEvent();
+        wake_event_ = WSACreateEvent();
+        if (udp_sock_ != INVALID_SOCKET && udp_event_ != WSA_INVALID_EVENT)
+            (void)WSAEventSelect(udp_sock_, udp_event_, FD_READ);
+    }
+
+    Win32RudpTunnel::~Win32RudpTunnel()
+    {
+        stop(false);
+        if (udp_sock_ != INVALID_SOCKET)
+        {
+            (void)WSAEventSelect(udp_sock_, nullptr, 0);
+            closesocket(udp_sock_);
+            udp_sock_ = INVALID_SOCKET;
+        }
+        if (udp_event_ != WSA_INVALID_EVENT)
+        {
+            WSACloseEvent(udp_event_);
+            udp_event_ = WSA_INVALID_EVENT;
+        }
+        if (wake_event_ != WSA_INVALID_EVENT)
+        {
+            WSACloseEvent(wake_event_);
+            wake_event_ = WSA_INVALID_EVENT;
+        }
+    }
+
+    void Win32RudpTunnel::wake_all() noexcept
+    {
+        if (wake_event_ != WSA_INVALID_EVENT)
+            (void)WSASetEvent(wake_event_);
+        hb_cv_.notify_all();
+    }
+
+    void Win32RudpTunnel::start()
+    {
+        bool expected = false;
+        if (!started_.compare_exchange_strong(expected, true))
+            return;
+        recv_thread_ = std::thread([this] { recv_loop(); });
+        hb_thread_ = std::thread([this] { heartbeat_loop(); });
+    }
+
+    void Win32RudpTunnel::stop(bool notify)
+    {
+        std::lock_guard<std::mutex> lock(stop_mu_);
+        stop_.store(true, std::memory_order_release);
+        wake_all();
+        if (notify && udp_sock_ != INVALID_SOCKET && !fallback_.load(std::memory_order_acquire))
+        {
+            std::vector<std::uint8_t> pkt;
+            if (codec_.seal(net::kTypeBye, 0, 0, 0, 0, 0, 0, {}, pkt))
+                (void)send_raw(pkt);
+        }
+        if (recv_thread_.joinable())
+            recv_thread_.join();
+        if (hb_thread_.joinable())
+            hb_thread_.join();
+    }
+
+    void Win32RudpTunnel::set_on_input(
+        std::function<void(std::span<const std::uint8_t>, std::uint16_t)> cb)
+    {
+        std::lock_guard<std::mutex> lock(input_cb_mu_);
+        on_input_ = std::move(cb);
+    }
+
+    auto Win32RudpTunnel::stats() const noexcept -> Stats
+    {
+        return Stats{
+            .frames = frames_sent_.load(std::memory_order_relaxed),
+            .bytes = bytes_sent_.load(std::memory_order_relaxed),
+            .nacks = nacks_.load(std::memory_order_relaxed),
+            .resends = resends_.load(std::memory_order_relaxed),
+            .pings = pings_.load(std::memory_order_relaxed),
+        };
+    }
+
+    auto Win32RudpTunnel::send_raw(std::span<const std::uint8_t> packet) -> bool
+    {
+        for (int attempt = 0; attempt < 3; ++attempt)
+        {
+            const int n = sendto(udp_sock_, reinterpret_cast<const char *>(packet.data()),
+                                 static_cast<int>(packet.size()), 0,
+                                 reinterpret_cast<const sockaddr *>(&peer_), sizeof(peer_));
+            if (n == static_cast<int>(packet.size()))
+                return true;
+            if (WSAGetLastError() != WSAEWOULDBLOCK)
+                return false;
+            WSAPOLLFD pfd{};
+            pfd.fd = udp_sock_;
+            pfd.events = POLLWRNORM;
+            if (WSAPoll(&pfd, 1, 5) <= 0)
+                return false;
+        }
+        return false;
+    }
+
+    void Win32RudpTunnel::trigger_fallback() noexcept
+    {
+        bool expected = false;
+        if (!fallback_started_.compare_exchange_strong(expected, true))
+            return;
+        std::lock_guard<std::mutex> lock(tcp_write_mu_);
+        if (tcp_sock_ != INVALID_SOCKET)
+        {
+            const std::uint8_t ctl[6] = {0xFF, 0xFF, 0xFF, 0xFF, 3, 0x00};
+            (void)write_tcp_all(ctl, sizeof(ctl));
+            fallback_.store(true, std::memory_order_release);
+        }
+    }
+
+    auto Win32RudpTunnel::write_tcp_all(const std::uint8_t *data, std::size_t len) -> bool
+    {
+        const auto start_ms = now_ms();
+        std::size_t off = 0;
+        while (off < len)
+        {
+            if (stop_.load(std::memory_order_acquire))
+                return false;
+            const int n = send(tcp_sock_, reinterpret_cast<const char *>(data + off),
+                               static_cast<int>(len - off), 0);
+            if (n > 0)
+            {
+                off += static_cast<std::size_t>(n);
+                continue;
+            }
+            const int err = WSAGetLastError();
+            if (err == WSAEWOULDBLOCK)
+            {
+                const auto elapsed = now_ms() - start_ms;
+                if (elapsed >= 5000)
+                    return false;
+                WSAPOLLFD pfd{};
+                pfd.fd = tcp_sock_;
+                pfd.events = POLLWRNORM;
+                const int pr =
+                    WSAPoll(&pfd, 1, static_cast<INT>(std::min<std::int64_t>(200, 5000 - elapsed)));
+                if (pr < 0)
+                    return false;
+                continue;
+            }
+            return false;
+        }
+        return true;
+    }
+
+    auto Win32RudpTunnel::push_control(std::uint8_t subtype, std::uint8_t value) -> bool
+    {
+        if (tcp_sock_ == INVALID_SOCKET || stop_.load(std::memory_order_acquire))
+            return false;
+        std::lock_guard<std::mutex> lock(tcp_write_mu_);
+        const std::uint8_t ctl[6] = {0xFF, 0xFF, 0xFF, 0xFF, subtype, value};
+        return write_tcp_all(ctl, sizeof(ctl));
+    }
+
+    auto Win32RudpTunnel::send_frame(std::span<const std::uint8_t> payload) -> bool
+    {
+        const std::size_t total = (payload.size() + net::kRudpMaxChunk - 1) / net::kRudpMaxChunk;
+        if (total == 0 || total > 0xFFFF)
+            return false;
+
+        const std::uint32_t frame = next_frame_;
+        next_frame_ = (next_frame_ + 1) & 0xFFFFFFFFu;
+        const std::uint32_t base = next_seq_;
+
+        for (std::size_t i = 0; i < total; ++i)
+        {
+            const std::size_t off = i * net::kRudpMaxChunk;
+            const std::size_t n = std::min(net::kRudpMaxChunk, payload.size() - off);
+            const std::uint32_t seq = next_seq_;
+            next_seq_ = (next_seq_ + 1) & 0xFFFFFFFFu;
+            const std::uint8_t flags = (i + 1 == total) ? 0x01 : 0x00;
+
+            auto &slot = ring_[seq & (net::kSendRing - 1)];
+            const std::uint64_t ver = slot.stamp.load(std::memory_order_relaxed);
+            slot.stamp.store(ver + 1, std::memory_order_relaxed);
+            std::atomic_thread_fence(std::memory_order_release);
+
+            slot.frame = frame;
+            slot.index = static_cast<std::uint16_t>(i);
+            const std::size_t sealed_len = codec_.seal_into(
+                net::kTypeData, flags, seq, base, frame, static_cast<std::uint16_t>(i),
+                static_cast<std::uint16_t>(total), payload.subspan(off, n), slot.packet);
+            if (sealed_len == 0)
+            {
+                slot.packet_len = 0;
+                slot.stamp.store(ver + 2, std::memory_order_release);
+                return false;
+            }
+            slot.packet_len = static_cast<std::uint16_t>(sealed_len);
+            slot.stamp.store(ver + 2, std::memory_order_release);
+
+            if (!send_raw(std::span<const std::uint8_t>(slot.packet.data(), sealed_len)))
+                return false;
+        }
+
+        // 自适应 XOR FEC（与 Linux RudpTunnel 策略一致：>=12 片常态加护，
+        // 近期有 NACK 时下探到 >=4 片，单包丢失 0-RTT 本地恢复无需等重传）。
+        if (fec_enabled_ && total >= 2)
+        {
+            const std::uint64_t cur_nacks = nacks_.load(std::memory_order_relaxed);
+            if (cur_nacks > last_fec_nacks_)
+            {
+                last_fec_nacks_ = cur_nacks;
+                fec_hot_frames_ = 60;
+            }
+            else if (fec_hot_frames_ > 0)
+            {
+                --fec_hot_frames_;
+            }
+            const bool send_fec = (total >= 12) || (total >= 4 && fec_hot_frames_ > 0);
+            if (send_fec)
+            {
+                const std::size_t stride = (total >= 12) ? kFecGroupChunks : total;
+                std::array<std::uint8_t, net::kRudpMaxChunk> xor_buf{};
+                std::array<std::uint8_t, net::kRudpMaxDatagram> fec_pkt{};
+                for (std::size_t g = 0; g < total; g += stride)
+                {
+                    const std::size_t g_end = std::min(total, g + stride);
+                    const std::size_t g_count = g_end - g;
+                    if (g_count < 2)
+                        continue;
+                    std::uint16_t xor_len = 0;
+                    xor_buf.fill(0);
+                    for (std::size_t i = g; i < g_end; ++i)
+                    {
+                        const std::size_t off = i * net::kRudpMaxChunk;
+                        const std::size_t n = std::min(net::kRudpMaxChunk, payload.size() - off);
+                        xor_len ^= static_cast<std::uint16_t>(n);
+                        net::xor_bytes_fast(xor_buf.data(), payload.data() + off, n);
+                    }
+                    // 与 Linux rudp_tunnel.cc / Android Rudp.kt 严格对齐：
+                    //   flags = g_count，index = g_start，total = 整帧总片数 total，
+                    //   载荷长度固定 kRudpMaxChunk（原代码把 total 写成 g_count 且 flags=0 导致安卓 100% 丢弃 FEC！）
+                    const std::uint32_t fec_seq =
+                        (base + static_cast<std::uint32_t>(g)) & 0xFFFFFFFFu;
+                    const std::size_t flen = codec_.seal_into(
+                        net::kTypeFec, static_cast<std::uint8_t>(g_count), fec_seq, base, frame,
+                        static_cast<std::uint16_t>(g), static_cast<std::uint16_t>(total),
+                        std::span<const std::uint8_t>(xor_buf.data(), net::kRudpMaxChunk), fec_pkt,
+                        xor_len);
+                    if (flen > 0)
+                        (void)send_raw(std::span<const std::uint8_t>(fec_pkt.data(), flen));
+                }
+            }
+        }
+
+        frames_sent_.fetch_add(1, std::memory_order_relaxed);
+        bytes_sent_.fetch_add(payload.size(), std::memory_order_relaxed);
+        return true;
+    }
+
+    auto Win32RudpTunnel::push_framed(std::span<const std::uint8_t> framed) -> bool
+    {
+        if (framed.size() < 32 || framed.size() > (32u * 1024u * 1024u + 4u))
+            return false;
+        if (stop_.load(std::memory_order_acquire))
+            return false;
+
+        if (fallback_.load(std::memory_order_acquire))
+        {
+            std::lock_guard<std::mutex> lock(tcp_write_mu_);
+            if (!write_tcp_all(framed.data(), framed.size()))
+            {
+                stop_.store(true, std::memory_order_release);
+                wake_all();
+                return false;
+            }
+            return true;
+        }
+
+        if (send_frame(framed.subspan(4)))
+            return true;
+
+        if (tcp_sock_ != INVALID_SOCKET)
+        {
+            trigger_fallback();
+            if (fallback_.load(std::memory_order_acquire))
+            {
+                std::lock_guard<std::mutex> lock(tcp_write_mu_);
+                if (!write_tcp_all(framed.data(), framed.size()))
+                {
+                    stop_.store(true, std::memory_order_release);
+                    wake_all();
+                    return false;
+                }
+                return true;
+            }
+        }
+        stop_.store(true, std::memory_order_release);
+        wake_all();
+        return false;
+    }
+
+    void Win32RudpTunnel::handle_nack(const net::RudpPacket &pkt)
+    {
+        const auto req = net::parse_nack(pkt.body);
+        if (!req.has_value())
+            return;
+        nacks_.fetch_add(1, std::memory_order_relaxed);
+
+        for (const std::uint16_t idx : req->indices)
+        {
+            const std::uint32_t seq = (pkt.header.base + idx) & 0xFFFFFFFFu;
+            const auto &slot = ring_[seq & (net::kSendRing - 1)];
+            const std::uint64_t v1 = slot.stamp.load(std::memory_order_acquire);
+            if ((v1 & 1ULL) != 0ULL || v1 == 0ULL)
+                continue;
+            const std::uint32_t s_frame = slot.frame;
+            const std::uint16_t s_index = slot.index;
+            const std::uint16_t s_len = slot.packet_len;
+            if (s_frame != req->want_frame || s_index != idx || s_len == 0
+                || s_len > net::kRudpMaxDatagram)
+            {
+                continue;
+            }
+            std::memcpy(nack_scratch_.data(), slot.packet.data(), s_len);
+            std::atomic_thread_fence(std::memory_order_acquire);
+            if (slot.stamp.load(std::memory_order_relaxed) != v1)
+                continue;
+            if (send_raw(std::span<const std::uint8_t>(nack_scratch_.data(), s_len)))
+                resends_.fetch_add(1, std::memory_order_relaxed);
+        }
+    }
+
+    void Win32RudpTunnel::recv_loop()
+    {
+        SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
+        std::array<std::uint8_t, 2048> buf{};
+        WSAEVENT events[2] = {udp_event_, wake_event_};
+
+        while (!stop_.load(std::memory_order_acquire))
+        {
+            const DWORD wr = WSAWaitForMultipleEvents(2, events, FALSE, WSA_INFINITE, FALSE);
+            if (wr == WSA_WAIT_EVENT_0 + 1 || wr == WSA_WAIT_FAILED)
+                break;
+            if (wr == WSA_WAIT_EVENT_0)
+            {
+                WSANETWORKEVENTS ne{};
+                (void)WSAEnumNetworkEvents(udp_sock_, udp_event_, &ne);
+            }
+
+            for (;;)
+            {
+                sockaddr_in src{};
+                int src_len = sizeof(src);
+                const int n = recvfrom(udp_sock_, reinterpret_cast<char *>(buf.data()),
+                                       static_cast<int>(buf.size()), 0,
+                                       reinterpret_cast<sockaddr *>(&src), &src_len);
+                if (n <= 0)
+                    break;
+                const bool src_match = (src.sin_addr.s_addr == peer_.sin_addr.s_addr
+                                        && src.sin_port == peer_.sin_port);
+                if (!src_match
+                    && (static_cast<std::size_t>(n) < net::kRudpMagic.size()
+                        || std::memcmp(buf.data(), net::kRudpMagic.data(), net::kRudpMagic.size())
+                               != 0))
+                {
+                    continue;
+                }
+                const auto pkt = codec_.open(
+                    std::span<const std::uint8_t>(buf.data(), static_cast<std::size_t>(n)));
+                if (!pkt.has_value())
+                    continue;
+                last_recv_ms_.store(now_ms(), std::memory_order_relaxed);
+                hb_fail_.store(0, std::memory_order_relaxed);
+
+                switch (pkt->header.type)
+                {
+                case net::kTypePing: {
+                    const auto reply = codec_.seal(
+                        net::kTypePong, 0, pkt->header.seq, 0, 0, 0, 0,
+                        pkt->body.subspan(0, std::min<std::size_t>(pkt->body.size(), 64)));
+                    if (reply.has_value())
+                        (void)send_raw(*reply);
+                    pings_.fetch_add(1, std::memory_order_relaxed);
+                    break;
+                }
+                case net::kTypeNack: handle_nack(*pkt); break;
+                case net::kTypeKeyframe:
+                    if (on_keyframe_)
+                        on_keyframe_();
+                    break;
+                case net::kTypeLinkStats:
+                    if (pkt->body.size() >= 6 && on_link_stats_)
+                    {
+                        const int rtt_p95 =
+                            (static_cast<int>(pkt->body[0]) << 8) | static_cast<int>(pkt->body[1]);
+                        const int drop_d =
+                            (static_cast<int>(pkt->body[2]) << 8) | static_cast<int>(pkt->body[3]);
+                        const int nack_d =
+                            (static_cast<int>(pkt->body[4]) << 8) | static_cast<int>(pkt->body[5]);
+                        on_link_stats_(rtt_p95, drop_d, nack_d);
+                    }
+                    break;
+                case net::kTypeInput: {
+                    const std::uint32_t seq = pkt->header.seq;
+                    const std::uint16_t state_extra = pkt->header.extra;
+                    const bool has_state_sync = (state_extra & 0x8000U) != 0U;
+                    // 严格单调序号过滤：绝不乱序回放滞后边沿包，防卡幽灵触点/按键；
+                    // 丢掉的抬起包由 state_extra 权威位图自动对账释放。
+                    if (seq == 0 || seq <= udp_input_max_seq_)
+                        break;
+                    if (pkt->body.empty() && !has_state_sync)
+                        break;
+                    udp_input_max_seq_ = seq;
+                    {
+                        std::lock_guard<std::mutex> lock(input_cb_mu_);
+                        if (on_input_)
+                            on_input_(pkt->body, state_extra);
+                    }
+                    break;
+                }
+                case net::kTypeBye:
+                    if (!fallback_.load(std::memory_order_acquire))
+                    {
+                        stop_.store(true, std::memory_order_release);
+                        wake_all();
+                    }
+                    return;
+                default: break;
+                }
+            }
+        }
+    }
+
+    void Win32RudpTunnel::heartbeat_loop()
+    {
+        std::unique_lock<std::mutex> lock(hb_mu_);
+        while (!stop_.load(std::memory_order_acquire))
+        {
+            if (hb_cv_.wait_for(lock, std::chrono::seconds(2),
+                                [this] { return stop_.load(std::memory_order_acquire); }))
+            {
+                break;
+            }
+            if (fallback_.load(std::memory_order_acquire))
+                break;
+            const auto last = last_recv_ms_.load(std::memory_order_relaxed);
+            if (last == 0)
+                continue;
+            if (now_ms() - last > 6000)
+            {
+                const int fail = hb_fail_.fetch_add(1, std::memory_order_relaxed) + 1;
+                if (fail >= 2)
+                {
+                    if (tcp_sock_ != INVALID_SOCKET)
+                    {
+                        lock.unlock();
+                        trigger_fallback();
+                        if (fallback_.load(std::memory_order_acquire))
+                            return;
+                        lock.lock();
+                    }
+                    stop_.store(true, std::memory_order_release);
+                    wake_all();
+                    break;
+                }
+            }
+        }
+    }
+
+    auto probe_stun_mappings(SOCKET udp_sock, int total_timeout_ms) -> std::vector<StunEndpoint>
+    {
+        std::vector<StunEndpoint> out;
+        if (udp_sock == INVALID_SOCKET || total_timeout_ms <= 0)
+            return out;
+
+        static constexpr std::array<std::pair<const char *, std::uint16_t>, 6> kServers{{
+            {"108.131.146.111", 3478},
+            {"108.129.196.222", 3478},
+            {"77.72.169.211", 3478},
+            {"stun.miwifi.com", 3478},
+            {"stun.chat.bilibili.com", 3478},
+            {"stun.nextcloud.com", 443},
+        }};
+        static constexpr std::array<std::uint8_t, 4> kMagic{0x21, 0x12, 0xA4, 0x42};
+
+        int sent_count = 0;
+        std::uint32_t tid_seed = static_cast<std::uint32_t>(now_ms() & 0xFFFFFFFFULL);
+        for (const auto &[host, port] : kServers)
+        {
+            addrinfo hints{};
+            hints.ai_family = AF_INET;
+            hints.ai_socktype = SOCK_DGRAM;
+            addrinfo *res = nullptr;
+            if (getaddrinfo(host, nullptr, &hints, &res) != 0 || res == nullptr)
+                continue;
+            sockaddr_in dst{};
+            std::memcpy(&dst, res->ai_addr, sizeof(dst));
+            freeaddrinfo(res);
+            dst.sin_port = htons(port);
+
+            std::array<std::uint8_t, 20> req{};
+            req[0] = 0x00;
+            req[1] = 0x01;  // Binding Request
+            std::memcpy(req.data() + 4, kMagic.data(), 4);
+            ++tid_seed;
+            for (std::size_t i = 0; i < 12; ++i)
+                req[8 + i] = static_cast<std::uint8_t>((tid_seed * 2654435761u + i * 31u) & 0xFFu);
+
+            if (sendto(udp_sock, reinterpret_cast<const char *>(req.data()),
+                       static_cast<int>(req.size()), 0, reinterpret_cast<const sockaddr *>(&dst),
+                       sizeof(dst))
+                == static_cast<int>(req.size()))
+            {
+                ++sent_count;
+            }
+        }
+        if (sent_count == 0)
+            return out;
+
+        const auto deadline = now_ms() + total_timeout_ms;
+        std::array<std::uint8_t, 2048> buf{};
+        int received = 0;
+        while (received < sent_count)
+        {
+            const auto remain = deadline - now_ms();
+            if (remain <= 0)
+                break;
+            WSAPOLLFD pfd{};
+            pfd.fd = udp_sock;
+            pfd.events = POLLRDNORM;
+            const int pr = WSAPoll(&pfd, 1, static_cast<INT>(remain));
+            if (pr <= 0)
+                break;
+
+            sockaddr_in from{};
+            int from_len = sizeof(from);
+            const int n = recvfrom(udp_sock, reinterpret_cast<char *>(buf.data()),
+                                   static_cast<int>(buf.size()), 0,
+                                   reinterpret_cast<sockaddr *>(&from), &from_len);
+            if (n < 20)
+                continue;
+            const std::uint16_t msg_type =
+                static_cast<std::uint16_t>((static_cast<std::uint16_t>(buf[0]) << 8) | buf[1]);
+            const std::uint16_t msg_len =
+                static_cast<std::uint16_t>((static_cast<std::uint16_t>(buf[2]) << 8) | buf[3]);
+            if ((msg_type & 0x3F80u) != 0x0100u
+                || std::memcmp(buf.data() + 4, kMagic.data(), 4) != 0
+                || static_cast<std::size_t>(20) + msg_len > static_cast<std::size_t>(n))
+            {
+                continue;
+            }
+            ++received;
+
+            std::size_t off = 20;
+            const std::size_t end = 20 + msg_len;
+            StunEndpoint mapped{};
+            bool has_mapped = false;
+            while (off + 4 <= end)
+            {
+                const std::uint16_t atype = static_cast<std::uint16_t>(
+                    (static_cast<std::uint16_t>(buf[off]) << 8) | buf[off + 1]);
+                const std::uint16_t alen = static_cast<std::uint16_t>(
+                    (static_cast<std::uint16_t>(buf[off + 2]) << 8) | buf[off + 3]);
+                if (off + 4 + alen > end)
+                    break;
+                const std::uint8_t *v = buf.data() + off + 4;
+                if ((atype == 0x0020u || atype == 0x0001u) && alen >= 8 && v[1] == 0x01)
+                {
+                    std::uint16_t p =
+                        static_cast<std::uint16_t>((static_cast<std::uint16_t>(v[2]) << 8) | v[3]);
+                    std::array<std::uint8_t, 4> ip{v[4], v[5], v[6], v[7]};
+                    if (atype == 0x0020u)
+                    {
+                        p ^= 0x2112u;
+                        for (std::size_t i = 0; i < 4; ++i)
+                            ip[i] ^= kMagic[i];
+                    }
+                    if (ip[0] >= 1 && ip[0] <= 223 && ip[0] != 127 && p > 0)
+                    {
+                        mapped.ip = std::to_string(ip[0]) + "." + std::to_string(ip[1]) + "."
+                                  + std::to_string(ip[2]) + "." + std::to_string(ip[3]);
+                        mapped.port = p;
+                        has_mapped = true;
+                        if (atype == 0x0020u)
+                            break;
+                    }
+                }
+                off += 4 + ((alen + 3u) & ~3u);
+            }
+            if (has_mapped)
+            {
+                const bool dup = std::any_of(out.begin(), out.end(), [&](const StunEndpoint &e) {
+                    return e.ip == mapped.ip && e.port == mapped.port;
+                });
+                if (!dup)
+                    out.push_back(std::move(mapped));
+            }
+        }
+        return out;
+    }
+
+    auto wait_udp_punch(SOCKET udp_sock, const crypto::SessionKeys &keys, int timeout_ms,
+                        sockaddr_in &out_peer, const std::atomic<bool> &stop, bool *out_fast_mac)
+        -> bool
+    {
+        if (udp_sock == INVALID_SOCKET)
+            return false;
+
+        // 与 Linux udp_channel.cc / Android UdpVideoTransport.kt 逐字节对齐：
+        //   阶段 1：收客户端 "TLP2P" POKE（可携带客户端外网映射），向 src 发 seq=0 PONG、
+        //           向客户端各外网映射发 seq=1..k PONG；
+        //   阶段 2：等客户端发回合法签名 RUDP 包，按 base 字段（1..k）精确锁定双向可达对端。
+        static constexpr std::string_view kPokeMagic = "TLP2P";
+        static constexpr std::string_view kHello = "hello";
+        static constexpr std::int64_t kConfirmMs = 1200;
+
+        const net::RudpCodec codec(keys);
+        const auto poke_deadline = now_ms() + timeout_ms;
+        std::int64_t confirm_deadline = 0;
+        std::vector<sockaddr_in> poke_return_eps;
+        std::array<std::uint8_t, 2048> buf{};
+
+        while (!stop.load(std::memory_order_acquire))
+        {
+            const auto now = now_ms();
+            const auto active_deadline = (confirm_deadline > 0) ? confirm_deadline : poke_deadline;
+            const auto remain = active_deadline - now;
+            if (remain <= 0)
+                return false;
+
+            WSAPOLLFD pfd{};
+            pfd.fd = udp_sock;
+            pfd.events = POLLRDNORM;
+            const int pr = WSAPoll(&pfd, 1, static_cast<INT>(std::min<std::int64_t>(remain, 50)));
+            if (pr < 0)
+                return false;
+            if (pr == 0)
+                continue;
+
+            sockaddr_in src{};
+            int src_len = sizeof(src);
+            const int n = recvfrom(udp_sock, reinterpret_cast<char *>(buf.data()),
+                                   static_cast<int>(buf.size()), 0,
+                                   reinterpret_cast<sockaddr *>(&src), &src_len);
+            if (n <= 0 || src.sin_family != AF_INET)
+                continue;
+
+            const auto data =
+                std::span<const std::uint8_t>(buf.data(), static_cast<std::size_t>(n));
+            if (data.size() >= kPokeMagic.size()
+                && std::memcmp(data.data(), kPokeMagic.data(), kPokeMagic.size()) == 0)
+            {
+                std::vector<sockaddr_in> parsed;
+                std::size_t off = kPokeMagic.size();
+                while (off + 6 <= data.size() && parsed.size() < 4)
+                {
+                    const std::uint8_t b0 = data[off];
+                    const std::uint8_t b1 = data[off + 1];
+                    const std::uint16_t p = static_cast<std::uint16_t>(
+                        (static_cast<std::uint16_t>(data[off + 4]) << 8) | data[off + 5]);
+                    if (p > 0 && b0 != 0 && b0 != 127 && !(b0 == 169 && b1 == 254))
+                    {
+                        sockaddr_in ep{};
+                        ep.sin_family = AF_INET;
+                        ep.sin_port = htons(p);
+                        std::memcpy(&ep.sin_addr.s_addr, data.data() + off, 4);
+                        parsed.push_back(ep);
+                    }
+                    off += 6;
+                }
+                if (!parsed.empty())
+                    poke_return_eps = std::move(parsed);
+
+                bool any_sent = false;
+                if (const auto reply = codec.seal(
+                        net::kTypePong, 0, 0, 0, 0, 0, 0,
+                        std::span<const std::uint8_t>(
+                            reinterpret_cast<const std::uint8_t *>(kHello.data()), kHello.size()));
+                    reply.has_value())
+                {
+                    if (sendto(udp_sock, reinterpret_cast<const char *>(reply->data()),
+                               static_cast<int>(reply->size()), 0,
+                               reinterpret_cast<const sockaddr *>(&src), sizeof(src))
+                        == static_cast<int>(reply->size()))
+                    {
+                        any_sent = true;
+                    }
+                }
+                for (std::size_t i = 0; i < poke_return_eps.size(); ++i)
+                {
+                    const auto &ep = poke_return_eps[i];
+                    if (ep.sin_addr.s_addr == src.sin_addr.s_addr && ep.sin_port == src.sin_port)
+                        continue;
+                    if (const auto reply = codec.seal(
+                            net::kTypePong, 0, static_cast<std::uint32_t>(i + 1), 0, 0, 0, 0,
+                            std::span<const std::uint8_t>(
+                                reinterpret_cast<const std::uint8_t *>(kHello.data()),
+                                kHello.size()));
+                        reply.has_value())
+                    {
+                        if (sendto(udp_sock, reinterpret_cast<const char *>(reply->data()),
+                                   static_cast<int>(reply->size()), 0,
+                                   reinterpret_cast<const sockaddr *>(&ep), sizeof(ep))
+                            == static_cast<int>(reply->size()))
+                        {
+                            any_sent = true;
+                        }
+                    }
+                }
+                if (any_sent && confirm_deadline == 0)
+                    confirm_deadline = now_ms() + kConfirmMs;
+                continue;
+            }
+
+            if (const auto pkt = codec.open(data); pkt.has_value())
+            {
+                sockaddr_in chosen = src;
+                if (pkt->header.base >= 1 && pkt->header.base <= poke_return_eps.size())
+                    chosen = poke_return_eps[pkt->header.base - 1];
+                if (out_fast_mac != nullptr)
+                    *out_fast_mac = (pkt->header.flags & net::kFlagFastMac) != 0U;
+                if (pkt->header.type == net::kTypePing)
+                {
+                    const auto pong = codec.seal(
+                        net::kTypePong, 0, pkt->header.seq, 0, 0, 0, 0,
+                        pkt->body.subspan(0, std::min<std::size_t>(pkt->body.size(), 64)));
+                    if (pong.has_value())
+                    {
+                        (void)sendto(udp_sock, reinterpret_cast<const char *>(pong->data()),
+                                     static_cast<int>(pong->size()), 0,
+                                     reinterpret_cast<const sockaddr *>(&chosen), sizeof(chosen));
+                    }
+                }
+                out_peer = chosen;
+                return true;
+            }
+        }
+        return false;
+    }
+
+    auto enumerate_local_ipv4s() -> std::vector<std::string>
+    {
+        std::vector<std::string> out;
+        ULONG sz = 16384;
+        std::vector<std::uint8_t> buf(sz);
+        auto *addrs = reinterpret_cast<IP_ADAPTER_ADDRESSES *>(buf.data());
+        ULONG rc = GetAdaptersAddresses(
+            AF_INET, GAA_FLAG_SKIP_ANYCAST | GAA_FLAG_SKIP_MULTICAST | GAA_FLAG_SKIP_DNS_SERVER,
+            nullptr, addrs, &sz);
+        if (rc == ERROR_BUFFER_OVERFLOW)
+        {
+            buf.resize(sz);
+            addrs = reinterpret_cast<IP_ADAPTER_ADDRESSES *>(buf.data());
+            rc = GetAdaptersAddresses(
+                AF_INET, GAA_FLAG_SKIP_ANYCAST | GAA_FLAG_SKIP_MULTICAST | GAA_FLAG_SKIP_DNS_SERVER,
+                nullptr, addrs, &sz);
+        }
+        if (rc != NO_ERROR)
+            return out;
+
+        for (auto *a = addrs; a != nullptr; a = a->Next)
+        {
+            if (a->OperStatus != IfOperStatusUp || a->IfType == IF_TYPE_SOFTWARE_LOOPBACK)
+                continue;
+            for (auto *u = a->FirstUnicastAddress; u != nullptr; u = u->Next)
+            {
+                if (u->Address.lpSockaddr == nullptr || u->Address.lpSockaddr->sa_family != AF_INET)
+                    continue;
+                const auto *sin = reinterpret_cast<const sockaddr_in *>(u->Address.lpSockaddr);
+                const std::uint32_t ip = ntohl(sin->sin_addr.s_addr);
+                const std::uint8_t b0 = static_cast<std::uint8_t>((ip >> 24) & 0xFFu);
+                const std::uint8_t b1 = static_cast<std::uint8_t>((ip >> 16) & 0xFFu);
+                if (b0 == 127 || (b0 == 169 && b1 == 254))
+                    continue;
+                char str[INET_ADDRSTRLEN]{};
+                if (InetNtopA(AF_INET, const_cast<in_addr *>(&sin->sin_addr), str, sizeof(str))
+                    != nullptr)
+                {
+                    const std::string s(str);
+                    if (std::find(out.begin(), out.end(), s) == out.end())
+                        out.push_back(s);
+                }
+            }
+        }
+        return out;
+    }
+
+}  // namespace tethrlink::win32
+
+#endif  // _WIN32

@@ -1,0 +1,107 @@
+#pragma once
+
+#ifdef _WIN32
+
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+
+#include <array>
+#include <cstdint>
+#include <mutex>
+#include <set>
+#include <string_view>
+
+#include "platform/host_platform.hh"
+#include "platform/win32/win32_capture.hh"
+
+namespace tethrlink::win32
+{
+
+    /**
+ * Windows 原生桌面输入注入器（实现 `platform::IInputInjector`）：
+ *   · 绝对鼠标 / 按键 / 高精度滚轮：`SendInput(INPUT_MOUSE)` + `MOUSEEVENTF_VIRTUALDESK`
+ *   · 原生多点触控（最多 10 点）：`InitializeTouchInjection` + `InjectTouchInput`
+ *     （支持 Windows 10/11 系统级双指捏合缩放、滚动与笔触手势，与鼠标互不锁死）
+ *   · 硬件扫描码键盘：USB HID Usage → AT/PS2 Scan Code (`KEYEVENTF_SCANCODE`)
+ *   · 中文 / Emoji 文本直输：`MultiByteToWideChar` + `KEYEVENTF_UNICODE`（不污染剪贴板）
+ */
+    class Win32InputInjector final : public platform::IInputInjector
+    {
+    public:
+        explicit Win32InputInjector(const MonitorGeometry &monitor);
+        ~Win32InputInjector() override;
+
+        Win32InputInjector(const Win32InputInjector &) = delete;
+        auto operator=(const Win32InputInjector &) -> Win32InputInjector & = delete;
+
+        void update_monitor(const MonitorGeometry &monitor) noexcept;
+
+        auto move_to(float nx, float ny) -> bool override;
+        auto flush_pending() -> bool override { return true; }
+        auto button(std::uint8_t idx, bool pressed) -> bool override;
+        void axis(float dx, float dy) override;
+        void wheel(float dx, float dy) override;
+        auto touch_event(std::uint8_t phase, std::uint8_t slot, float nx, float ny,
+                         bool commit = true) -> bool override;
+        void flush_touch_frame() override;
+        /** 按客户端权威状态位图对账，自动释放任何因 UDP 丢包残留的触点或鼠标按键。 */
+        void reconcile_input_state(std::uint16_t client_touch_mask,
+                                   std::uint8_t client_mouse_mask) noexcept;
+        auto key_hid(std::uint8_t usage, bool pressed, std::uint8_t modifiers) -> bool override;
+        auto input_codepoint(std::uint32_t cp) -> bool;
+        auto input_text(std::string_view utf8) -> bool override;
+        void release_all() override;
+
+        [[nodiscard]] auto touch_ready() const noexcept -> bool { return touch_ready_; }
+
+    private:
+        struct TouchContact
+        {
+            bool active = false;
+            bool down_pending = false;
+            bool up_pending = false;
+            bool canceled = false;
+            LONG x = 0;
+            LONG y = 0;
+        };
+
+        void to_monitor_pixels(float nx, float ny, LONG &px, LONG &py) const noexcept;
+        void to_virtual_desktop_abs(float nx, float ny, LONG &abs_x, LONG &abs_y) const noexcept;
+        void commit_touch_frame_locked() noexcept;
+        void release_all_touches_locked() noexcept;
+        void release_all_buttons_locked() noexcept;
+        void send_scancode(std::uint16_t sc, bool extended, bool pressed) noexcept;
+
+        // 自绘无边框窗口（如 Electron/Chromium 的 WS_POPUP 便携窗）顶栏 WM_NCHITTEST
+        // 返回 HTCLIENT 而非 HTCAPTION，DWM 不会把单指触摸转成窗口移动。
+        // 这类顶栏窄带内的单指触点自动改走鼠标左键按住+移动（Tap-and-Drag 同源），
+        // 原地轻点松开仍等价于一次正常鼠标点击，不影响顶栏按钮。
+        bool header_mouse_active_ = false;
+        std::uint8_t header_mouse_slot_ = 0;
+
+        [[nodiscard]] bool is_custom_header_touch_locked(LONG px, LONG py) const noexcept;
+        bool send_mouse_move_locked(float nx, float ny) noexcept;
+        bool send_mouse_left_locked(bool pressed) noexcept;
+        void end_header_mouse_locked() noexcept;
+
+        std::mutex mu_;
+        MonitorGeometry monitor_{};
+        bool touch_ready_ = false;
+        bool touch_dirty_ = false;
+
+        static constexpr std::size_t kMaxTouchSlots = 10;
+        std::array<TouchContact, kMaxTouchSlots> contacts_{};
+        std::uint8_t held_buttons_mask_ = 0;  // 5 键位图替代 std::set<uint8_t>（零红黑树节点分配）
+        std::set<std::uint16_t> held_keys_;   // 高字节 bit0 = extended，低字节 = scancode
+
+        float axis_accum_x_ = 0.0F;
+        float axis_accum_y_ = 0.0F;
+        float wheel_accum_x_ = 0.0F;
+        float wheel_accum_y_ = 0.0F;
+    };
+
+}  // namespace tethrlink::win32
+
+#endif  // _WIN32

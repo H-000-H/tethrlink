@@ -1,0 +1,76 @@
+name: Build Windows Server (Core + Qt UI)
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - 'server-cpp/**'
+      - 'qt-server/**'
+      - 'qt-client/src/ui/**'
+      - 'qt-common/**'
+      - '.github/workflows/build-windows.yml'
+
+permissions:
+  contents: write
+
+jobs:
+  build-windows:
+    runs-on: windows-2022
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup MSVC x64 developer environment
+        uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: x64
+
+      - name: Install Qt 6
+        uses: jurplel/install-qt-action@v4
+        with:
+          version: '6.8.2'
+          host: 'windows'
+          target: 'desktop'
+          arch: 'win64_msvc2022_64'
+
+      - name: Build static libopus (1.5.2, MSVC)
+        shell: pwsh
+        run: |
+          $ver = "1.5.2"
+          New-Item -ItemType Directory -Force -Path build/opus-win | Out-Null
+          curl.exe -fsSL "https://downloads.xiph.org/releases/opus/opus-$ver.tar.gz" -o build/opus-win/opus.tar.gz
+          tar -xzf build/opus-win/opus.tar.gz -C build/opus-win
+          cmake -S "build/opus-win/opus-$ver" -B build/opus-win/build -G Ninja `
+            -DCMAKE_BUILD_TYPE=Release `
+            -DOPUS_BUILD_SHARED_LIBRARY=OFF -DBUILD_SHARED_LIBS=OFF `
+            -DOPUS_BUILD_TESTING=OFF -DOPUS_BUILD_PROGRAMS=OFF `
+            -DCMAKE_INSTALL_PREFIX="$PWD/build/opus-win/install"
+          cmake --build build/opus-win/build --parallel
+          cmake --install build/opus-win/build
+
+      - name: Configure & Build tethrlink-core.exe (MSVC)
+        shell: pwsh
+        run: |
+          cmake -S server-cpp -B server-cpp/build -G Ninja -DCMAKE_BUILD_TYPE=Release `
+            -DOPUS_ROOT="$PWD/build/opus-win/install"
+          cmake --build server-cpp/build --parallel
+
+      - name: Configure & Build tethrlink-server.exe (Qt 6 UI)
+        shell: pwsh
+        run: |
+          cmake -S qt-server -B qt-server/build -G Ninja -DCMAKE_BUILD_TYPE=Release
+          cmake --build qt-server/build --parallel
+
+      - name: Package portable Windows bundle
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path dist/tethrlink-win64 | Out-Null
+          Copy-Item server-cpp/build/tethrlink-core.exe dist/tethrlink-win64/
+          Copy-Item qt-server/build/tethrlink-server.exe dist/tethrlink-win64/
+          windeployqt --release --no-translations --no-opengl-sw dist/tethrlink-win64/tethrlink-server.exe
+          Compress-Archive -Path dist/tethrlink-win64/* -DestinationPath dist/tethrlink-windows-x64.zip -Force
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: tethrlink-windows-x64
+          path: dist/tethrlink-windows-x64.zip

@@ -1,0 +1,128 @@
+package com.tethrlink
+
+import android.content.Context
+import android.util.AttributeSet
+import android.view.KeyEvent
+import android.view.View
+import android.view.inputmethod.BaseInputConnection
+import android.view.inputmethod.EditorInfo
+import android.view.inputmethod.InputConnection
+import android.widget.EditText
+
+/**
+ * 软键盘 IME 桥接输入框（参考 Moonlight / Termux / bVNC 的自定义 InputConnection 做法）。
+ *
+ * 为什么不靠 TextWatcher diff 原输入框文本：
+ * 中文输入法在组字阶段反复调用 setComposingText 改写拼音串，随后再用候选词替换，
+ * 有时还带没有 COMPOSING span 的中间态。TextWatcher 只能看到长度变化，一旦把
+ * 未落定的拼音当成英文按键发出去，就会出现满屏乱跳的 m/s/k 与错位的汉字；
+ * `ed.clear()` 还会重入回调打乱 IME 的游标假设。
+ *
+ * 这里直接把 InputConnection 的三个核心动词变成事件：
+ *   · commitText            → 整段 UTF-8 发给远端（服务端非 ASCII 走剪贴板粘贴）；
+ *   · setComposingText      → 只在内存里记住预编辑串（供 IME 查询），**不上屏也不发远端**；
+ *   · deleteSurroundingText → 发 Backspace / Delete HID 按键。
+ * 输入框本身永远保持空串，本地不留历史、不做 diff。
+ */
+class ImeBridgeEditText @JvmOverloads constructor(
+    context: Context,
+    attrs: AttributeSet? = null,
+    defStyleAttr: Int = android.R.attr.editTextStyle,
+) : EditText(context, attrs, defStyleAttr) {
+
+    var onCommitText: ((String) -> Unit)? = null
+    var onBackspace: ((Int) -> Unit)? = null
+    var onForwardDelete: ((Int) -> Unit)? = null
+    var onEnter: (() -> Unit)? = null
+    var onImeKeyEvent: ((KeyEvent) -> Boolean)? = null
+
+    override fun onCreateInputConnection(outAttrs: EditorInfo): InputConnection {
+        super.onCreateInputConnection(outAttrs)
+        // 布局里原来是 textVisiblePassword|textNoSuggestions，中文输入法在这个模式下
+        // 会被迫切到英文直出。这里改回普通文本，让中文 IME 正常工作在我们的内存预编辑上。
+        outAttrs.inputType = EditorInfo.TYPE_CLASS_TEXT
+        outAttrs.imeOptions = EditorInfo.IME_FLAG_NO_EXTRACT_UI or EditorInfo.IME_FLAG_NO_FULLSCREEN
+        return ImeBridgeConnection(this)
+    }
+
+    private inner class ImeBridgeConnection(target: View) : BaseInputConnection(target, false) {
+        // 仅用于给 IME 自己查询 getTextBeforeCursor / delete 用，从不写进 EditText。
+        private var composing: String = ""
+
+        override fun commitText(text: CharSequence?, newCursorPosition: Int): Boolean {
+            composing = ""
+            if (!text.isNullOrEmpty()) {
+                onCommitText?.invoke(text.toString())
+            }
+            return true
+        }
+
+        override fun setComposingText(text: CharSequence?, newCursorPosition: Int): Boolean {
+            composing = text?.toString() ?: ""
+            return true
+        }
+
+        override fun setComposingRegion(start: Int, end: Int): Boolean = true
+
+        override fun finishComposingText(): Boolean {
+            // Android 契约：finishComposingText 表示"当前文本保持原样落定、去掉组字标记"。
+            // 有内存预编辑串时按 commit 发送一次，兼容用 setComposingText+finish 提交的 IME。
+            if (composing.isNotEmpty()) {
+                val tail = composing
+                composing = ""
+                onCommitText?.invoke(tail)
+            }
+            return true
+        }
+
+        override fun deleteSurroundingText(beforeLength: Int, afterLength: Int): Boolean {
+            return deleteInternal(beforeLength, afterLength)
+        }
+
+        override fun deleteSurroundingTextInCodePoints(beforeLength: Int, afterLength: Int): Boolean {
+            return deleteInternal(beforeLength, afterLength)
+        }
+
+        private fun deleteInternal(beforeLength: Int, afterLength: Int): Boolean {
+            val before = beforeLength.coerceAtLeast(0)
+            val after = afterLength.coerceAtLeast(0)
+            if (composing.isNotEmpty()) {
+                // 删除的是预编辑区内部：只改内存串，不向远端发退格
+                val cut = before.coerceAtMost(composing.length)
+                composing = composing.dropLast(cut)
+                return true
+            }
+            if (before > 0) onBackspace?.invoke(before.coerceAtMost(64))
+            if (after > 0) onForwardDelete?.invoke(after.coerceAtMost(64))
+            return true
+        }
+
+        override fun getTextBeforeCursor(n: Int, flags: Int): CharSequence {
+            if (n <= 0 || composing.isEmpty()) return ""
+            val start = (composing.length - n).coerceAtLeast(0)
+            return composing.subSequence(start, composing.length)
+        }
+
+        override fun getTextAfterCursor(n: Int, flags: Int): CharSequence = ""
+        override fun getSelectedText(flags: Int): CharSequence? = null
+        override fun setSelection(start: Int, end: Int): Boolean = true
+        override fun beginBatchEdit(): Boolean = true
+        override fun endBatchEdit(): Boolean = true
+        override fun clearMetaKeyStates(states: Int): Boolean = true
+        override fun reportFullscreenMode(enabled: Boolean): Boolean = false
+
+        override fun sendKeyEvent(event: KeyEvent): Boolean {
+            return onImeKeyEvent?.invoke(event) ?: super.sendKeyEvent(event)
+        }
+
+        override fun performEditorAction(actionCode: Int): Boolean {
+            onEnter?.invoke()
+            return true
+        }
+    }
+
+    /** 供外部主动清空时保持状态一致（文本本来就恒为空）。 */
+    override fun setText(text: CharSequence?, type: BufferType?) {
+        super.setText("", type)
+    }
+}

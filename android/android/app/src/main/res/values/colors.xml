@@ -1,0 +1,15 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- 深色底 + 青绿品牌色，投屏时与 Aquamorphic 主题统一 -->
+    <color name="bg_primary">#0E131B</color>
+    <color name="border_default">#1E2734</color>
+    <color name="border_medium">#293547</color>
+    <color name="brand">#00B396</color>
+    <color name="brand_light">#38D2B9</color>
+    <color name="brand_tint">#12332F</color>
+    <color name="text_primary">#F2F6FF</color>
+    <color name="text_secondary">#A6B3C7</color>
+    <color name="text_hint">#6C7A8E</color>
+    <color name="success">#18C778</color>
+    <color name="danger_text">#FF6B6B</color>
+</resources>

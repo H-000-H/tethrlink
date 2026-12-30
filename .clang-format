@@ -1,0 +1,184 @@
+# TethrLink clang-format
+# ---------------------------------------------------------------
+# 用法
+# ---------------------------------------------------------------
+#
+#   clang-format -i src/**/*.cc src/**/*.hh     # 就地格式化
+#   clang-format --dry-run --Werror src/*.cc    # CI 里做检查
+#
+# 只作用于 qt-server 与 server-cpp 自己写的代码；`parson` 之类的
+# 第三方源码不在范围内（它在仓库外，且 CMakeLists 里已经 -w）。
+#
+# 全仓库统一用这一份配置：server-cpp / qt-server / qt-client / tlstream
+# 都按 Allman + 去多余大括号的风格格式化（2026-12-29 统一）。
+# server/tlstream/tlstream.cc 原本是 K&R 风格，已一并对齐。
+
+---
+Language: Cpp
+BasedOnStyle: LLVM
+
+# ── 缩进 ─────────────────────────────────────────────────────────────
+IndentWidth: 4
+TabWidth: 4
+UseTab: Never
+# ★ 命名空间内容缩进一层。默认 None 会让 `namespace tl {` 里面的
+#   所有东西整体左移 4 格，和 UI 那边完全不像。
+NamespaceIndentation: All
+# 被换行后的函数参数按 4 格递进，不按括号对齐 ——
+# 括号对齐（Align）在中文注释混排时列宽很难看。
+ContinuationIndentWidth: 4
+
+# ── 大括号 ───────────────────────────────────────────────────────────
+# Allman：`{` 独占一行。函数、类、控制流、namespace 一律如此。
+BreakBeforeBraces: Custom
+# 但初始化列表、lambda、聚合初始化例外 —— 写成
+#     QStringLiteral("..."), QStringLiteral("...")};
+# 比把 `};` 拆开好看得多。Custom 后面这几行就是在放开这些例外。
+BraceWrapping:
+  AfterCaseLabel: false
+  AfterClass: true
+  AfterControlStatement: Always
+  AfterEnum: true
+  AfterFunction: true
+  AfterNamespace: true
+  AfterStruct: true
+  AfterUnion: true
+  BeforeCatch: true
+  BeforeElse: true
+  BeforeLambdaBody: false
+  BeforeWhile: false
+  IndentBraces: false
+  SplitEmptyFunction: true
+  SplitEmptyRecord: true
+  SplitEmptyNamespace: true
+
+# ── 短的能一行就一行 ─────────────────────────────────────────────────
+# 空体的函数/类可以压成一行：`void f() {}`
+AllowShortFunctionsOnASingleLine: Inline
+AllowShortEnumsOnASingleLine: false
+# 单条语句的 if / while / for 去掉大括号，**但语句一律另起一行缩进**：
+#     if (x == 1)
+#         return 1;
+#     else if (x == 2)
+#         return 2;
+#     while (x > 0)
+#         x--;
+# 不压成 `if (x == 1) return 1;` —— 所以下面两个"单行"选项保持关闭。
+# RemoveBracesLLVM 只在不会改变语义时才删：多语句块、带注释的块、
+# 有悬空 else 风险的外层块一律保留大括号（实测验证过）。
+AllowShortIfStatementsOnASingleLine: Never
+AllowShortLoopsOnASingleLine: false
+RemoveBracesLLVM: true
+# case 标签后面单语句可以同行：`case 1: return 2;`
+AllowShortCaseLabelsOnASingleLine: true
+# 一行的 lambda 保持一行
+AllowShortLambdasOnASingleLine: All
+
+# ── 指针对齐：贴名字 ─────────────────────────────────────────────────
+# `QWidget *parent`，不是 `QWidget* parent`，也不是 `QWidget * parent`。
+PointerAlignment: Right
+ReferenceAlignment: Pointer
+DerivePointerAlignment: false
+
+# ── 空行 ─────────────────────────────────────────────────────────────
+MaxEmptyLinesToKeep: 1
+KeepEmptyLinesAtTheStartOfBlocks: false
+EmptyLineBeforeAccessModifier: LogicalBlock
+# 类内访问说明符（public:/private:）之前加一个空行，但文件开头不加
+EmptyLineAfterAccessModifier: Never
+# public/private 这些标签**不额外缩进**，和类的 `{` 对齐。
+# Allman 默认会把它们推进去两格（`      public:`），很难看。
+IndentAccessModifiers: false
+# 但标签下面的成员要相对标签缩进
+AccessModifierOffset: -4
+# 函数之间保留调用方自己打的空行，不去增删
+SeparateDefinitionBlocks: Leave
+
+# ── 对齐：故意关掉大部分自动对齐 ─────────────────────────────────────
+# 自动对齐只在"每行都填满"时才好看，而这份代码里混着中文注释和
+# 长短不一的 Qt 类型名，对齐出来的列宽经常比不对齐更乱。
+# 手工留白的地方（如 mainwindow.hh 里那几个成员）格式化时也不该被拆散。
+AlignConsecutiveAssignments: false
+AlignConsecutiveDeclarations: false
+AlignConsecutiveMacros: false
+AlignConsecutiveBitFields: false
+# 但行尾注释要对齐：`int x = 1;   // 说明` 这种紧挨着的一串
+AlignTrailingComments: true
+AlignOperands: AlignAfterOperator
+AlignEscapedNewlines: Left
+# 换行后的参数缩进（ContinuationIndentWidth）而不是对齐到左括号。
+# Align 在中文注释混排时列宽很难看；AlwaysBreak 会强制一有换行就独占行，
+# 两者之间选最常见的折中。
+AlignAfterOpenBracket: Align
+
+# ── 换行 ─────────────────────────────────────────────────────────────
+ColumnLimit: 100
+BreakBeforeBinaryOperators: NonAssignment
+# 长的三目、链式调用尽量放在运算符之后换行
+BreakBeforeTernaryOperators: false
+# 继承列表：`class A : public B` 的冒号留在第一行
+BreakBeforeInheritanceComma: false
+BreakInheritanceList: BeforeColon
+ConstructorInitializerAllOnOneLineOrOnePerLine: true
+BreakConstructorInitializers: BeforeColon
+PackConstructorInitializers: CurrentLine
+# 函数声明的参数如果一行放不下，先全部一行，放不下再整体换行
+BinPackArguments: true
+BinPackParameters: true
+AllowAllArgumentsOnNextLine: true
+AllowAllParametersOfDeclarationOnNextLine: true
+# 成员初始化列表的缩进宽度
+ConstructorInitializerIndentWidth: 4
+
+# ── 注释 ─────────────────────────────────────────────────────────────
+# 绝不重排注释。中文注释被重排 = 变成一堆断在词中间的短行。
+ReflowComments: false
+# 注释和代码之间留空格：`int x; // 说明`
+SpacesBeforeTrailingComments: 2
+
+# ── 空格 ─────────────────────────────────────────────────────────────
+SpaceBeforeParens: ControlStatements
+SpaceAfterCStyleCast: false
+SpaceAfterTemplateKeyword: false
+SpaceBeforeRangeBasedForLoopColon: true
+SpaceInEmptyBlock: false
+SpacesInAngles: Never
+SpacesInSquareBrackets: false
+SpacesInContainerLiterals: false
+SpacesInParentheses: false
+# 花括号初始化列表内侧留空格：`{ 1, 2 }` 在 UI 代码里没这么写，
+# 关掉保持 `{1, 2}`。
+Cpp11BracedListStyle: true
+
+# ── include 排序 ─────────────────────────────────────────────────────
+# 现状是"自己的头 → 项目内头 → 系统/Qt 头"三段，中间各空一行。
+# SortIncludes 只排**同一段内部**的字母序，不会打乱这三段的分组。
+SortIncludes: CaseSensitive
+IncludeBlocks: Preserve
+IncludeCategories:
+  # 双引号的项目内头：`ui/qrcode.hh`、`core/control.hh`
+  - Regex:           '^"[a-z]'
+    Priority:        1
+    SortPriority:    1
+  # Qt / 系统头
+  - Regex:           '^<[A-Z]'
+    Priority:        2
+    SortPriority:    2
+  - Regex:           '^<'
+    Priority:        3
+    SortPriority:    3
+  - Regex:           '.*'
+    Priority:        4
+    SortPriority:    4
+
+# ── 杂项 ─────────────────────────────────────────────────────────────
+# 数字里的分隔符原样保留（0x15, 0x17, 0x1B 这种十六进制分列是有意的）
+Standard: c++20
+# 不改动宏块内部的排版
+# （clang-format 对宏的处理能力有限，#ifdef 块内的代码通常也格式化，
+#   但 preprocessor 指令的缩进不强制到行首）
+IndentPPDirectives: None
+PPIndentWidth: -1
+
+# 短块不压成一行（保持 `if (x)` 下一行缩进语句的写法）。
+AllowShortBlocksOnASingleLine: Never

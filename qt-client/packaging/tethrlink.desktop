@@ -1,0 +1,15 @@
+[Desktop Entry]
+Type=Application
+Name=TethrLink Desktop
+Name[zh_CN]=TethrLink 桌面端
+GenericName=PC-to-PC Screen Link
+GenericName[zh_CN]=PC 互联
+Comment=Desktop client for PC-to-PC screen linking (not the Android client)
+Comment[zh_CN]=桌面接收端，用于 PC 与 PC 之间互联；平板请用 Android 客户端
+Exec=tethrlink-qt
+Icon=tethrlink-qt
+Terminal=false
+Categories=Network;
+Keywords=screen;cast;desktop;pc;投屏;桌面端;
+StartupNotify=true
+StartupWMClass=tethrlink-qt

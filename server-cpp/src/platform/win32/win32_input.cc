@@ -1,0 +1,862 @@
+#ifdef _WIN32
+
+#include "platform/win32/win32_input.hh"
+
+#include <algorithm>
+#include <array>
+#include <cmath>
+#include <vector>
+
+namespace tethrlink::win32
+{
+    namespace
+    {
+        struct ScanEntry
+        {
+            std::uint8_t scan;
+            bool extended;
+        };
+
+        /** 编译期预计算 256 项 USB HID Usage → Windows PS/2 Set-1 扫描码查表（512B .rodata）。 */
+        inline constexpr std::array<ScanEntry, 256> kHidToScanLut = []() consteval {
+            std::array<ScanEntry, 256> t{};
+            t[0x04] = {0x1E, false};
+            t[0x05] = {0x30, false};
+            t[0x06] = {0x2E, false};
+            t[0x07] = {0x20, false};
+            t[0x08] = {0x12, false};
+            t[0x09] = {0x21, false};
+            t[0x0A] = {0x22, false};
+            t[0x0B] = {0x23, false};
+            t[0x0C] = {0x17, false};
+            t[0x0D] = {0x24, false};
+            t[0x0E] = {0x25, false};
+            t[0x0F] = {0x26, false};
+            t[0x10] = {0x32, false};
+            t[0x11] = {0x31, false};
+            t[0x12] = {0x18, false};
+            t[0x13] = {0x19, false};
+            t[0x14] = {0x10, false};
+            t[0x15] = {0x13, false};
+            t[0x16] = {0x1F, false};
+            t[0x17] = {0x14, false};
+            t[0x18] = {0x16, false};
+            t[0x19] = {0x2F, false};
+            t[0x1A] = {0x11, false};
+            t[0x1B] = {0x2D, false};
+            t[0x1C] = {0x15, false};
+            t[0x1D] = {0x2C, false};
+            t[0x1E] = {0x02, false};
+            t[0x1F] = {0x03, false};
+            t[0x20] = {0x04, false};
+            t[0x21] = {0x05, false};
+            t[0x22] = {0x06, false};
+            t[0x23] = {0x07, false};
+            t[0x24] = {0x08, false};
+            t[0x25] = {0x09, false};
+            t[0x26] = {0x0A, false};
+            t[0x27] = {0x0B, false};
+            t[0x28] = {0x1C, false};
+            t[0x29] = {0x01, false};
+            t[0x2A] = {0x0E, false};
+            t[0x2B] = {0x0F, false};
+            t[0x2C] = {0x39, false};
+            t[0x2D] = {0x0C, false};
+            t[0x2E] = {0x0D, false};
+            t[0x2F] = {0x1A, false};
+            t[0x30] = {0x1B, false};
+            t[0x31] = {0x2B, false};
+            t[0x33] = {0x27, false};
+            t[0x34] = {0x28, false};
+            t[0x35] = {0x29, false};
+            t[0x36] = {0x33, false};
+            t[0x37] = {0x34, false};
+            t[0x38] = {0x35, false};
+            t[0x39] = {0x3A, false};
+            t[0x3A] = {0x3B, false};
+            t[0x3B] = {0x3C, false};
+            t[0x3C] = {0x3D, false};
+            t[0x3D] = {0x3E, false};
+            t[0x3E] = {0x3F, false};
+            t[0x3F] = {0x40, false};
+            t[0x40] = {0x41, false};
+            t[0x41] = {0x42, false};
+            t[0x42] = {0x43, false};
+            t[0x43] = {0x44, false};
+            t[0x44] = {0x57, false};
+            t[0x45] = {0x58, false};
+            t[0x46] = {0x37, true};
+            t[0x47] = {0x46, false};
+            t[0x49] = {0x52, true};
+            t[0x4A] = {0x47, true};
+            t[0x4B] = {0x49, true};
+            t[0x4C] = {0x53, true};
+            t[0x4D] = {0x4F, true};
+            t[0x4E] = {0x51, true};
+            t[0x4F] = {0x4D, true};
+            t[0x50] = {0x4B, true};
+            t[0x51] = {0x50, true};
+            t[0x52] = {0x48, true};
+            t[0x53] = {0x45, false};
+            t[0x54] = {0x35, true};
+            t[0x55] = {0x37, false};
+            t[0x56] = {0x4A, false};
+            t[0x57] = {0x4E, false};
+            t[0x58] = {0x1C, true};
+            t[0xE0] = {0x1D, false};
+            t[0xE1] = {0x2A, false};
+            t[0xE2] = {0x38, false};
+            t[0xE3] = {0x5B, true};
+            t[0xE4] = {0x1D, true};
+            t[0xE5] = {0x36, false};
+            t[0xE6] = {0x38, true};
+            t[0xE7] = {0x5C, true};
+            return t;
+        }();
+
+        [[nodiscard]] constexpr auto hid_to_scancode(std::uint8_t usage) noexcept -> ScanEntry
+        {
+            return kHidToScanLut[usage];
+        }
+
+        constexpr std::array<std::pair<std::uint8_t, std::uint8_t>, 8> kModifierBits{{
+            {0x01, 0xE0},
+            {0x02, 0xE1},
+            {0x04, 0xE2},
+            {0x08, 0xE3},
+            {0x10, 0xE4},
+            {0x20, 0xE5},
+            {0x40, 0xE6},
+            {0x80, 0xE7},
+        }};
+
+    }  // namespace
+
+    Win32InputInjector::Win32InputInjector(const MonitorGeometry &monitor) : monitor_(monitor)
+    {
+        touch_ready_ =
+            InitializeTouchInjection(static_cast<UINT32>(kMaxTouchSlots), TOUCH_FEEDBACK_DEFAULT)
+            != FALSE;
+    }
+
+    Win32InputInjector::~Win32InputInjector()
+    {
+        release_all();
+    }
+
+    void Win32InputInjector::update_monitor(const MonitorGeometry &monitor) noexcept
+    {
+        std::lock_guard<std::mutex> lock(mu_);
+        monitor_ = monitor;
+    }
+
+    void Win32InputInjector::to_monitor_pixels(float nx, float ny, LONG &px,
+                                               LONG &py) const noexcept
+    {
+        const float cx = std::clamp(nx, 0.0F, 1.0F);
+        const float cy = std::clamp(ny, 0.0F, 1.0F);
+        px = static_cast<LONG>(monitor_.left)
+           + static_cast<LONG>(
+                 std::lround(cx * static_cast<float>(std::max(1, monitor_.width - 1))));
+        py = static_cast<LONG>(monitor_.top)
+           + static_cast<LONG>(
+                 std::lround(cy * static_cast<float>(std::max(1, monitor_.height - 1))));
+    }
+
+    void Win32InputInjector::to_virtual_desktop_abs(float nx, float ny, LONG &abs_x,
+                                                    LONG &abs_y) const noexcept
+    {
+        LONG px = 0;
+        LONG py = 0;
+        to_monitor_pixels(nx, ny, px, py);
+
+        const int vleft = GetSystemMetrics(SM_XVIRTUALSCREEN);
+        const int vtop = GetSystemMetrics(SM_YVIRTUALSCREEN);
+        const int vw = std::max(1, GetSystemMetrics(SM_CXVIRTUALSCREEN));
+        const int vh = std::max(1, GetSystemMetrics(SM_CYVIRTUALSCREEN));
+
+        abs_x = static_cast<LONG>(std::clamp<long long>(
+            (static_cast<long long>(px - vleft) * 65535LL) / std::max(1, vw - 1), 0LL, 65535LL));
+        abs_y = static_cast<LONG>(std::clamp<long long>(
+            (static_cast<long long>(py - vtop) * 65535LL) / std::max(1, vh - 1), 0LL, 65535LL));
+    }
+
+    auto Win32InputInjector::move_to(float nx, float ny) -> bool
+    {
+        if (!std::isfinite(nx) || !std::isfinite(ny))
+            return false;
+        std::lock_guard<std::mutex> lock(mu_);
+        LONG ax = 0;
+        LONG ay = 0;
+        to_virtual_desktop_abs(nx, ny, ax, ay);
+
+        INPUT in{};
+        in.type = INPUT_MOUSE;
+        in.mi.dx = ax;
+        in.mi.dy = ay;
+        in.mi.dwFlags = MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK;
+        return SendInput(1, &in, sizeof(INPUT)) == 1;
+    }
+
+    auto Win32InputInjector::button(std::uint8_t idx, bool pressed) -> bool
+    {
+        std::lock_guard<std::mutex> lock(mu_);
+        if (pressed)
+            release_all_touches_locked();
+
+        INPUT in{};
+        in.type = INPUT_MOUSE;
+        switch (idx)
+        {
+        case 0: in.mi.dwFlags = pressed ? MOUSEEVENTF_LEFTDOWN : MOUSEEVENTF_LEFTUP; break;
+        case 1: in.mi.dwFlags = pressed ? MOUSEEVENTF_RIGHTDOWN : MOUSEEVENTF_RIGHTUP; break;
+        case 2: in.mi.dwFlags = pressed ? MOUSEEVENTF_MIDDLEDOWN : MOUSEEVENTF_MIDDLEUP; break;
+        case 3:
+            in.mi.dwFlags = pressed ? MOUSEEVENTF_XDOWN : MOUSEEVENTF_XUP;
+            in.mi.mouseData = XBUTTON1;
+            break;
+        case 4:
+            in.mi.dwFlags = pressed ? MOUSEEVENTF_XDOWN : MOUSEEVENTF_XUP;
+            in.mi.mouseData = XBUTTON2;
+            break;
+        default: return false;
+        }
+        const std::uint8_t bit = static_cast<std::uint8_t>(1U << idx);
+        if (pressed)
+            held_buttons_mask_ |= bit;
+        else
+            held_buttons_mask_ = static_cast<std::uint8_t>(held_buttons_mask_ & ~bit);
+        return SendInput(1, &in, sizeof(INPUT)) == 1;
+    }
+
+    void Win32InputInjector::axis(float dx, float dy)
+    {
+        if (!std::isfinite(dx) || !std::isfinite(dy))
+            return;
+        std::lock_guard<std::mutex> lock(mu_);
+        // 自然触屏滚动方向对齐 TouchPointerRecognizer：
+        //   · 手指向上滑 (dy < 0) → 页面向下滚 → Windows MOUSEEVENTF_WHEEL 负值 (iy < 0)
+        //   · 手指向右滑 (dx > 0) → 内容向右移（页面向左滚）→ Windows MOUSEEVENTF_HWHEEL 负值 (ix < 0)
+        constexpr float kNotchesPerScreen = 12.0F;
+        axis_accum_x_ += -dx * kNotchesPerScreen * static_cast<float>(WHEEL_DELTA);
+        axis_accum_y_ += dy * kNotchesPerScreen * static_cast<float>(WHEEL_DELTA);
+
+        const auto ix = static_cast<int>(std::trunc(axis_accum_x_));
+        const auto iy = static_cast<int>(std::trunc(axis_accum_y_));
+        axis_accum_x_ -= static_cast<float>(ix);
+        axis_accum_y_ -= static_cast<float>(iy);
+
+        if (iy != 0)
+        {
+            INPUT in{};
+            in.type = INPUT_MOUSE;
+            in.mi.dwFlags = MOUSEEVENTF_WHEEL;
+            in.mi.mouseData = static_cast<DWORD>(iy);
+            (void)SendInput(1, &in, sizeof(INPUT));
+        }
+        if (ix != 0)
+        {
+            INPUT in{};
+            in.type = INPUT_MOUSE;
+            in.mi.dwFlags = MOUSEEVENTF_HWHEEL;
+            in.mi.mouseData = static_cast<DWORD>(ix);
+            (void)SendInput(1, &in, sizeof(INPUT));
+        }
+    }
+
+    void Win32InputInjector::wheel(float dx, float dy)
+    {
+        if (!std::isfinite(dx) || !std::isfinite(dy))
+            return;
+        std::lock_guard<std::mutex> lock(mu_);
+        wheel_accum_x_ += dx * static_cast<float>(WHEEL_DELTA);
+        wheel_accum_y_ += dy * static_cast<float>(WHEEL_DELTA);
+        const auto ix = static_cast<int>(std::trunc(wheel_accum_x_));
+        const auto iy = static_cast<int>(std::trunc(wheel_accum_y_));
+        wheel_accum_x_ -= static_cast<float>(ix);
+        wheel_accum_y_ -= static_cast<float>(iy);
+
+        if (iy != 0)
+        {
+            INPUT in{};
+            in.type = INPUT_MOUSE;
+            in.mi.dwFlags = MOUSEEVENTF_WHEEL;
+            in.mi.mouseData = static_cast<DWORD>(iy);
+            (void)SendInput(1, &in, sizeof(INPUT));
+        }
+        if (ix != 0)
+        {
+            INPUT in{};
+            in.type = INPUT_MOUSE;
+            in.mi.dwFlags = MOUSEEVENTF_HWHEEL;
+            in.mi.mouseData = static_cast<DWORD>(ix);
+            (void)SendInput(1, &in, sizeof(INPUT));
+        }
+    }
+
+    void Win32InputInjector::commit_touch_frame_locked() noexcept
+    {
+        if (!touch_ready_ || !touch_dirty_)
+            return;
+        touch_dirty_ = false;
+
+        std::array<POINTER_TOUCH_INFO, kMaxTouchSlots> frame{};
+        UINT32 count = 0;
+
+        for (std::size_t i = 0; i < kMaxTouchSlots; ++i)
+        {
+            TouchContact &c = contacts_[i];
+            if (!c.active && !c.up_pending)
+                continue;
+
+            POINTER_TOUCH_INFO &ti = frame[count++];
+            ti.pointerInfo.pointerType = PT_TOUCH;
+            ti.pointerInfo.pointerId = static_cast<UINT32>(i);
+            ti.pointerInfo.ptPixelLocation.x = c.x;
+            ti.pointerInfo.ptPixelLocation.y = c.y;
+            ti.touchFlags = TOUCH_FLAG_NONE;
+            ti.touchMask = TOUCH_MASK_CONTACTAREA | TOUCH_MASK_ORIENTATION | TOUCH_MASK_PRESSURE;
+            ti.orientation = 90;
+            // Win32 POINTER_TOUCH_INFO 规范：pressure ∈ [0, 1024]，接触面积 ±6px（12×12px 指腹）；
+            // 注意绝不能手动传 POINTER_FLAG_PRIMARY，InjectTouchInput 要求由内核自动分配，手动传必返 87！
+            ti.pressure = 512;
+            ti.rcContact.left = c.x - 6;
+            ti.rcContact.right = c.x + 6;
+            ti.rcContact.top = c.y - 6;
+            ti.rcContact.bottom = c.y + 6;
+
+            if (c.up_pending)
+            {
+                ti.pointerInfo.pointerFlags =
+                    POINTER_FLAG_UP | (c.canceled ? POINTER_FLAG_CANCELED : 0u);
+                c.active = false;
+                c.down_pending = false;
+                c.up_pending = false;
+                c.canceled = false;
+            }
+            else if (c.down_pending)
+            {
+                ti.pointerInfo.pointerFlags =
+                    POINTER_FLAG_DOWN | POINTER_FLAG_INRANGE | POINTER_FLAG_INCONTACT;
+                c.down_pending = false;
+            }
+            else
+            {
+                ti.pointerInfo.pointerFlags =
+                    POINTER_FLAG_UPDATE | POINTER_FLAG_INRANGE | POINTER_FLAG_INCONTACT;
+            }
+        }
+
+        if (count > 0)
+            (void)InjectTouchInput(count, frame.data());
+    }
+
+    auto Win32InputInjector::touch_event(std::uint8_t phase, std::uint8_t slot, float nx, float ny,
+                                         bool commit) -> bool
+    {
+        if (phase != 3 && (!std::isfinite(nx) || !std::isfinite(ny)))
+            return false;
+        std::lock_guard<std::mutex> lock(mu_);
+        if (!touch_ready_)
+            return false;
+
+        // ── 自绘顶栏鼠标拖拽流：跟踪发起手势的那一根手指 ────────────────────
+        if (header_mouse_active_)
+        {
+            if (phase == 3)
+            {
+                if (slot == 255 || slot == header_mouse_slot_)
+                    end_header_mouse_locked();
+                return true;
+            }
+            if (slot != header_mouse_slot_)
+                return true;  // 拖拽期间忽略其余手指，避免打断左键按住状态
+            if (phase == 2)
+            {
+                // 抬起时直接松开左键，不再追加末尾坐标移动，避免窗口落点跳变。
+                end_header_mouse_locked();
+                return true;
+            }
+            return send_mouse_move_locked(nx, ny);
+        }
+
+        if (phase == 3)
+        {
+            if (slot == 255)
+            {
+                release_all_touches_locked();
+                return true;
+            }
+            if (slot < kMaxTouchSlots && contacts_[slot].active)
+            {
+                contacts_[slot].up_pending = true;
+                contacts_[slot].canceled = true;
+                touch_dirty_ = true;
+                if (commit)
+                    commit_touch_frame_locked();
+            }
+            return true;
+        }
+
+        if (slot >= kMaxTouchSlots)
+            return false;
+
+        TouchContact &c = contacts_[slot];
+        if (phase == 2)
+        {
+            if (c.active)
+            {
+                if (std::isfinite(nx) && std::isfinite(ny))
+                    to_monitor_pixels(nx, ny, c.x, c.y);
+                c.up_pending = true;
+                c.canceled = false;
+                touch_dirty_ = true;
+                if (commit)
+                    commit_touch_frame_locked();
+            }
+            return true;
+        }
+
+        LONG px = 0;
+        LONG py = 0;
+        to_monitor_pixels(nx, ny, px, py);
+
+        if (phase == 0)
+        {
+            if (is_custom_header_touch_locked(px, py))
+            {
+                // 先落位再按下左键，由系统原生拖动阈值区分“点击按钮”与“拖动窗口”。
+                if (!send_mouse_move_locked(nx, ny))
+                    return false;
+                if (!send_mouse_left_locked(true))
+                    return false;
+                header_mouse_active_ = true;
+                header_mouse_slot_ = slot;
+                return true;
+            }
+            release_all_buttons_locked();
+            c.x = px;
+            c.y = py;
+            c.active = true;
+            c.down_pending = true;
+            c.up_pending = false;
+            c.canceled = false;
+            touch_dirty_ = true;
+        }
+        else if (phase == 1)
+        {
+            if (!c.active)
+            {
+                c.active = true;
+                c.down_pending = true;
+            }
+            c.x = px;
+            c.y = py;
+            c.up_pending = false;
+            touch_dirty_ = true;
+        }
+
+        if (commit)
+            commit_touch_frame_locked();
+        return true;
+    }
+
+    void Win32InputInjector::flush_touch_frame()
+    {
+        std::lock_guard<std::mutex> lock(mu_);
+        commit_touch_frame_locked();
+    }
+
+    void Win32InputInjector::send_scancode(std::uint16_t sc, bool extended, bool pressed) noexcept
+    {
+        INPUT in{};
+        in.type = INPUT_KEYBOARD;
+        in.ki.wScan = sc;
+        in.ki.dwFlags = KEYEVENTF_SCANCODE | (extended ? KEYEVENTF_EXTENDEDKEY : 0u)
+                      | (pressed ? 0u : KEYEVENTF_KEYUP);
+        (void)SendInput(1, &in, sizeof(INPUT));
+        const std::uint16_t key_id =
+            static_cast<std::uint16_t>((extended ? 0x0100u : 0u) | (sc & 0xFFu));
+        if (pressed)
+            held_keys_.insert(key_id);
+        else
+            held_keys_.erase(key_id);
+    }
+
+    auto Win32InputInjector::key_hid(std::uint8_t usage, bool pressed, std::uint8_t modifiers)
+        -> bool
+    {
+        const ScanEntry e = hid_to_scancode(usage);
+        if (e.scan == 0)
+            return false;
+
+        const bool is_mod_key = (usage >= 0xE0u && usage <= 0xE7u);
+
+        std::lock_guard<std::mutex> lock(mu_);
+        if (pressed && !is_mod_key)
+        {
+            for (const auto &[bit, mod_usage] : kModifierBits)
+            {
+                if ((modifiers & bit) != 0)
+                {
+                    const auto me = hid_to_scancode(mod_usage);
+                    if (me.scan != 0)
+                    {
+                        const std::uint16_t mid = static_cast<std::uint16_t>(
+                            (me.extended ? 0x0100u : 0u) | (me.scan & 0xFFu));
+                        if (!held_keys_.contains(mid))
+                            send_scancode(me.scan, me.extended, true);
+                    }
+                }
+            }
+        }
+
+        send_scancode(e.scan, e.extended, pressed);
+
+        if (!pressed && !is_mod_key)
+        {
+            for (const auto &[bit, mod_usage] : kModifierBits)
+            {
+                if ((modifiers & bit) != 0)
+                {
+                    const auto me = hid_to_scancode(mod_usage);
+                    if (me.scan != 0)
+                        send_scancode(me.scan, me.extended, false);
+                }
+            }
+        }
+        return true;
+    }
+
+    auto Win32InputInjector::input_codepoint(std::uint32_t cp) -> bool
+    {
+        if (cp == 0 || cp > 0x10FFFFu)
+            return false;
+        if (cp == '\n' || cp == '\r')
+        {
+            std::lock_guard<std::mutex> lock(mu_);
+            send_scancode(0x1C, false, true);
+            send_scancode(0x1C, false, false);
+            return true;
+        }
+        if (cp == '\b')
+        {
+            std::lock_guard<std::mutex> lock(mu_);
+            send_scancode(0x0E, false, true);
+            send_scancode(0x0E, false, false);
+            return true;
+        }
+        if (cp == '\t')
+        {
+            std::lock_guard<std::mutex> lock(mu_);
+            send_scancode(0x0F, false, true);
+            send_scancode(0x0F, false, false);
+            return true;
+        }
+
+        std::vector<INPUT> inputs;
+        auto push_utf16 = [&](WORD unit) {
+            INPUT down{};
+            down.type = INPUT_KEYBOARD;
+            down.ki.wScan = unit;
+            down.ki.dwFlags = KEYEVENTF_UNICODE;
+            inputs.push_back(down);
+            INPUT up = down;
+            up.ki.dwFlags = KEYEVENTF_UNICODE | KEYEVENTF_KEYUP;
+            inputs.push_back(up);
+        };
+        if (cp <= 0xFFFFu)
+        {
+            push_utf16(static_cast<WORD>(cp));
+        }
+        else
+        {
+            const std::uint32_t v = cp - 0x10000u;
+            push_utf16(static_cast<WORD>(0xD800u + (v >> 10)));
+            push_utf16(static_cast<WORD>(0xDC00u + (v & 0x3FFu)));
+        }
+        std::lock_guard<std::mutex> lock(mu_);
+        return SendInput(static_cast<UINT>(inputs.size()), inputs.data(), sizeof(INPUT))
+            == static_cast<UINT>(inputs.size());
+    }
+
+    auto Win32InputInjector::input_text(std::string_view utf8) -> bool
+    {
+        if (utf8.empty())
+            return true;
+        const int wlen =
+            MultiByteToWideChar(CP_UTF8, 0, utf8.data(), static_cast<int>(utf8.size()), nullptr, 0);
+        if (wlen <= 0)
+            return false;
+        std::vector<wchar_t> wbuf(static_cast<std::size_t>(wlen));
+        if (MultiByteToWideChar(CP_UTF8, 0, utf8.data(), static_cast<int>(utf8.size()), wbuf.data(),
+                                wlen)
+            != wlen)
+        {
+            return false;
+        }
+
+        std::vector<INPUT> inputs;
+        inputs.reserve(wbuf.size() * 2);
+        for (std::size_t i = 0; i < wbuf.size(); ++i)
+        {
+            const wchar_t ch = wbuf[i];
+            if (ch == L'\r')
+            {
+                if (i + 1 < wbuf.size() && wbuf[i + 1] == L'\n')
+                    ++i;
+                INPUT down{};
+                down.type = INPUT_KEYBOARD;
+                down.ki.wScan = 0x1C;
+                down.ki.dwFlags = KEYEVENTF_SCANCODE;
+                inputs.push_back(down);
+                INPUT up = down;
+                up.ki.dwFlags = KEYEVENTF_SCANCODE | KEYEVENTF_KEYUP;
+                inputs.push_back(up);
+                continue;
+            }
+            if (ch == L'\n')
+            {
+                INPUT down{};
+                down.type = INPUT_KEYBOARD;
+                down.ki.wScan = 0x1C;
+                down.ki.dwFlags = KEYEVENTF_SCANCODE;
+                inputs.push_back(down);
+                INPUT up = down;
+                up.ki.dwFlags = KEYEVENTF_SCANCODE | KEYEVENTF_KEYUP;
+                inputs.push_back(up);
+                continue;
+            }
+            if (ch == L'\t')
+            {
+                INPUT down{};
+                down.type = INPUT_KEYBOARD;
+                down.ki.wScan = 0x0F;
+                down.ki.dwFlags = KEYEVENTF_SCANCODE;
+                inputs.push_back(down);
+                INPUT up = down;
+                up.ki.dwFlags = KEYEVENTF_SCANCODE | KEYEVENTF_KEYUP;
+                inputs.push_back(up);
+                continue;
+            }
+            INPUT down{};
+            down.type = INPUT_KEYBOARD;
+            down.ki.wScan = static_cast<WORD>(ch);
+            down.ki.dwFlags = KEYEVENTF_UNICODE;
+            inputs.push_back(down);
+
+            INPUT up = down;
+            up.ki.dwFlags = KEYEVENTF_UNICODE | KEYEVENTF_KEYUP;
+            inputs.push_back(up);
+        }
+
+        std::lock_guard<std::mutex> lock(mu_);
+        return SendInput(static_cast<UINT>(inputs.size()), inputs.data(), sizeof(INPUT))
+            == static_cast<UINT>(inputs.size());
+    }
+
+    void Win32InputInjector::release_all_touches_locked() noexcept
+    {
+        bool any = false;
+        for (auto &c : contacts_)
+        {
+            if (c.active)
+            {
+                c.up_pending = true;
+                c.canceled = true;
+                any = true;
+            }
+        }
+        if (any)
+        {
+            touch_dirty_ = true;
+            commit_touch_frame_locked();
+        }
+    }
+
+    void Win32InputInjector::reconcile_input_state(std::uint16_t client_touch_mask,
+                                                   std::uint8_t client_mouse_mask) noexcept
+    {
+        std::lock_guard<std::mutex> lock(mu_);
+        if (header_mouse_active_
+            && (client_touch_mask & static_cast<std::uint16_t>(1U << header_mouse_slot_)) == 0U)
+        {
+            end_header_mouse_locked();
+        }
+        bool any_touch = false;
+        for (std::size_t i = 0; i < kMaxTouchSlots; ++i)
+        {
+            const std::uint16_t bit = static_cast<std::uint16_t>(1U << i);
+            if (contacts_[i].active && (client_touch_mask & bit) == 0U)
+            {
+                contacts_[i].up_pending = true;
+                contacts_[i].canceled = false;
+                any_touch = true;
+            }
+        }
+        if (any_touch)
+        {
+            touch_dirty_ = true;
+            commit_touch_frame_locked();
+        }
+        // 仅对账左/右/中三键（bit0..2）；若正在执行顶栏伪鼠标拖拽则跳过左键清理。
+        for (std::uint8_t idx = 0; idx < 3; ++idx)
+        {
+            if (idx == 0 && header_mouse_active_)
+                continue;
+            const std::uint8_t bit = static_cast<std::uint8_t>(1U << idx);
+            if ((held_buttons_mask_ & bit) != 0U && (client_mouse_mask & bit) == 0U)
+            {
+                INPUT in{};
+                in.type = INPUT_MOUSE;
+                if (idx == 0)
+                    in.mi.dwFlags = MOUSEEVENTF_LEFTUP;
+                else if (idx == 1)
+                    in.mi.dwFlags = MOUSEEVENTF_RIGHTUP;
+                else
+                    in.mi.dwFlags = MOUSEEVENTF_MIDDLEUP;
+                (void)SendInput(1, &in, sizeof(INPUT));
+                held_buttons_mask_ = static_cast<std::uint8_t>(held_buttons_mask_ & ~bit);
+            }
+        }
+    }
+
+    void Win32InputInjector::release_all_buttons_locked() noexcept
+    {
+        std::uint8_t mask = held_buttons_mask_;
+        if (mask == 0)
+            return;
+        for (std::uint8_t idx = 0; idx < 5; ++idx)
+        {
+            if ((mask & (1U << idx)) == 0)
+                continue;
+            INPUT in{};
+            in.type = INPUT_MOUSE;
+            switch (idx)
+            {
+            case 0: in.mi.dwFlags = MOUSEEVENTF_LEFTUP; break;
+            case 1: in.mi.dwFlags = MOUSEEVENTF_RIGHTUP; break;
+            case 2: in.mi.dwFlags = MOUSEEVENTF_MIDDLEUP; break;
+            case 3:
+                in.mi.dwFlags = MOUSEEVENTF_XUP;
+                in.mi.mouseData = XBUTTON1;
+                break;
+            case 4:
+                in.mi.dwFlags = MOUSEEVENTF_XUP;
+                in.mi.mouseData = XBUTTON2;
+                break;
+            default: continue;
+            }
+            (void)SendInput(1, &in, sizeof(INPUT));
+        }
+        held_buttons_mask_ = 0;
+    }
+
+    bool Win32InputInjector::send_mouse_move_locked(float nx, float ny) noexcept
+    {
+        LONG ax = 0;
+        LONG ay = 0;
+        to_virtual_desktop_abs(nx, ny, ax, ay);
+
+        INPUT in{};
+        in.type = INPUT_MOUSE;
+        in.mi.dx = ax;
+        in.mi.dy = ay;
+        in.mi.dwFlags = MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK;
+        return SendInput(1, &in, sizeof(INPUT)) == 1;
+    }
+
+    bool Win32InputInjector::send_mouse_left_locked(bool pressed) noexcept
+    {
+        INPUT in{};
+        in.type = INPUT_MOUSE;
+        in.mi.dwFlags = pressed ? MOUSEEVENTF_LEFTDOWN : MOUSEEVENTF_LEFTUP;
+        if (pressed)
+            held_buttons_mask_ |= 1U;
+        else
+            held_buttons_mask_ = static_cast<std::uint8_t>(held_buttons_mask_ & ~1U);
+        return SendInput(1, &in, sizeof(INPUT)) == 1;
+    }
+
+    void Win32InputInjector::end_header_mouse_locked() noexcept
+    {
+        if (!header_mouse_active_)
+            return;
+        (void)send_mouse_left_locked(false);
+        header_mouse_active_ = false;
+    }
+
+    bool Win32InputInjector::is_custom_header_touch_locked(LONG px, LONG py) const noexcept
+    {
+        // 只接管真正的“单指按下”：已有其他触点在屏幕上（多指手势/捏合/滚动）不介入。
+        for (const auto &c : contacts_)
+            if (c.active)
+                return false;
+
+        const POINT pt{px, py};
+        const HWND hit = WindowFromPoint(pt);
+        if (!hit)
+            return false;
+        const HWND hwnd = GetAncestor(hit, GA_ROOT);
+        if (!hwnd || !IsWindowVisible(hwnd))
+            return false;
+
+        const LONG_PTR style = GetWindowLongPtrW(hwnd, GWL_STYLE);
+        const LONG_PTR exstyle = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+        // 标准 WS_CAPTION 窗口交给 DWM 原生触控拖动；只处理无标题栏的 WS_POPUP 自绘窗。
+        if ((style & WS_POPUP) == 0 || (style & WS_CAPTION) != 0)
+            return false;
+        if ((exstyle & WS_EX_TRANSPARENT) != 0)
+            return false;
+
+        RECT rc{};
+        if (!GetWindowRect(hwnd, &rc) || rc.right <= rc.left || rc.bottom <= rc.top)
+            return false;
+
+        // 排除最大化/全屏窗口：避免把浏览器最大化标签栏或全屏应用顶部区域误判成拖拽。
+        if (const HMONITOR mon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST); mon != nullptr)
+        {
+            MONITORINFO mi{};
+            mi.cbSize = sizeof(mi);
+            if (GetMonitorInfoW(mon, &mi))
+            {
+                const int work_w = mi.rcWork.right - mi.rcWork.left;
+                if ((rc.right - rc.left) >= work_w - 8)
+                    return false;
+            }
+        }
+
+        // 顶栏窄带（避开顶部阴影边缘、左右圆角与下方内容区，兼容常见自绘标题栏高度）。
+        const LONG dy = py - rc.top;
+        if (dy < 28 || dy > 96 || px < rc.left + 12 || px > rc.right - 12)
+            return false;
+
+        // 只针对命中类别未定义为系统标题栏（HTCLIENT）的区域；带超时的非阻塞查询防卡死。
+        DWORD_PTR hit_result = 0;
+        const LRESULT sent =
+            SendMessageTimeoutW(hwnd, WM_NCHITTEST, 0, static_cast<LPARAM>(MAKELPARAM(px, py)),
+                                SMTO_ABORTIFHUNG | SMTO_BLOCK, 60, &hit_result);
+        return sent != 0 && static_cast<LRESULT>(hit_result) == HTCLIENT;
+    }
+
+    void Win32InputInjector::release_all()
+    {
+        std::lock_guard<std::mutex> lock(mu_);
+        header_mouse_active_ = false;
+        release_all_touches_locked();
+        release_all_buttons_locked();
+        for (const auto key_id : held_keys_)
+        {
+            INPUT in{};
+            in.type = INPUT_KEYBOARD;
+            in.ki.wScan = static_cast<WORD>(key_id & 0xFFu);
+            in.ki.dwFlags = KEYEVENTF_SCANCODE | KEYEVENTF_KEYUP
+                          | ((key_id & 0x0100u) != 0 ? KEYEVENTF_EXTENDEDKEY : 0u);
+            (void)SendInput(1, &in, sizeof(INPUT));
+        }
+        held_keys_.clear();
+    }
+
+}  // namespace tethrlink::win32
+
+#endif  // _WIN32

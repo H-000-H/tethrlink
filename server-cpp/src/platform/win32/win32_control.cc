@@ -1,0 +1,447 @@
+#ifdef _WIN32
+
+#include "platform/win32/win32_control.hh"
+
+// clang-format off
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+#include <bcrypt.h>
+// clang-format on
+
+#include <algorithm>
+#include <atomic>
+#include <chrono>
+#include <condition_variable>
+#include <cstdio>
+#include <cstdlib>
+#include <filesystem>
+#include <fstream>
+#include <iostream>
+#include <mutex>
+#include <string>
+#include <thread>
+
+#include "core/frame_auth.hh"
+#include "core/json_store.hh"
+#include "parson.h"
+#include "platform/win32/win32_server.hh"
+
+namespace tethrlink::win32
+{
+    namespace
+    {
+        [[nodiscard]] auto random_base64_psk() -> std::string
+        {
+            static constexpr char kB64[] =
+                "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+            std::uint8_t raw[32]{};
+            (void)BCryptGenRandom(nullptr, raw, static_cast<ULONG>(sizeof(raw)),
+                                  BCRYPT_USE_SYSTEM_PREFERRED_RNG);
+            std::string out;
+            out.reserve(44);
+            std::size_t i = 0;
+            for (; i + 2 < sizeof(raw); i += 3)
+            {
+                const unsigned n = (static_cast<unsigned>(raw[i]) << 16)
+                                 | (static_cast<unsigned>(raw[i + 1]) << 8)
+                                 | static_cast<unsigned>(raw[i + 2]);
+                out += kB64[(n >> 18) & 0x3F];
+                out += kB64[(n >> 12) & 0x3F];
+                out += kB64[(n >> 6) & 0x3F];
+                out += kB64[n & 0x3F];
+            }
+            const unsigned n =
+                (static_cast<unsigned>(raw[30]) << 16) | (static_cast<unsigned>(raw[31]) << 8);
+            out += kB64[(n >> 18) & 0x3F];
+            out += kB64[(n >> 12) & 0x3F];
+            out += kB64[(n >> 6) & 0x3F];
+            out += '=';
+            return out;
+        }
+
+        [[nodiscard]] auto win_config_dir() -> std::filesystem::path
+        {
+            if (const char *appdata = std::getenv("APPDATA");
+                appdata != nullptr && *appdata != '\0')
+                return std::filesystem::path(appdata) / "tethrlink";
+            if (const char *prof = std::getenv("USERPROFILE"); prof != nullptr && *prof != '\0')
+                return std::filesystem::path(prof) / ".config" / "tethrlink";
+            return std::filesystem::path("tethrlink-config");
+        }
+
+        [[nodiscard]] auto read_saved_psk() -> std::string
+        {
+            auto loaded = crypto::load_psk();
+            if (!loaded.is_ok())
+                return {};
+            return std::string(reinterpret_cast<const char *>(loaded->data()), loaded->size());
+        }
+
+        [[nodiscard]] auto write_saved_psk(const std::string &psk) -> bool
+        {
+            try
+            {
+                const auto dir = win_config_dir();
+                std::filesystem::create_directories(dir);
+                std::ofstream f(dir / "psk", std::ios::binary | std::ios::trunc);
+                if (!f)
+                    return false;
+                f << psk << "\n";
+                f.flush();
+                return f.good();
+            }
+            catch (...)
+            {
+                return false;
+            }
+        }
+
+        void load_saved_settings(MirrorServerConfig &cfg)
+        {
+            try
+            {
+                std::ifstream f(win_config_dir() / "settings.json", std::ios::binary);
+                if (!f)
+                    return;
+                std::string text((std::istreambuf_iterator<char>(f)),
+                                 std::istreambuf_iterator<char>());
+                json::Value v = json::parse(text);
+                const json_object_t *obj =
+                    v.get() != nullptr ? json_value_get_object(v.get()) : nullptr;
+                if (obj == nullptr)
+                    return;
+                if (const auto c = json::get_number(obj, "codec"); c.has_value())
+                    cfg.codec = proto::parse_codec_pref(static_cast<std::uint8_t>(*c));
+                if (const auto fps = json::get_number(obj, "fps");
+                    fps.has_value() && *fps >= 15 && *fps <= 120)
+                {
+                    cfg.fps = static_cast<int>(*fps);
+                }
+                if (const auto q = json::get_number(obj, "quality");
+                    q.has_value() && *q >= 40 && *q <= 100)
+                {
+                    cfg.quality = static_cast<int>(*q);
+                }
+                if (const auto br = json::get_number(obj, "bitrate"); br.has_value() && *br >= 0)
+                    cfg.bitrate_kbps = static_cast<int>(*br);
+                if (const auto w = json::get_number(obj, "width"); w.has_value() && *w >= 0)
+                    cfg.width = static_cast<int>(*w);
+                if (const auto h = json::get_number(obj, "height"); h.has_value() && *h >= 0)
+                    cfg.height = static_cast<int>(*h);
+                if (const auto p = json::get_number(obj, "port");
+                    p.has_value() && *p >= 1024 && *p <= 65535)
+                {
+                    cfg.port = static_cast<std::uint16_t>(*p);
+                }
+                if (const auto t = json::get_bool(obj, "touch_enabled"); t.has_value())
+                    cfg.touch_enabled = *t;
+                if (const auto af = json::get_bool(obj, "adapt_fps"); af.has_value())
+                    cfg.adapt_fps = *af;
+            }
+            catch (...)
+            {
+            }
+        }
+
+        void save_settings(const MirrorServerConfig &c)
+        {
+            try
+            {
+                const auto dir = win_config_dir();
+                std::filesystem::create_directories(dir);
+                std::ofstream f(dir / "settings.json", std::ios::binary | std::ios::trunc);
+                if (!f)
+                    return;
+                f << "{\n"
+                  << "  \"codec\": " << static_cast<int>(c.codec) << ",\n"
+                  << "  \"fps\": " << c.fps << ",\n"
+                  << "  \"quality\": " << c.quality << ",\n"
+                  << "  \"bitrate\": " << c.bitrate_kbps << ",\n"
+                  << "  \"width\": " << c.width << ",\n"
+                  << "  \"height\": " << c.height << ",\n"
+                  << "  \"port\": " << c.port << ",\n"
+                  << "  \"touch_enabled\": " << (c.touch_enabled ? "true" : "false") << ",\n"
+                  << "  \"adapt_fps\": " << (c.adapt_fps ? "true" : "false") << "\n"
+                  << "}\n";
+            }
+            catch (...)
+            {
+            }
+        }
+
+        [[nodiscard]] auto config_json(const MirrorServerConfig &c) -> std::string
+        {
+            std::string out = "{";
+            out += "\"codec\":" + std::to_string(static_cast<int>(c.codec));
+            out += ",\"fps\":" + std::to_string(c.fps);
+            out += ",\"quality\":" + std::to_string(c.quality);
+            out += ",\"bitrate\":" + std::to_string(c.bitrate_kbps);
+            out += ",\"width\":" + std::to_string(c.width);
+            out += ",\"height\":" + std::to_string(c.height);
+            out += ",\"port\":" + std::to_string(c.port);
+            out += ",\"touch\":";
+            out += c.touch_enabled ? "true" : "false";
+            out += ",\"privacy\":false";
+            out += ",\"adapt_fps\":";
+            out += c.adapt_fps ? "true" : "false";
+            out += "}";
+            return out;
+        }
+
+        [[nodiscard]] auto state_json(const LiveState &st, std::uint16_t fallback_port)
+            -> std::string
+        {
+            std::string out = R"({"ev":"state","running":)";
+            out += st.running ? "true" : "false";
+            out += R"(,"connected":)";
+            out += st.connected ? "true" : "false";
+            out += R"(,"client":)";
+            json::append_quoted(out, st.client_name);
+            out += R"(,"fps":)" + std::to_string(st.fps);
+            out += R"(,"res":)";
+            json::append_quoted(out, st.resolution);
+            out += R"(,"codec":)";
+            json::append_quoted(out, st.codec_name);
+            out += R"(,"input":)";
+            out += st.input_active ? "true" : "false";
+            out += R"(,"port":)" + std::to_string(st.port != 0 ? st.port : fallback_port);
+            out += R"(,"dropped":)" + std::to_string(st.dropped);
+            out += R"(,"overflows":)" + std::to_string(st.overflows);
+            out += R"(,"privacy":false})";
+            return out;
+        }
+
+    }  // namespace
+
+    auto run_control_mode() -> int
+    {
+        std::mutex out_mu;
+        auto emit = [&](const std::string &line) {
+            std::lock_guard<std::mutex> lock(out_mu);
+            std::fwrite(line.data(), 1, line.size(), stdout);
+            std::fputc('\n', stdout);
+            std::fflush(stdout);
+        };
+
+        auto emit_log = [&](const std::string &msg) {
+            std::string out = R"({"ev":"log","msg":)";
+            json::append_quoted(out, msg);
+            out += "}";
+            emit(out);
+        };
+
+        std::mutex cfg_mu;
+        MirrorServerConfig cfg{};
+        load_saved_settings(cfg);
+        cfg.psk = read_saved_psk();
+        if (cfg.psk.empty())
+        {
+            const std::string fresh = random_base64_psk();
+            if (write_saved_psk(fresh))
+                cfg.psk = fresh;
+        }
+
+        MirrorServer server(cfg);
+        server.set_log_fn(emit_log);
+
+        // 发送 ready，同步初始配置与 PSK 给 qt-server 界面
+        {
+            std::string ready = R"({"ev":"ready","port":)" + std::to_string(cfg.port);
+            ready += R"(,"psk":)";
+            json::append_quoted(ready, cfg.psk);
+            ready += R"(,"touch":)";
+            ready += cfg.touch_enabled ? "true" : "false";
+            ready += R"(,"config":)" + config_json(cfg) + "}";
+            emit(ready);
+        }
+
+        std::atomic<bool> quit{false};
+        std::mutex tick_mu;
+        std::condition_variable tick_cv;
+        std::thread ticker([&] {
+            std::string last;
+            while (!quit.load(std::memory_order_acquire))
+            {
+                std::uint16_t port = 8765;
+                {
+                    std::lock_guard<std::mutex> lk(cfg_mu);
+                    port = cfg.port;
+                }
+                std::string snap = state_json(server.state(), port);
+                if (snap != last)
+                {
+                    emit(snap);
+                    last = std::move(snap);
+                }
+                std::unique_lock<std::mutex> lk(tick_mu);
+                tick_cv.wait_for(lk, std::chrono::milliseconds(400),
+                                 [&] { return quit.load(std::memory_order_acquire); });
+            }
+        });
+
+        std::string line;
+        while (!quit.load(std::memory_order_acquire) && std::getline(std::cin, line))
+        {
+            if (line.empty())
+                continue;
+            json::Value v = json::parse(line);
+            const json_object_t *root =
+                v.get() != nullptr ? json_value_get_object(v.get()) : nullptr;
+            const auto cmd = root != nullptr ? json::get_string(root, "cmd") : std::nullopt;
+            if (!cmd.has_value())
+            {
+                emit(R"({"ev":"reply","ok":false,"error":"缺少 cmd 字段"})");
+                continue;
+            }
+
+            if (*cmd == "start")
+            {
+                {
+                    std::lock_guard<std::mutex> lk(cfg_mu);
+                    if (cfg.psk.empty())
+                        cfg.psk = read_saved_psk();
+                    server.update_config(cfg);
+                }
+                const std::string err = server.start_async();
+                if (!err.empty())
+                {
+                    std::string out = R"({"ev":"reply","ok":false,"error":)";
+                    json::append_quoted(out, err);
+                    out += "}";
+                    emit(out);
+                }
+                else
+                {
+                    std::lock_guard<std::mutex> lk(cfg_mu);
+                    emit(R"({"ev":"reply","ok":true,"config":)" + config_json(cfg) + "}");
+                }
+            }
+            else if (*cmd == "stop")
+            {
+                server.stop_sync();
+                emit(R"({"ev":"reply","ok":true})");
+            }
+            else if (*cmd == "set")
+            {
+                const json_object_t *obj = json::get_object(root, "config");
+                if (obj != nullptr)
+                {
+                    bool port_changed_while_running = false;
+                    std::uint16_t next_port = 0;
+                    bool privacy_requested = false;
+                    std::string cfg_reply;
+                    {
+                        std::lock_guard<std::mutex> lk(cfg_mu);
+                        if (const auto fps = json::get_number(obj, "fps"); fps.has_value())
+                            cfg.fps = std::clamp(static_cast<int>(*fps), 15, 120);
+                        if (const auto q = json::get_number(obj, "quality"); q.has_value())
+                            cfg.quality = std::clamp(static_cast<int>(*q), 40, 100);
+                        if (const auto br = json::get_number(obj, "bitrate"); br.has_value())
+                            cfg.bitrate_kbps = std::max(0, static_cast<int>(*br));
+                        if (const auto codec = json::get_number(obj, "codec"); codec.has_value())
+                            cfg.codec = proto::parse_codec_pref(static_cast<std::uint8_t>(*codec));
+                        if (const auto w = json::get_number(obj, "width"); w.has_value())
+                        {
+                            cfg.width = std::max(0, static_cast<int>(*w));
+                            if (!json::has(obj, "height"))
+                                cfg.height = 0;
+                        }
+                        if (const auto h = json::get_number(obj, "height"); h.has_value())
+                        {
+                            cfg.height = std::max(0, static_cast<int>(*h));
+                            if (!json::has(obj, "width"))
+                                cfg.width = 0;
+                        }
+                        if (const auto p = json::get_number(obj, "port");
+                            p.has_value() && *p >= 1024 && *p <= 65535)
+                        {
+                            const auto np = static_cast<std::uint16_t>(*p);
+                            if (np != cfg.port)
+                            {
+                                cfg.port = np;
+                                if (server.state().running)
+                                {
+                                    port_changed_while_running = true;
+                                    next_port = np;
+                                }
+                            }
+                        }
+                        auto touch = json::get_bool(obj, "touch");
+                        if (!touch.has_value())
+                            touch = json::get_bool(obj, "touch_enabled");
+                        if (touch.has_value())
+                            cfg.touch_enabled = *touch;
+                        if (const auto af = json::get_bool(obj, "adapt_fps"); af.has_value())
+                            cfg.adapt_fps = *af;
+                        auto privacy = json::get_bool(obj, "privacy");
+                        if (!privacy.has_value())
+                            privacy = json::get_bool(obj, "privacy_mode");
+                        if (privacy.has_value() && *privacy)
+                            privacy_requested = true;
+
+                        server.update_config(cfg);
+                        save_settings(cfg);
+                        cfg_reply = config_json(cfg);
+                    }
+                    if (port_changed_while_running)
+                    {
+                        emit_log("监听端口已记为 " + std::to_string(next_port)
+                                 + "，点击「停止服务」再「启动服务」后生效");
+                    }
+                    if (privacy_requested)
+                    {
+                        emit_log("提示：Windows 端暂不支持硬件背光私密模式");
+                    }
+                    emit(R"({"ev":"reply","ok":true,"config":)" + cfg_reply + "}");
+                }
+                else
+                {
+                    emit(R"({"ev":"reply","ok":true})");
+                }
+            }
+            else if (*cmd == "genpsk")
+            {
+                const std::string psk = random_base64_psk();
+                if (!write_saved_psk(psk))
+                {
+                    emit(R"({"ev":"reply","ok":false,"error":"无法写入 PSK 文件"})");
+                    continue;
+                }
+                {
+                    std::lock_guard<std::mutex> lk(cfg_mu);
+                    cfg.psk = psk;
+                    server.update_config(cfg);
+                }
+                std::string out = R"({"ev":"reply","ok":true,"psk":)";
+                json::append_quoted(out, psk);
+                out += "}";
+                emit(out);
+            }
+            else if (*cmd == "quit")
+            {
+                server.stop_sync();
+                emit(R"({"ev":"reply","ok":true})");
+                quit.store(true, std::memory_order_release);
+            }
+            else
+            {
+                std::string out = R"({"ev":"reply","ok":false,"error":)";
+                json::append_quoted(out, "未知命令 " + *cmd);
+                out += "}";
+                emit(out);
+            }
+        }
+
+        quit.store(true, std::memory_order_release);
+        tick_cv.notify_all();
+        if (ticker.joinable())
+            ticker.join();
+        server.stop_sync();
+        return 0;
+    }
+
+}  // namespace tethrlink::win32
+
+#endif  // _WIN32

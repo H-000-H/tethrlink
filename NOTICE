@@ -1,0 +1,33 @@
+TethrLink
+=========
+
+本仓库是下列上游项目的派生作品（derivative work）：
+
+    上游项目    TethrLink
+    作者        princesavsaviya
+    源码        https://github.com/princesavsaviya/TethrLink
+    许可        GNU General Public License v3.0
+
+上游的版权声明与许可声明继续有效，不因本仓库的修改而改变。
+
+本仓库**不跟踪上游的代码演进，也不承诺与上游实现互操作**。协议基座取自上游，
+但本地已经做了破坏性改动（例如 `TLX1` 强制携带机器指纹 `connect`，缺失即拒绝），
+上游客户端会被直接拒连。这里的"派生"只表示代码来源与 GPL-3.0 的义务，不表示
+两者的实现保持同步、或可以互换使用。
+
+本仓库在上游基础上做了大量修改与重写，主要包括：
+
+  · Linux 服务端：Wayland/GStreamer 采集编码管线（`server/tlstream`）、
+    虚拟屏与刷新率协商、私密模式、UDP 打洞与 RUDP 隧道、自适应码率
+  · C++ 服务端实现（`server-cpp/`）：协议、加密、分片、辅助通道
+  · Qt 服务端 GUI（`qt-server/`）与桌面客户端（`qt-client/`）
+  · Android 客户端：协议扩展、UDP 优先传输、手势与触控板处理、界面重做
+  · 本地协议扩展：`TLX1` 能力块、`TLU1` RUDP、`TLPI1` 打洞坐标等
+
+依据 GPL-3.0：
+
+  1. 本仓库整体同样以 GPL-3.0 分发，许可证全文见同目录的 LICENSE；
+  2. 修改说明（who/when/what）以本仓库的提交历史为准；
+  3. 源码与二进制同源提供——本仓库就是对应源码。
+
+协议细节见 PROTOCOL.md；第三方库及其许可见 PROTOCOL.md 的「依赖与许可」。

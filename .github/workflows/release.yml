@@ -1,0 +1,183 @@
+name: Release (deb / rpm / exe / apk)
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Release tag (e.g. v1.0.0)'
+        required: true
+        default: 'v1.0.0'
+
+permissions:
+  contents: write
+
+env:
+  RELEASE_TAG: ${{ github.event.inputs.tag || github.ref_name }}
+
+jobs:
+  linux-packages:
+    name: Linux deb + rpm
+    runs-on: ubuntu-26.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Linux build & packaging dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            clang cmake ninja-build pkg-config \
+            libglib2.0-dev libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev \
+            libssl-dev libxcb1-dev libxcb-xfixes0-dev libcairo2-dev libei-dev libopus-dev \
+            qt6-base-dev qt6-multimedia-dev \
+            libavcodec-dev libavformat-dev libavutil-dev libswscale-dev \
+            rpm dpkg-dev xz-utils zstd
+
+      - name: Build deb and rpm packages
+        run: |
+          ver="${RELEASE_TAG#v}"
+          TETHRLINK_VER="$ver" bash packaging/linux/build-packages.sh dist
+          ls -lh dist/
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: linux-packages
+          path: |
+            dist/tethrlink-linux-amd64.deb
+            dist/tethrlink-linux-x86_64.rpm
+            dist/tethrlink-linux-x86_64.pkg.tar.zst
+
+  windows:
+    name: Windows exe bundle
+    runs-on: windows-2022
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup MSVC x64 developer environment
+        uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: x64
+
+      - name: Install Qt 6
+        uses: jurplel/install-qt-action@v4
+        with:
+          version: '6.8.2'
+          host: 'windows'
+          target: 'desktop'
+          arch: 'win64_msvc2022_64'
+
+      - name: Build static libopus (1.5.2, MSVC)
+        shell: pwsh
+        run: |
+          $ver = "1.5.2"
+          New-Item -ItemType Directory -Force -Path build/opus-win | Out-Null
+          curl.exe -fsSL "https://downloads.xiph.org/releases/opus/opus-$ver.tar.gz" -o build/opus-win/opus.tar.gz
+          tar -xzf build/opus-win/opus.tar.gz -C build/opus-win
+          cmake -S "build/opus-win/opus-$ver" -B build/opus-win/build -G Ninja `
+            -DCMAKE_BUILD_TYPE=Release `
+            -DOPUS_BUILD_SHARED_LIBRARY=OFF -DBUILD_SHARED_LIBS=OFF `
+            -DOPUS_BUILD_TESTING=OFF -DOPUS_BUILD_PROGRAMS=OFF `
+            -DCMAKE_INSTALL_PREFIX="$PWD/build/opus-win/install"
+          cmake --build build/opus-win/build --parallel
+          cmake --install build/opus-win/build
+
+      - name: Configure & Build tethrlink-core.exe (MSVC)
+        shell: pwsh
+        run: |
+          cmake -S server-cpp -B server-cpp/build -G Ninja -DCMAKE_BUILD_TYPE=Release `
+            -DOPUS_ROOT="$PWD/build/opus-win/install"
+          cmake --build server-cpp/build --parallel
+
+      - name: Configure & Build tethrlink-server.exe (Qt 6 UI)
+        shell: pwsh
+        run: |
+          cmake -S qt-server -B qt-server/build -G Ninja -DCMAKE_BUILD_TYPE=Release
+          cmake --build qt-server/build --parallel
+
+      - name: Package portable Windows bundle
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path dist/tethrlink-win64 | Out-Null
+          Copy-Item server-cpp/build/tethrlink-core.exe dist/tethrlink-win64/
+          Copy-Item qt-server/build/tethrlink-server.exe dist/tethrlink-win64/
+          windeployqt --release --no-translations --no-opengl-sw dist/tethrlink-win64/tethrlink-server.exe
+          Compress-Archive -Path dist/tethrlink-win64/* -DestinationPath dist/tethrlink-windows-x64.zip -Force
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows-bundle
+          path: dist/tethrlink-windows-x64.zip
+
+  android:
+    name: Android APK
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup JDK 17
+        uses: actions/setup-java@v5
+        with:
+          distribution: 'temurin'
+          java-version: '17'
+
+      - name: Install Android SDK components (API 35, CMake 3.22.1, NDK)
+        run: |
+          SDK_ROOT="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
+          SDKMGR="$(command -v sdkmanager || ls "$SDK_ROOT"/cmdline-tools/*/bin/sdkmanager | sort -V | tail -n 1)"
+          echo "Using sdkmanager: $SDKMGR (SDK_ROOT=$SDK_ROOT)"
+          yes | "$SDKMGR" --licenses >/dev/null || true
+          "$SDKMGR" "platforms;android-35" "build-tools;35.0.0" "cmake;3.22.1" "ndk;26.1.10909125"
+
+      - name: Setup Gradle cache
+        uses: gradle/actions/setup-gradle@v4
+
+      - name: Build Debug APK
+        working-directory: android/android
+        run: |
+          chmod +x ./gradlew
+          ./gradlew :app:assembleDebug --no-daemon
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: android-apk
+          path: android/android/app/build/outputs/apk/debug/app-debug.apk
+
+  publish:
+    name: Publish GitHub Release
+    needs: [linux-packages, windows, android]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: Prepare release assets
+        run: |
+          set -euo pipefail
+          ver="${RELEASE_TAG#v}"
+          mkdir -p release
+          mv dist/tethrlink-linux-amd64.deb "release/tethrlink-${ver}-linux-amd64.deb"
+          mv dist/tethrlink-linux-x86_64.rpm "release/tethrlink-${ver}-linux-x86_64.rpm"
+          mv dist/tethrlink-linux-x86_64.pkg.tar.zst "release/tethrlink-${ver}-linux-x86_64.pkg.tar.zst"
+          mv dist/tethrlink-windows-x64.zip "release/tethrlink-${ver}-windows-x64.zip"
+          mv dist/app-debug.apk "release/tethrlink-${ver}-android.apk"
+          sed -e "s/__TAG__/${RELEASE_TAG}/g" -e "s/__VER__/${ver}/g" \
+            .github/release-notes.md > release-notes.md
+          ls -lh release/
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ env.RELEASE_TAG }}
+          name: TethrLink ${{ env.RELEASE_TAG }}
+          body_path: release-notes.md
+          draft: false
+          prerelease: false
+          make_latest: true
+          fail_on_unmatched_files: true
+          files: release/*

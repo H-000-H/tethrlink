@@ -1,0 +1,47 @@
+name: Build Linux Packages (deb + rpm)
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - 'server-cpp/**'
+      - 'qt-server/**'
+      - 'qt-client/**'
+      - 'qt-common/**'
+      - 'packaging/**'
+      - '.github/workflows/build-linux-packages.yml'
+
+permissions:
+  contents: write
+
+jobs:
+  build-linux-packages:
+    runs-on: ubuntu-26.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Linux build & packaging dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            clang cmake ninja-build pkg-config \
+            libglib2.0-dev libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev \
+            libssl-dev libxcb1-dev libxcb-xfixes0-dev libcairo2-dev libei-dev libopus-dev \
+            qt6-base-dev qt6-multimedia-dev \
+            libavcodec-dev libavformat-dev libavutil-dev libswscale-dev \
+            rpm dpkg-dev xz-utils zstd
+
+      - name: Build deb and rpm packages
+        run: |
+          bash packaging/linux/build-packages.sh dist
+          ls -lh dist/
+
+      - name: Upload Linux packages artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: tethrlink-linux-packages
+          path: |
+            dist/tethrlink-linux-amd64.deb
+            dist/tethrlink-linux-x86_64.rpm
+            dist/tethrlink-linux-x86_64.pkg.tar.zst

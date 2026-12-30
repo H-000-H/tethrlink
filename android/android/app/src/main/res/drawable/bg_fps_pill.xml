@@ -1,0 +1,16 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  FPS 胶囊背景。
+
+  原来是 #E60E1118（90% 不透明深色）+ 实线描边，常驻右上角时会结结实实
+  压住投屏内容。静置淡化只降 View 的 alpha，底色本身仍是接近全黑，所以
+  这里顺手把关不透明度降到 ~76%（#C1）：
+    · 满不透明时仍够黑，白字看得清；
+    · 淡到 0.34 后近乎只剩一点影子，不再抢画面。
+  描边也换成半透明白 —— 原色 #2A3240 是偏蓝的实线，在浅色内容上很扎眼。
+-->
+<shape xmlns:android="http://schemas.android.com/apk/res/android" android:shape="rectangle">
+    <solid android:color="#C10E1118"/>
+    <corners android:radius="16dp"/>
+    <stroke android:width="1dp" android:color="#33FFFFFF"/>
+</shape>
