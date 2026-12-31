@@ -59,10 +59,8 @@ namespace tethrlink::win32
     private:
         struct TouchContact
         {
-            bool active = false;
-            bool down_pending = false;
-            bool up_pending = false;
-            bool canceled = false;
+            bool active = false;    // 客户端期望该触点处于按下状态
+            bool canceled = false;  // 抬起时以 CANCEL 通知系统（取消手势/对账清理）
             LONG x = 0;
             LONG y = 0;
         };
@@ -70,6 +68,7 @@ namespace tethrlink::win32
         void to_monitor_pixels(float nx, float ny, LONG &px, LONG &py) const noexcept;
         void to_virtual_desktop_abs(float nx, float ny, LONG &abs_x, LONG &abs_y) const noexcept;
         void commit_touch_frame_locked() noexcept;
+        void reset_touch_injection_locked() noexcept;
         void release_all_touches_locked() noexcept;
         void release_all_buttons_locked() noexcept;
         void send_scancode(std::uint16_t sc, bool extended, bool pressed) noexcept;
@@ -80,6 +79,7 @@ namespace tethrlink::win32
         // 原地轻点松开仍等价于一次正常鼠标点击，不影响顶栏按钮。
         bool header_mouse_active_ = false;
         std::uint8_t header_mouse_slot_ = 0;
+        ULONGLONG header_mouse_tick_ms_ = 0;
 
         [[nodiscard]] bool is_custom_header_touch_locked(LONG px, LONG py) const noexcept;
         bool send_mouse_move_locked(float nx, float ny) noexcept;
@@ -93,6 +93,10 @@ namespace tethrlink::win32
 
         static constexpr std::size_t kMaxTouchSlots = 10;
         std::array<TouchContact, kMaxTouchSlots> contacts_{};
+        // 内核中实际处于按下状态的触点（只有 InjectTouchInput 成功才更新），
+        // 用于与 contacts_ 期望状态对账，避免注入失败后状态失步导致触控永久失效。
+        std::array<bool, kMaxTouchSlots> kernel_active_{};
+        int touch_consecutive_fail_ = 0;
         std::uint8_t held_buttons_mask_ = 0;  // 5 键位图替代 std::set<uint8_t>（零红黑树节点分配）
         std::set<std::uint16_t> held_keys_;   // 高字节 bit0 = extended，低字节 = scancode
 

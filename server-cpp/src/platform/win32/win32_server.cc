@@ -665,12 +665,12 @@ namespace tethrlink::win32
             notifier(proto::kControlSubtypePrivacy, on ? 1U : 0U);
         if (on)
         {
-            emit_log(ok ? "隐私模式 → 开（已关闭物理显示器背光）"
-                        : "隐私模式 → 开（背光操作失败：当前显示驱动不支持 gamma 调节）");
+            emit_log(ok ? "隐私模式 → 开（已开启本地隐私遮挡，本机屏幕变黑，远端画面不受影响）"
+                        : "隐私模式 → 开（隐私遮挡失败：系统不支持 exclude-from-capture 且显卡不支持 gamma 调节）");
         }
         else
         {
-            emit_log("隐私模式 → 关（已恢复物理显示器亮度）");
+            emit_log("隐私模式 → 关（已恢复本地显示）");
         }
     }
 
@@ -692,7 +692,7 @@ namespace tethrlink::win32
                 (void)backlight_.set_enabled(false);
         }
         if (was_active)
-            emit_log("隐私模式 → 关（会话结束已恢复物理显示器亮度）");
+            emit_log("隐私模式 → 关（会话结束已恢复本地显示）");
     }
 
     void MirrorServer::emit_log(const std::string &msg) const

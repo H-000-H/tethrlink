@@ -109,6 +109,21 @@ namespace tethrlink::win32
         [[nodiscard]] auto create_video_processor() -> Status;
         void release_duplication() noexcept;
 
+        // ── 桌面光标合成（DXGI 指针形状 + GPU 混合 / CPU 回退叠加）──
+        auto update_cursor_state(const DXGI_OUTDUPL_FRAME_INFO &frame_info) -> bool;
+        [[nodiscard]] auto fetch_pointer_shape(UINT buffer_size) -> bool;
+        [[nodiscard]] auto decode_pointer_shape(const DXGI_OUTDUPL_POINTER_SHAPE_INFO &info,
+                                                const std::uint8_t *data, std::size_t size)
+            -> bool;
+        [[nodiscard]] auto ensure_cursor_pipeline() -> bool;
+        [[nodiscard]] auto ensure_composed_textures(UINT width, UINT height, DXGI_FORMAT format)
+            -> bool;
+        [[nodiscard]] auto upload_cursor_texture() -> bool;
+        void draw_cursor_gpu();
+        [[nodiscard]] auto blit_gpu_to_nv12(ID3D11Texture2D *input_tex,
+                                            ID3D11Texture2D **out_nv12,
+                                            std::int64_t &out_pts_100ns) noexcept -> bool;
+
         int monitor_index_ = 0;
         int out_w_ = 0;
         int out_h_ = 0;
@@ -140,6 +155,39 @@ namespace tethrlink::win32
         bool has_cpu_bgra_frame_ = false;
         LARGE_INTEGER qpc_freq_{};
         LARGE_INTEGER qpc_start_{};
+
+        // 光标状态（CPU 侧，GPU 上传与 CPU 回退合成共用）
+        bool cursor_state_valid_ = false;
+        bool cursor_visible_ = false;
+        int cursor_x_ = 0;
+        int cursor_y_ = 0;
+        int cursor_shape_w_ = 0;
+        int cursor_shape_h_ = 0;
+        bool cursor_shape_ready_ = false;
+        bool cursor_shape_dirty_ = false;
+        std::vector<std::uint8_t> cursor_shape_buf_;
+        std::vector<std::uint8_t> cursor_bgra_;  // 解码后的直通 alpha BGRA 光标位图
+
+        // GPU 光标合成资源
+        UINT clean_w_ = 0;
+        UINT clean_h_ = 0;
+        DXGI_FORMAT clean_fmt_ = DXGI_FORMAT_UNKNOWN;
+        bool clean_valid_ = false;                  // clean_bgra_ 是否已有有效桌面内容
+        ID3D11Texture2D *clean_bgra_ = nullptr;     // 无光标的干净桌面
+        ID3D11Texture2D *composed_bgra_ = nullptr;  // 干净桌面 + 光标，作为 VideoProcessor 输入
+        ID3D11RenderTargetView *composed_rtv_ = nullptr;
+        ID3D11Texture2D *cursor_tex_ = nullptr;
+        ID3D11ShaderResourceView *cursor_srv_ = nullptr;
+        int cursor_tex_w_ = 0;
+        int cursor_tex_h_ = 0;
+        ID3D11VertexShader *cursor_vs_ = nullptr;
+        ID3D11PixelShader *cursor_ps_ = nullptr;
+        ID3D11BlendState *cursor_blend_ = nullptr;
+        ID3D11RasterizerState *cursor_raster_ = nullptr;
+        ID3D11SamplerState *cursor_sampler_ = nullptr;
+        bool cursor_pipeline_ready_ = false;
+        bool cursor_pipeline_failed_ = false;
+        HMODULE d3dcompiler_mod_ = nullptr;
     };
 
 }  // namespace tethrlink::win32

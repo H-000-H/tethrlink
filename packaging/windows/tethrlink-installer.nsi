@@ -22,6 +22,10 @@ SilentInstall silent
 Section "Install"
   SetOutPath "$INSTDIR"
   File /r "${BUNDLEDIR}\*.*"
+  ; 创建桌面与开始菜单快捷方式（目标指向服务端启动 exe）。
+  CreateShortCut "$DESKTOP\TethrLink.lnk" "$INSTDIR\tethrlink-server.exe" "" "$INSTDIR\tethrlink-server.exe" 0
+  CreateDirectory "$SMPROGRAMS\TethrLink"
+  CreateShortCut "$SMPROGRAMS\TethrLink\TethrLink.lnk" "$INSTDIR\tethrlink-server.exe" "" "$INSTDIR\tethrlink-server.exe" 0
   ; 安装开机自启动（优先注册系统服务：开机运行，锁屏/登录界面可输入密码）。
   ; 退出码 0 表示服务已启动；其余情况（如取消 UAC/降级 Run 键）立即启动一次。
   ExecWait '"$INSTDIR\tethrlink-server.exe" --install-autostart' $0

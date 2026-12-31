@@ -298,57 +298,151 @@ namespace tethrlink::win32
     {
         if (!touch_ready_ || !touch_dirty_)
             return;
-        touch_dirty_ = false;
 
+        // 按“客户端期望状态 contacts_”与“内核实际状态 kernel_active_”的差集生成注入帧：
+        //   · active && !kernel_active → DOWN（新触点）
+        //   · active &&  kernel_active → UPDATE（移动）
+        //   · !active && kernel_active → UP（抬起 / 取消 / 对账清理残留）
+        // 只有 InjectTouchInput 真正成功后才推进本地内核状态；失败时保留脏标记下次重试，
+        // 绝不提前清状态，避免内核与本地失步后一直返回错误导致触控永久失效。
+        DWORD last_err = ERROR_SUCCESS;
+        for (int attempt = 0; attempt < 4; ++attempt)
+        {
+            std::array<POINTER_TOUCH_INFO, kMaxTouchSlots> frame{};
+            std::array<std::uint8_t, kMaxTouchSlots> slot_of{};
+            std::array<std::uint8_t, kMaxTouchSlots> action_of{};  // 1=DOWN 2=UPDATE 3=UP
+            UINT32 count = 0;
+
+            for (std::size_t i = 0; i < kMaxTouchSlots; ++i)
+            {
+                const TouchContact &c = contacts_[i];
+                const bool kernel_on = kernel_active_[i];
+                if (!c.active && !kernel_on)
+                    continue;
+
+                POINTER_TOUCH_INFO &ti = frame[count];
+                ti.pointerInfo.pointerType = PT_TOUCH;
+                ti.pointerInfo.pointerId = static_cast<UINT32>(i);
+                ti.pointerInfo.ptPixelLocation.x = c.x;
+                ti.pointerInfo.ptPixelLocation.y = c.y;
+                ti.touchFlags = TOUCH_FLAG_NONE;
+                ti.touchMask = TOUCH_MASK_CONTACTAREA | TOUCH_MASK_ORIENTATION | TOUCH_MASK_PRESSURE;
+                ti.orientation = 90;
+                // Win32 POINTER_TOUCH_INFO 规范：pressure ∈ [0, 1024]，接触面积 ±6px（12×12px 指腹）；
+                // 注意绝不能手动传 POINTER_FLAG_PRIMARY，InjectTouchInput 要求由内核自动分配，手动传必返 87！
+                ti.pressure = 512;
+                ti.rcContact.left = c.x - 6;
+                ti.rcContact.right = c.x + 6;
+                ti.rcContact.top = c.y - 6;
+                ti.rcContact.bottom = c.y + 6;
+                slot_of[count] = static_cast<std::uint8_t>(i);
+
+                if (!c.active)
+                {
+                    ti.pointerInfo.pointerFlags =
+                        POINTER_FLAG_UP | (c.canceled ? POINTER_FLAG_CANCELED : 0u);
+                    action_of[count] = 3;
+                }
+                else if (kernel_on)
+                {
+                    ti.pointerInfo.pointerFlags =
+                        POINTER_FLAG_UPDATE | POINTER_FLAG_INRANGE | POINTER_FLAG_INCONTACT;
+                    action_of[count] = 2;
+                }
+                else
+                {
+                    ti.pointerInfo.pointerFlags =
+                        POINTER_FLAG_DOWN | POINTER_FLAG_INRANGE | POINTER_FLAG_INCONTACT;
+                    action_of[count] = 1;
+                }
+                ++count;
+            }
+
+            if (count == 0)
+            {
+                touch_dirty_ = false;
+                return;
+            }
+
+            if (InjectTouchInput(count, frame.data()) != FALSE)
+            {
+                for (UINT32 k = 0; k < count; ++k)
+                {
+                    const std::size_t slot = slot_of[k];
+                    if (action_of[k] == 3)
+                    {
+                        kernel_active_[slot] = false;
+                        contacts_[slot].canceled = false;
+                    }
+                    else
+                    {
+                        kernel_active_[slot] = true;
+                    }
+                }
+                touch_consecutive_fail_ = 0;
+                touch_dirty_ = false;
+                return;
+            }
+
+            last_err = GetLastError();
+            ++touch_consecutive_fail_;
+            // ERROR_TIMEOUT(1460) 常见于注入队列短暂繁忙，短暂等待后重试整帧；
+            // 其它错误（典型如 87 参数错误 = 内核触点状态与本地失步）不再空耗，累计后强制复位。
+            if (last_err == ERROR_TIMEOUT && attempt < 3)
+            {
+                Sleep(1);
+                continue;
+            }
+            break;
+        }
+
+        // 本轮注入失败：保留期望状态与脏标记，等待下次 flush / 对账重试。
+        touch_dirty_ = true;
+        if (last_err == ERROR_INVALID_PARAMETER || last_err == ERROR_ACCESS_DENIED
+            || touch_consecutive_fail_ >= 8)
+        {
+            reset_touch_injection_locked();
+            touch_consecutive_fail_ = 0;
+        }
+    }
+
+    void Win32InputInjector::reset_touch_injection_locked() noexcept
+    {
+        // 先尽量给内核中仍持有的触点补发 UP/CANCEL，减少残留“粘住”的触点。
         std::array<POINTER_TOUCH_INFO, kMaxTouchSlots> frame{};
         UINT32 count = 0;
-
         for (std::size_t i = 0; i < kMaxTouchSlots; ++i)
         {
-            TouchContact &c = contacts_[i];
-            if (!c.active && !c.up_pending)
+            if (!kernel_active_[i])
                 continue;
-
+            const LONG x = contacts_[i].x;
+            const LONG y = contacts_[i].y;
             POINTER_TOUCH_INFO &ti = frame[count++];
             ti.pointerInfo.pointerType = PT_TOUCH;
             ti.pointerInfo.pointerId = static_cast<UINT32>(i);
-            ti.pointerInfo.ptPixelLocation.x = c.x;
-            ti.pointerInfo.ptPixelLocation.y = c.y;
+            ti.pointerInfo.ptPixelLocation.x = x;
+            ti.pointerInfo.ptPixelLocation.y = y;
+            ti.pointerInfo.pointerFlags = POINTER_FLAG_UP | POINTER_FLAG_CANCELED;
             ti.touchFlags = TOUCH_FLAG_NONE;
             ti.touchMask = TOUCH_MASK_CONTACTAREA | TOUCH_MASK_ORIENTATION | TOUCH_MASK_PRESSURE;
             ti.orientation = 90;
-            // Win32 POINTER_TOUCH_INFO 规范：pressure ∈ [0, 1024]，接触面积 ±6px（12×12px 指腹）；
-            // 注意绝不能手动传 POINTER_FLAG_PRIMARY，InjectTouchInput 要求由内核自动分配，手动传必返 87！
             ti.pressure = 512;
-            ti.rcContact.left = c.x - 6;
-            ti.rcContact.right = c.x + 6;
-            ti.rcContact.top = c.y - 6;
-            ti.rcContact.bottom = c.y + 6;
-
-            if (c.up_pending)
-            {
-                ti.pointerInfo.pointerFlags =
-                    POINTER_FLAG_UP | (c.canceled ? POINTER_FLAG_CANCELED : 0u);
-                c.active = false;
-                c.down_pending = false;
-                c.up_pending = false;
-                c.canceled = false;
-            }
-            else if (c.down_pending)
-            {
-                ti.pointerInfo.pointerFlags =
-                    POINTER_FLAG_DOWN | POINTER_FLAG_INRANGE | POINTER_FLAG_INCONTACT;
-                c.down_pending = false;
-            }
-            else
-            {
-                ti.pointerInfo.pointerFlags =
-                    POINTER_FLAG_UPDATE | POINTER_FLAG_INRANGE | POINTER_FLAG_INCONTACT;
-            }
+            ti.rcContact = RECT{x - 6, y - 6, x + 6, y + 6};
         }
-
         if (count > 0)
             (void)InjectTouchInput(count, frame.data());
+
+        // 重新初始化注入器并清空本地与内核记录；后续客户端新的按下/移动会从 DOWN 重新开始。
+        if (InitializeTouchInjection(static_cast<UINT32>(kMaxTouchSlots), TOUCH_FEEDBACK_DEFAULT)
+            != FALSE)
+            touch_ready_ = true;
+        kernel_active_.fill(false);
+        for (auto &c : contacts_)
+        {
+            c.active = false;
+            c.canceled = false;
+        }
+        touch_dirty_ = false;
     }
 
     auto Win32InputInjector::touch_event(std::uint8_t phase, std::uint8_t slot, float nx, float ny,
@@ -361,6 +455,12 @@ namespace tethrlink::win32
             return false;
 
         // ── 自绘顶栏鼠标拖拽流：跟踪发起手势的那一根手指 ────────────────────
+        if (header_mouse_active_ && GetTickCount64() - header_mouse_tick_ms_ > 3000)
+        {
+            // 发起拖拽的手指长时间无事件（丢包/客户端重置）：释放左键并退出拖拽，
+            // 避免 header_mouse_active_ 卡住后吞掉后续所有触摸导致“触屏失灵”。
+            end_header_mouse_locked();
+        }
         if (header_mouse_active_)
         {
             if (phase == 3)
@@ -370,14 +470,23 @@ namespace tethrlink::win32
                 return true;
             }
             if (slot != header_mouse_slot_)
-                return true;  // 拖拽期间忽略其余手指，避免打断左键按住状态
-            if (phase == 2)
             {
-                // 抬起时直接松开左键，不再追加末尾坐标移动，避免窗口落点跳变。
+                if (phase != 0)
+                    return true;  // 拖拽期间忽略其余手指，避免打断左键按住状态
+                // 新手指按下说明原拖拽手指的抬起已丢失：结束拖拽，继续处理本次按下。
                 end_header_mouse_locked();
-                return true;
             }
-            return send_mouse_move_locked(nx, ny);
+            else
+            {
+                if (phase == 2)
+                {
+                    // 抬起时直接松开左键，不再追加末尾坐标移动，避免窗口落点跳变。
+                    end_header_mouse_locked();
+                    return true;
+                }
+                header_mouse_tick_ms_ = GetTickCount64();
+                return send_mouse_move_locked(nx, ny);
+            }
         }
 
         if (phase == 3)
@@ -389,7 +498,7 @@ namespace tethrlink::win32
             }
             if (slot < kMaxTouchSlots && contacts_[slot].active)
             {
-                contacts_[slot].up_pending = true;
+                contacts_[slot].active = false;
                 contacts_[slot].canceled = true;
                 touch_dirty_ = true;
                 if (commit)
@@ -408,7 +517,7 @@ namespace tethrlink::win32
             {
                 if (std::isfinite(nx) && std::isfinite(ny))
                     to_monitor_pixels(nx, ny, c.x, c.y);
-                c.up_pending = true;
+                c.active = false;
                 c.canceled = false;
                 touch_dirty_ = true;
                 if (commit)
@@ -432,27 +541,23 @@ namespace tethrlink::win32
                     return false;
                 header_mouse_active_ = true;
                 header_mouse_slot_ = slot;
+                header_mouse_tick_ms_ = GetTickCount64();
                 return true;
             }
             release_all_buttons_locked();
             c.x = px;
             c.y = py;
             c.active = true;
-            c.down_pending = true;
-            c.up_pending = false;
             c.canceled = false;
             touch_dirty_ = true;
         }
         else if (phase == 1)
         {
-            if (!c.active)
-            {
-                c.active = true;
-                c.down_pending = true;
-            }
+            // 若该槽位尚未按下（首次 move 丢包/复位后继续滑动），按需补发 DOWN。
+            c.active = true;
+            c.canceled = false;
             c.x = px;
             c.y = py;
-            c.up_pending = false;
             touch_dirty_ = true;
         }
 
@@ -657,15 +762,20 @@ namespace tethrlink::win32
 
     void Win32InputInjector::release_all_touches_locked() noexcept
     {
-        bool any = false;
+        bool any = touch_dirty_;
         for (auto &c : contacts_)
         {
             if (c.active)
             {
-                c.up_pending = true;
+                c.active = false;
                 c.canceled = true;
                 any = true;
             }
+        }
+        for (std::size_t i = 0; i < kMaxTouchSlots; ++i)
+        {
+            if (kernel_active_[i])
+                any = true;
         }
         if (any)
         {
@@ -683,16 +793,19 @@ namespace tethrlink::win32
         {
             end_header_mouse_locked();
         }
-        bool any_touch = false;
+        bool any_touch = touch_dirty_;
         for (std::size_t i = 0; i < kMaxTouchSlots; ++i)
         {
             const std::uint16_t bit = static_cast<std::uint16_t>(1U << i);
             if (contacts_[i].active && (client_touch_mask & bit) == 0U)
             {
-                contacts_[i].up_pending = true;
+                contacts_[i].active = false;
                 contacts_[i].canceled = false;
                 any_touch = true;
             }
+            // 内核仍持有但客户端已释放（之前 UP 注入失败）：触发一次重试。
+            if (kernel_active_[i] && !contacts_[i].active)
+                any_touch = true;
         }
         if (any_touch)
         {
@@ -784,6 +897,7 @@ namespace tethrlink::win32
             return;
         (void)send_mouse_left_locked(false);
         header_mouse_active_ = false;
+        header_mouse_tick_ms_ = 0;
     }
 
     bool Win32InputInjector::is_custom_header_touch_locked(LONG px, LONG py) const noexcept
