@@ -16,6 +16,10 @@ import java.net.HttpURLConnection
 import java.net.URL
 import java.security.MessageDigest
 import java.util.concurrent.atomic.AtomicBoolean
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.launch
 
 /**
  * 客户端自升级（与桌面服务端 Updater 同等级别的健壮性）：
@@ -31,6 +35,8 @@ object UpdateManager {
 
     private val checking = AtomicBoolean(false)
     private val downloading = AtomicBoolean(false)
+    // 更新检查/下载互不阻塞，放结构化 IO 作用域，替换裸 Thread。
+    private val ioScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
     @Volatile
     private var pendingInstallApk: File? = null
@@ -219,7 +225,7 @@ object UpdateManager {
         if (manual) {
             toastOnUi(activity, "正在检查更新…")
         }
-        Thread {
+        ioScope.launch {
             try {
                 val current = normalizeVersion(BuildConfig.VERSION_NAME)
                 var latest = ""
@@ -246,7 +252,7 @@ object UpdateManager {
                 if (compareVersion(latest, current) <= 0) {
                     Log.i(TAG, "已是最新版本 $current（最新 $latest）")
                     if (manual) toastOnUi(activity, "已是最新版本 v$current")
-                    return@Thread
+                    return@launch
                 }
                 val target = resolveTarget(releaseJson, latest)
                 Log.i(TAG, "发现新版本 v$latest（当前 v$current），APK=${target.apkName}")
@@ -278,7 +284,7 @@ object UpdateManager {
             } finally {
                 checking.set(false)
             }
-        }.start()
+        }
     }
 
     private fun downloadVerifyInstall(activity: Activity, target: UpdateTarget) {
@@ -287,7 +293,7 @@ object UpdateManager {
             return
         }
         toastOnUi(activity, "正在下载更新…")
-        Thread {
+        ioScope.launch {
             try {
                 val sums = fetchText(target.sumsUrl)
                 val expected = sums.lineSequence()
@@ -322,7 +328,7 @@ object UpdateManager {
                     tmpFile.delete()
                     Log.e(TAG, "SHA256 校验失败: 期望 $expected，实际 $actual")
                     toastOnUi(activity, "更新包校验失败，已丢弃", Toast.LENGTH_LONG)
-                    return@Thread
+                    return@launch
                 }
                 if (apkFile.exists()) apkFile.delete()
                 if (!tmpFile.renameTo(apkFile)) error("保存更新包失败")
@@ -338,7 +344,7 @@ object UpdateManager {
             } finally {
                 downloading.set(false)
             }
-        }.start()
+        }
     }
 
     private fun installApk(activity: Activity, apkFile: File) {

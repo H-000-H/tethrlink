@@ -11,8 +11,14 @@ import java.net.InetSocketAddress
 import java.net.Socket
 import java.nio.ByteBuffer
 import java.security.SecureRandom
-import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicBoolean
+import kotlinx.coroutines.CoroutineExceptionHandler
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.launch
 
 /**
  * 剪贴板通道：与电脑双向同步纯文本。
@@ -43,15 +49,12 @@ class ClipboardSync(
     }
 
     private val running = AtomicBoolean(false)
-    private val sendLock = Any()
-    private val sender = Executors.newSingleThreadExecutor { r ->
-        Thread(r, "clip-send").apply { isDaemon = true }
-    }
     private val mainHandler = Handler(Looper.getMainLooper())
 
+    private var scope: CoroutineScope? = null
+    private var sendChannel: Channel<String>? = null
     private var socket: Socket? = null
     private var crypto: FrameCrypto? = null
-    private var reader: Thread? = null
 
     private val cm: ClipboardManager by lazy {
         context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
@@ -83,8 +86,18 @@ class ClipboardSync(
 
     fun start() {
         if (!running.compareAndSet(false, true)) return
-        reader = Thread({ connectAndRead() }, "clip-read").apply { isDaemon = true }
-        reader?.start()
+        val s = CoroutineScope(
+            SupervisorJob() + Dispatchers.IO + CoroutineExceptionHandler { _, e ->
+                android.util.Log.w(TAG, "剪贴板协程异常：" + (e.message ?: e.javaClass.simpleName))
+            }
+        )
+        scope = s
+        val ch = Channel<String>(Channel.UNLIMITED)
+        sendChannel = ch
+        // 单个发送协程按 FIFO 消费 Channel，替代原来的单线程 Executor；
+        // 读循环也放进同一个结构化作用域，stop() 一次 cancel 全部收尾。
+        s.launch { for (text in ch) sendNow(text) }
+        s.launch { connectAndRead() }
         mainHandler.post { cm.addPrimaryClipChangedListener(clipListener) }
     }
 
@@ -94,11 +107,14 @@ class ClipboardSync(
             runCatching { cm.removePrimaryClipChangedListener(clipListener) }
         }
         runCatching { socket?.close() }
+        sendChannel?.close()
+        sendChannel = null
+        scope?.cancel()
+        scope = null
         socket = null
         crypto = null
         lastSent = null
         suppress = null
-        reader?.interrupt()
     }
 
     // ── 连接与接收 ──────────────────────────────────────────────────────────
@@ -174,7 +190,7 @@ class ClipboardSync(
     // ── 发送 ────────────────────────────────────────────────────────────────
 
     private fun queueSend(text: String) {
-        sender.execute { sendNow(text) }
+        sendChannel?.trySend(text)
     }
 
     /**
@@ -197,16 +213,14 @@ class ClipboardSync(
         val c = crypto ?: return
         val bytes = text.toByteArray(Charsets.UTF_8)
         if (bytes.isEmpty() || bytes.size > MAX_TEXT) return
-        synchronized(sendLock) {
-            try {
-                val body = c.sealV5(bytes)
-                val out = s.getOutputStream()
-                out.write(ByteBuffer.allocate(4).putInt(body.size).array())
-                out.write(body)
-                out.flush()
-            } catch (e: Exception) {
-                android.util.Log.w(TAG, "剪贴板发送失败：" + (e.message ?: e.javaClass.simpleName))
-            }
+        try {
+            val body = c.sealV5(bytes)
+            val out = s.getOutputStream()
+            out.write(ByteBuffer.allocate(4).putInt(body.size).array())
+            out.write(body)
+            out.flush()
+        } catch (e: Exception) {
+            android.util.Log.w(TAG, "剪贴板发送失败：" + (e.message ?: e.javaClass.simpleName))
         }
     }
 

@@ -137,10 +137,12 @@ import com.tethrlink.ui.showTailscaleFailureDialog
 // 新版连接页：版式照桌面服务端重写（白底卡片、标题在卡片外、一行一个设置项）。
 // 旧的 ConnectionScreen_OptionC 仍保留在工程里，需要回退时只改这一行。
 import com.tethrlink.ui.ConnectionScreen_Teth
+import kotlinx.coroutines.CoroutineExceptionHandler
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
@@ -415,7 +417,13 @@ class MainActivityV2 : AppCompatActivity() {
     internal var discoveredRes:      String  = ""
 
     // ── Coroutines ────────────────────────────────────────────────────────────
-    internal val ioScope        = CoroutineScope(Dispatchers.IO)
+    // SupervisorJob + 异常处理器：子任务（输入泵/心跳/解码/更新）互不连坐，
+    // 单个协程异常不会取消整个会话作用域，也不会静默丢失异常。
+    internal val ioScope        = CoroutineScope(
+        SupervisorJob() + Dispatchers.IO + CoroutineExceptionHandler { _, e ->
+            android.util.Log.e("TethrLink", "ioScope 未捕获异常: ${e.message}", e)
+        }
+    )
     internal var streamJob:     Job? = null
     internal var clipboardSync: com.tethrlink.net.ClipboardSync? = null
     internal var pendingClipTest: String? = null
@@ -561,6 +569,9 @@ class MainActivityV2 : AppCompatActivity() {
     // cross-thread visibility.
     @Volatile internal var inputSupported: Boolean = false
     @Volatile internal var inputOutputStream: java.io.OutputStream? = null
+    /** 外接键盘当前按住的 HID 修饰位，以及具体按住的修饰键 usage 位图（0xE0~0xE7）。 */
+    @Volatile internal var hwModifierBits: Int = 0
+    @Volatile internal var hwModifierUsageMask: Int = 0
     @Volatile internal var gestureInterpreter: GestureInterpreter? = null
     @Volatile internal var activeSocket: java.net.Socket? = null
 
@@ -722,36 +733,20 @@ class MainActivityV2 : AppCompatActivity() {
      */
     /** 1Hz 上报客户端 RUDP 拥塞统计（P95 RTT / 丢帧增量 / NACK 增量），驱动服务端主动自适应。 */
     internal fun sendLinkStats(rttP95Ms: Int, dropDelta: Int, nackDelta: Int) {
-        val out = inputOutputStream ?: return
+        if (inputOutputStream == null) return
         if (FrameCrypto.current == null) return
-        ioScope.launch {
-            try {
-                synchronized(inputWriteLock) {
-                    out.write(sealInput(InputCodec.linkStats(rttP95Ms, dropDelta, nackDelta)))
-                    out.flush()
-                }
-            } catch (_: Exception) {
-                // 统计上报失败不致命
-            }
-        }
+        enqueueDiscreteInputFrames(
+            listOf(InputCodec.linkStats(rttP95Ms, dropDelta, nackDelta))
+        )
     }
 
     internal fun requestKeyframeIfNeeded() {
         val now = System.currentTimeMillis()
         if (now - lastKeyframeReqAtMs < 300L) return
         lastKeyframeReqAtMs = now
-        val out = inputOutputStream ?: return
-        val crypto = FrameCrypto.current ?: return
-        ioScope.launch {
-            try {
-                synchronized(inputWriteLock) {
-                    out.write(sealInput(InputCodec.requestKeyframe()))
-                    out.flush()
-                }
-            } catch (_: Exception) {
-                // 发送失败不致命：下一个自然关键帧照常会来
-            }
-        }
+        if (inputOutputStream == null) return
+        if (FrameCrypto.current == null) return
+        enqueueDiscreteInputFrames(listOf(InputCodec.requestKeyframe()))
     }
 
     /**
@@ -1271,33 +1266,12 @@ class MainActivityV2 : AppCompatActivity() {
                 .setPositiveButton("确定") { _, _ ->
                     audioRoutePhoneOnly = target
                     audioBtn.text = if (target) "🔊 手机" else "🔊 两边"
-                    val stream = inputOutputStream
                     val mode = if (target) 1 else 0
-                    if (stream == null) {
+                    if (inputOutputStream == null) {
                         appendLog("音效切换失败：未连接")
                     } else {
-                        // ★ 必须和其它输入共用 inputWriteLock，并显式 flush。
-                        //
-                        //   这一帧原来是在 UI 线程直接 write 的：既没拿锁、
-                        //   也没 flush。两个后果都会让它**静默消失**：
-                        //
-                        //   1. sealInput() 会推进 IV，而服务端按 IV 严格递增
-                        //      判重放。锁外调用时，密封顺序和上线顺序可能
-                        //      不一致 —— 服务端收到一条"更旧的 IV"，直接
-                        //      当重放丢掉，日志里一个字都没有。
-                        //   2. 输出流是带缓冲的，不 flush 就等下一次输入事件
-                        //      顺手带出去；正好没有下一个事件时，它就永远
-                        //      留在缓冲区里。
-                        //
-                        //   症状就是"点了 🔊 没反应，但界面显示已切换"。
-                        val ok = runCatching {
-                            synchronized(inputWriteLock) {
-                                stream.write(sealInput(InputCodec.audioRoute(mode)))
-                                stream.flush()
-                            }
-                        }.onFailure {
-                            appendLog("音效切换失败：${it.javaClass.simpleName}")
-                        }.isSuccess
+                        // 与其他控制帧共用统一发送泵：顺序 seal/write/flush，不在 UI 线程阻塞。
+                        val ok = enqueueDiscreteInputFrames(listOf(InputCodec.audioRoute(mode)))
                         if (ok) {
                             android.util.Log.i(
                                 "TethrLink", "声音路由已发送: mode=$mode")
@@ -1864,6 +1838,7 @@ class MainActivityV2 : AppCompatActivity() {
     override fun onWindowFocusChanged(hasFocus: Boolean) {
         super.onWindowFocusChanged(hasFocus)
         if (hasFocus) enableImmersiveMode()
+        else releaseHardwareModifiers()
         syncPointerVisibility()
     }
 
@@ -2000,8 +1975,23 @@ class MainActivityV2 : AppCompatActivity() {
             if (event.action == android.view.KeyEvent.ACTION_UP) disableMouseLock()
             return true
         }
-        // 输入框有焦点时保持原路径，避免同一个键被发两次
-        if (::imeEdit.isInitialized && imeEdit.hasFocus()) {
+        val hasRemoteComboModifier = (event.metaState and
+            (android.view.KeyEvent.META_CTRL_ON or
+                android.view.KeyEvent.META_ALT_ON or
+                android.view.KeyEvent.META_META_ON)) != 0
+        val isModifierKey = event.keyCode == android.view.KeyEvent.KEYCODE_CTRL_LEFT ||
+            event.keyCode == android.view.KeyEvent.KEYCODE_CTRL_RIGHT ||
+            event.keyCode == android.view.KeyEvent.KEYCODE_ALT_LEFT ||
+            event.keyCode == android.view.KeyEvent.KEYCODE_ALT_RIGHT ||
+            event.keyCode == android.view.KeyEvent.KEYCODE_SHIFT_LEFT ||
+            event.keyCode == android.view.KeyEvent.KEYCODE_SHIFT_RIGHT ||
+            event.keyCode == android.view.KeyEvent.KEYCODE_META_LEFT ||
+            event.keyCode == android.view.KeyEvent.KEYCODE_META_RIGHT
+        // 输入框有焦点时普通打字仍交给 IME 路径，避免同一个键发两次；
+        // 但外接键盘的 Ctrl/Alt/Meta 组合键必须先在这里拦截，否则会被
+        // EditText/输入法当作文本编辑快捷键吞掉（Ctrl+C/Ctrl+V/Alt+Tab 无反应）。
+        if (::imeEdit.isInitialized && imeEdit.hasFocus() &&
+            !hasRemoteComboModifier && !isModifierKey) {
             return super.dispatchKeyEvent(event)
         }
         if (!inputSupported || inputOutputStream == null) {
@@ -2019,21 +2009,9 @@ class MainActivityV2 : AppCompatActivity() {
 
         val mapped = hidForKey(event) ?: return super.dispatchKeyEvent(event)
         val (usage, mods) = mapped
-        inputOutputStream?.let { out ->
-            ioScope.launch {
-                try {
-                    synchronized(inputWriteLock) {
-                        // 松开时也要带修饰位。曾经这里是 `if (down) mods else 0`，
-                        // 于是 Shift/Ctrl/Alt 的 down 记了账、up 却没发 —— 修饰键
-                        // 永久卡在 XKB 里，症状是打字打到一半窗口跳走、Dock 反复弹。
-                        out.write(sealInput(InputCodec.keyHid(usage, down, mods)))
-                        out.flush()
-                    }
-                } catch (_: Exception) {
-                    // 输入失败绝不拖垮视频
-                }
-            }
-        }
+        // 所有键盘/控制帧统一进单发送泵队列，保证 Ctrl↓ → C↓ → C↑ → Ctrl↑ 严格保序；
+        // 以前每键 ioScope.launch 抢锁，Dispatchers.IO 可能把快速组合键乱序执行。
+        enqueueDiscreteInputFrames(listOf(InputCodec.keyHid(usage, down, mods)))
         if (down) {
             android.util.Log.d("TethrLink", "hw key: kc=${event.keyCode} usage=0x${usage.toString(16)} mods=0x${mods.toString(16)}")
         }

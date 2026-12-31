@@ -23,6 +23,7 @@ import com.tethrlink.connect.startDiscoveryListener
 import com.tethrlink.connect.startSshConnectLoop
 import com.tethrlink.connect.startStateLoop
 import com.tethrlink.connectFromHex
+import com.tethrlink.enqueueDiscreteInputFrames
 import com.tethrlink.input.AudioPlayer
 import com.tethrlink.input.FrameCrypto
 import com.tethrlink.input.GestureInterpreter
@@ -516,12 +517,7 @@ internal fun MainActivityV2.startStreaming(ip: String, port: Int, busyRetries: I
                     heartbeatJob = ioScope.launch {
                         while (isActive) {
                             delay(InputCodec.HEARTBEAT_INTERVAL_MS)
-                            try {
-                                synchronized(inputWriteLock) {
-                                    outStream.write(sealInput(InputCodec.identity()))
-                                    outStream.flush()
-                                }
-                            } catch (_: Exception) {
+                            if (!enqueueDiscreteInputFrames(listOf(InputCodec.identity()))) {
                                 return@launch
                             }
                         }
@@ -540,12 +536,7 @@ internal fun MainActivityV2.startStreaming(ip: String, port: Int, busyRetries: I
                     heartbeatJob = ioScope.launch {
                         while (isActive) {
                             delay(InputCodec.HEARTBEAT_INTERVAL_MS)
-                            try {
-                                synchronized(inputWriteLock) {
-                                    outStream.write(sealInput(InputCodec.identity()))
-                                    outStream.flush()
-                                }
-                            } catch (_: Exception) {
+                            if (!enqueueDiscreteInputFrames(listOf(InputCodec.identity()))) {
                                 return@launch   // 连接已断，交给主循环收尾
                             }
                         }
@@ -1358,14 +1349,8 @@ internal fun MainActivityV2.startStreaming(ip: String, port: Int, busyRetries: I
                     // 这就是"平时只校验一次，出错才触发连续校验"：
                     // 正常情况下 10s 一次；一旦帧验签失败，这里会以帧率级
                     // 的速度连发身份，服务端那边很快就会积累到阈值。
-                    try {
-                        synchronized(inputWriteLock) {
-                            inputOutputStream?.write(sealInput(InputCodec.identity()))
-                            inputOutputStream?.flush()
-                        }
-                    } catch (_: Exception) {
-                        // 写不进去说明连接已经不行了，下面照样按阈值断开
-                    }
+                    // 身份帧统一进保序协程输入泵，避免在视频收帧线程上直接抢锁写 TCP 造成抖动。
+                    enqueueDiscreteInputFrames(listOf(InputCodec.identity()))
 
                     // 连续 10 帧都不对：TCP 本身不会损坏数据，这只能是密钥
                     // 不一致或有人在注入，继续跑只会显示垃圾画面。

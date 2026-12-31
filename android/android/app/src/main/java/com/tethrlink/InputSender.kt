@@ -27,19 +27,9 @@ internal data class TouchWireEvent(
 )
 
 internal fun MainActivityV2.sendKeyboardCp(cp: Int) {
-        if (!inputSupported) return
-        val out = inputOutputStream ?: return
-        ioScope.launch {
-            try {
-                synchronized(inputWriteLock) {
-                    out.write(sealInput(InputCodec.keyboard(cp)))
-                    out.flush()
-                }
-            } catch (_: Exception) {
-                // 同 dispatchPointerActions：输入失败绝不拖垮视频
-            }
-        }
-    }
+    if (!inputSupported) return
+    enqueueDiscreteInputFrames(listOf(InputCodec.keyboard(cp)))
+}
 
 
     /**
@@ -49,19 +39,9 @@ internal fun MainActivityV2.sendKeyboardCp(cp: Int) {
      * 界面那边的开关靠 0.4 秒的状态快照自动跟上，所以这里不需要等回包。
      */
 internal fun MainActivityV2.sendPrivacy(enabled: Boolean) {
-        if (!inputSupported) return
-        val out = inputOutputStream ?: return
-        ioScope.launch {
-            try {
-                synchronized(inputWriteLock) {
-                    out.write(sealInput(InputCodec.privacy(enabled)))
-                    out.flush()
-                }
-            } catch (_: Exception) {
-                // 同其它输入：发不出去不能拖垮视频
-            }
-        }
-    }
+    if (!inputSupported) return
+    enqueueDiscreteInputFrames(listOf(InputCodec.privacy(enabled)))
+}
 
 
     /**
@@ -84,22 +64,17 @@ internal fun MainActivityV2.sendKeyCh(ch: Char, ctrl: Boolean = false, alt: Bool
     }
     val usage = packed and 0xFF
     val needShift = (packed and 0x100) != 0
-        val m = mods or (if (needShift) InputCodec.Mods.SHIFT else 0)
-        val out = inputOutputStream ?: return
-        ioScope.launch {
-            try {
-                synchronized(inputWriteLock) {
-                    // 输入通道是加密的：必须过 sealInput()，否则服务端验签失败
-                    // 会整帧丢弃（日志里只有"验签失败"，看不到具体按键）。
-                    out.write(sealInput(InputCodec.keyHid(usage, true, m)))
-                    out.write(sealInput(InputCodec.keyHid(usage, false, m)))
-                    out.flush()
-                }
-            } catch (_: Exception) {
-                // 输入失败绝不拖垮视频
-            }
-        }
-    }
+    val m = mods or (if (needShift) InputCodec.Mods.SHIFT else 0)
+    if (!inputSupported) return
+    // 按下/抬起两帧必须相邻且顺序固定：以前每个键 ioScope.launch 去抢锁，
+    // Dispatchers.IO 不保证调度顺序，快速组合键会出现抬起先于按下/字母先于修饰键。
+    enqueueDiscreteInputFrames(
+        listOf(
+            InputCodec.keyHid(usage, true, m),
+            InputCodec.keyHid(usage, false, m),
+        )
+    )
+}
 
 
     /**
@@ -237,53 +212,79 @@ internal fun keyCodeToHid(kc: Int): Int? {
 
 
 internal fun MainActivityV2.hidForKey(e: android.view.KeyEvent): Pair<Int, Int>? {
-        val meta = e.metaState
-        val m = (if ((meta and android.view.KeyEvent.META_CTRL_ON) != 0) InputCodec.Mods.CTRL else 0) or
-                (if ((meta and android.view.KeyEvent.META_ALT_ON) != 0) InputCodec.Mods.ALT else 0) or
-                (if ((meta and android.view.KeyEvent.META_SHIFT_ON) != 0) InputCodec.Mods.SHIFT else 0) or
-                (if ((meta and android.view.KeyEvent.META_META_ON) != 0) InputCodec.Mods.META else 0)
-        // 修饰键：HID 里它们是**独立的 usage**（0xE0~0xE7），没有 unicodeChar。
-        // 以前它们走到 `u < 0x20` 那一行被直接丢掉，所以 Ctrl / Shift / Alt
-        // 从来没发到过电脑 —— 组合键"只有修饰键、没有字母"的另一半原因就在
-        // 下面那行 unicodeChar（按住 Ctrl 时它是控制字符 0x03）。
-        val modUsage = when (e.keyCode) {
-            android.view.KeyEvent.KEYCODE_CTRL_LEFT -> 0xE0
-            android.view.KeyEvent.KEYCODE_SHIFT_LEFT -> 0xE1
-            android.view.KeyEvent.KEYCODE_ALT_LEFT -> 0xE2
-            android.view.KeyEvent.KEYCODE_META_LEFT -> 0xE3
-            android.view.KeyEvent.KEYCODE_CTRL_RIGHT -> 0xE4
-            android.view.KeyEvent.KEYCODE_SHIFT_RIGHT -> 0xE5
-            android.view.KeyEvent.KEYCODE_ALT_RIGHT -> 0xE6
-            android.view.KeyEvent.KEYCODE_META_RIGHT -> 0xE7
-            else -> null
-        }
-        if (modUsage != null) {
-            // 只记修饰键：这是组合键成不成立的关键，量也小（不会刷屏）。
-            // 普通字母不记 —— 打字时每键两行会把真正有用的日志淹掉。
-            android.util.Log.i(
-                "TethrLink",
-                "key mod: kc=${e.keyCode} usage=0x${modUsage.toString(16)} " +
-                    "down=${e.action == android.view.KeyEvent.ACTION_DOWN}",
-            )
-            return modUsage to 0
-        }
-        // 普通键：按**物理键位**发。
-        // 这里原来用 `e.unicodeChar` 反查字符表，按住 Ctrl 时它返回控制字符
-        // （Ctrl+C → 0x03），被 `u < 0x20` 判成不可打印直接丢掉 —— 结果就是
-        // "Ctrl 过去了、C 没了"。键位是物理的，不该由字符决定。
-        val usage = keyCodeToHid(e.keyCode) ?: return null
-        // 只记"带修饰键"的普通键（Ctrl/Alt 按住时）：这是验证组合键链路
-        // 最直接的证据 —— 能看到 C 的键位确实紧跟在 Ctrl 之后发出去。
-        // 平时打字 m 为 0，不记录，不会刷屏。
-        if (m != 0) {
-            android.util.Log.i(
-                "TethrLink",
-                "key combo: kc=" + e.keyCode + " usage=0x" + usage.toString(16) +
-                    " down=" + (e.action == android.view.KeyEvent.ACTION_DOWN),
-            )
-        }
-        return usage to m
+    val meta = e.metaState
+    val metaMods =
+        (if ((meta and android.view.KeyEvent.META_CTRL_ON) != 0) InputCodec.Mods.CTRL else 0) or
+        (if ((meta and android.view.KeyEvent.META_ALT_ON) != 0) InputCodec.Mods.ALT else 0) or
+        (if ((meta and android.view.KeyEvent.META_SHIFT_ON) != 0) InputCodec.Mods.SHIFT else 0) or
+        (if ((meta and android.view.KeyEvent.META_META_ON) != 0) InputCodec.Mods.META else 0)
+    // 修饰键：HID 里它们是独立的 usage（0xE0~0xE7），没有 unicodeChar。
+    val modUsage = when (e.keyCode) {
+        android.view.KeyEvent.KEYCODE_CTRL_LEFT -> 0xE0
+        android.view.KeyEvent.KEYCODE_SHIFT_LEFT -> 0xE1
+        android.view.KeyEvent.KEYCODE_ALT_LEFT -> 0xE2
+        android.view.KeyEvent.KEYCODE_META_LEFT -> 0xE3
+        android.view.KeyEvent.KEYCODE_CTRL_RIGHT -> 0xE4
+        android.view.KeyEvent.KEYCODE_SHIFT_RIGHT -> 0xE5
+        android.view.KeyEvent.KEYCODE_ALT_RIGHT -> 0xE6
+        android.view.KeyEvent.KEYCODE_META_RIGHT -> 0xE7
+        else -> null
     }
+    if (modUsage != null) {
+        val bitIdx = modUsage - 0xE0
+        when (e.action) {
+            android.view.KeyEvent.ACTION_DOWN ->
+                hwModifierUsageMask = hwModifierUsageMask or (1 shl bitIdx)
+            android.view.KeyEvent.ACTION_UP ->
+                hwModifierUsageMask = hwModifierUsageMask and (1 shl bitIdx).inv()
+        }
+        hwModifierBits = modifierBitsFromUsageMask(hwModifierUsageMask)
+        android.util.Log.i(
+            "TethrLink",
+            "key mod: kc=${e.keyCode} usage=0x${modUsage.toString(16)} " +
+                "down=${e.action == android.view.KeyEvent.ACTION_DOWN} " +
+                "held=0x${hwModifierBits.toString(16)}",
+        )
+        // 修饰键自身也带上其它所有按住的修饰位，避免部分 ROM metaState 缺位。
+        return modUsage to (hwModifierBits or metaMods)
+    }
+    // 普通键：按物理键位发，并合并本地跟踪的物理修饰位，防止 ROM 的 metaState 漏掉 Ctrl/Alt。
+    val usage = keyCodeToHid(e.keyCode) ?: return null
+    val m = metaMods or hwModifierBits
+    if (m != 0) {
+        android.util.Log.i(
+            "TethrLink",
+            "key combo: kc=${e.keyCode} usage=0x${usage.toString(16)} " +
+                "mods=0x${m.toString(16)} down=${e.action == android.view.KeyEvent.ACTION_DOWN}",
+        )
+    }
+    return usage to m
+}
+
+/** HID 修饰键 usage 位图（bit0..bit7 对应 0xE0..0xE7）→ 协议 mods 位。 */
+internal fun modifierBitsFromUsageMask(mask: Int): Int {
+    var m = 0
+    if ((mask and ((1 shl 0) or (1 shl 4))) != 0) m = m or InputCodec.Mods.CTRL
+    if ((mask and ((1 shl 1) or (1 shl 5))) != 0) m = m or InputCodec.Mods.SHIFT
+    if ((mask and ((1 shl 2) or (1 shl 6))) != 0) m = m or InputCodec.Mods.ALT
+    if ((mask and ((1 shl 3) or (1 shl 7))) != 0) m = m or InputCodec.Mods.META
+    return m
+}
+
+/** 焦点丢失/断连时把仍按住的物理修饰键补抬起，避免远端 Ctrl/Alt 卡住。 */
+internal fun MainActivityV2.releaseHardwareModifiers() {
+    val mask = hwModifierUsageMask
+    hwModifierUsageMask = 0
+    hwModifierBits = 0
+    if (mask == 0 || !inputSupported || inputOutputStream == null) return
+    val frames = ArrayList<ByteArray>(8)
+    for (i in 0 until 8) {
+        if ((mask and (1 shl i)) != 0) {
+            frames.add(InputCodec.keyHid(0xE0 + i, false, 0))
+        }
+    }
+    enqueueDiscreteInputFrames(frames)
+}
 
 
     /** 纯命令键（退格/回车/方向键/快捷组合键），HID 用法码。 */
@@ -294,21 +295,16 @@ internal fun MainActivityV2.sendKeyHid(
     alt: Boolean = false,
     meta: Boolean = false,
 ) {
-        if (!inputSupported) return
-        val out = inputOutputStream ?: return
-        val m = (if (ctrl) InputCodec.Mods.CTRL else 0) or (if (shift) InputCodec.Mods.SHIFT else 0) or
-                (if (alt) InputCodec.Mods.ALT else 0) or (if (meta) InputCodec.Mods.META else 0)
-        ioScope.launch {
-            try {
-                synchronized(inputWriteLock) {
-                    out.write(sealInput(InputCodec.keyHid(usage, true, m)))
-                    out.write(sealInput(InputCodec.keyHid(usage, false, m)))
-                    out.flush()
-                }
-            } catch (_: Exception) {
-            }
-        }
-    }
+    if (!inputSupported) return
+    val m = (if (ctrl) InputCodec.Mods.CTRL else 0) or (if (shift) InputCodec.Mods.SHIFT else 0) or
+            (if (alt) InputCodec.Mods.ALT else 0) or (if (meta) InputCodec.Mods.META else 0)
+    enqueueDiscreteInputFrames(
+        listOf(
+            InputCodec.keyHid(usage, true, m),
+            InputCodec.keyHid(usage, false, m),
+        )
+    )
+}
 internal fun MainActivityV2.dispatchPointerActions(actions: List<PointerAction>, keepalive: Boolean = false) {
         if (actions.isEmpty() || !inputSupported) return
         if (inputOutputStream == null) return
@@ -695,19 +691,21 @@ internal fun MainActivityV2.sendImeText(text: String) {
     enqueueDiscreteInputFrames(frames)
 }
 
-internal fun MainActivityV2.enqueueDiscreteInputFrames(frames: List<ByteArray>) {
+internal fun MainActivityV2.enqueueDiscreteInputFrames(frames: List<ByteArray>): Boolean {
+    if (frames.isEmpty()) return false
     val out: java.io.OutputStream
     val startPump: Boolean
     synchronized(inputOutLock) {
         for (f in frames) inputOutQueue.addLast(f)
         trimInputQueueLocked()
-        out = inputOutputStream ?: return
+        out = inputOutputStream ?: return false
         startPump = !inputPumpRunning
         if (startPump) inputPumpRunning = true
     }
     if (startPump) {
         ioScope.launch { pumpInputWrites(out) }
     }
+    return true
 }
 
 /**
@@ -871,16 +869,7 @@ internal fun MainActivityV2.sendImeHidKey(ev: android.view.KeyEvent): Boolean {
     val down = ev.action == android.view.KeyEvent.ACTION_DOWN
     val mapped = hidForKey(ev) ?: return false
     val (usage, mods) = mapped
-    val out = inputOutputStream ?: return false
-    ioScope.launch {
-        try {
-            synchronized(inputWriteLock) {
-                out.write(sealInput(InputCodec.keyHid(usage, down, mods)))
-                out.flush()
-            }
-        } catch (_: Exception) {}
-    }
-    return true
+    return enqueueDiscreteInputFrames(listOf(InputCodec.keyHid(usage, down, mods)))
 }
 
 internal fun MainActivityV2.setupImeBridge() {

@@ -9,6 +9,7 @@ import android.view.View
 import android.widget.Toast
 import com.tethrlink.MainActivityV2
 import com.tethrlink.connect.showConnectionState
+import com.tethrlink.enqueueDiscreteInputFrames
 import com.tethrlink.input.InputCodec
 import com.tethrlink.hasLocalTailscaleIp
 import com.tethrlink.isPrivateLanAddress
@@ -38,18 +39,11 @@ internal fun MainActivityV2.confirmPower(action: Int, title: String, note: Strin
 
 internal fun MainActivityV2.sendPower(action: Int) {
     if (!inputSupported) return
-    val out = inputOutputStream ?: return
-    ioScope.launch {
-        try {
-            synchronized(inputWriteLock) {
-                out.write(sealInput(InputCodec.power(action)))
-                out.flush()
-            }
-            appendLog(if (action == 1) "已发送：重启电脑" else "已发送：关机")
-        } catch (_: Exception) {
-            appendLog("电源指令发送失败")
-        }
-    }
+    val ok = enqueueDiscreteInputFrames(listOf(InputCodec.power(action)))
+    appendLog(
+        if (ok) (if (action == 1) "已发送：重启电脑" else "已发送：关机")
+        else "电源指令发送失败"
+    )
 }
 
 

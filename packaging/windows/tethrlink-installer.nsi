@@ -11,7 +11,7 @@
   !define ICONFILE "qt-server\packaging\tethrlink-server.ico"
 !endif
 !ifndef VERSION
-  !define VERSION "1.0.2"
+  !define VERSION "1.0.3"
 !endif
 
 !include "LogicLib.nsh"

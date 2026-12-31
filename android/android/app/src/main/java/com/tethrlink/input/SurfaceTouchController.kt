@@ -644,9 +644,10 @@ internal fun MainActivityV2.handleSurfaceTouch(event: MotionEvent): Boolean {
                         event.x, event.y, viewW, viewH,
                         streamWidthPx, streamHeightPx, streamLetterboxed)
                     if (p0 != null) {
-                        // 服务端声明原生触控（Windows InjectTouchInput / Linux libei EIS）时
-                        // 保持原生物理轻点；否则回退触控板模型（鼠标左键）。
-                        if (mode == "touch" || (hostNativeTouch && mode != "mouse")) {
+                        // 与单指路径一致：仅触控 / Windows 原生触控走原生物理轻点，
+                        // Linux both 模式回退触控板模型（指针精确定位 + 鼠标左键）。
+                        if (mode == "touch" ||
+                            (hostNativeTouch && !hostIsLinux && mode != "mouse")) {
                             dispatchTouchBatch(listOf(
                                 TouchWireEvent(InputCodec.TOUCH_DOWN, 0, p0.x, p0.y),
                                 TouchWireEvent(InputCodec.TOUCH_UP, 0, p0.x, p0.y)))
@@ -673,11 +674,13 @@ internal fun MainActivityV2.handleSurfaceTouch(event: MotionEvent): Boolean {
     if (mode == "mouse") return true
     // 「仅触控」保持原生触控通路（不向桌面发送鼠标事件）。
     if (mode == "touch") return handleNativeTouch(event, viewW, viewH)
-    // 服务端声明原生触控（Windows InjectTouchInput / Linux libei EIS）时，
-    // 默认 both 模式单指也走原生触控，手指与内容 1:1 跟手（与 Windows 一致）；
-    // 按住/轻点后拖动由 Tap-and-Drag 自动升级为鼠标左键拖拽，兼容 Electron/XWayland 窗口拖动。
-    if (hostNativeTouch) return handleNativeTouch(event, viewW, viewH)
-    // 服务端不支持原生触控时退回触控板模型（单指滚轮滚动、轻点左键）。
+    // Windows 原生 InjectTouchInput 触控完善，both 模式单指保留原生触控；
+    // Linux 桌面（GTK/Electron/Chromium 文本编辑）原生单指拖动会被当作文本划词，
+    // 手指稍微移动就选出一大片文字且无法精确落点；both 模式改回触控板/鼠标模型：
+    // 轻点 = 指针精确落到触点并左键（放置光标/点目标），滑动 = 滚动，不会误选文字。
+    // 需要 1:1 原生跟手时切「仅触控」模式。
+    if (hostNativeTouch && !hostIsLinux) return handleNativeTouch(event, viewW, viewH)
+    // 触控板/鼠标模型（Linux both 与不支持原生触控的服务端）。
     return handlePointerModelTouch(event, viewW, viewH)
 }
 
@@ -1075,6 +1078,8 @@ internal fun MainActivityV2.cancelTouchPointerGesture() {
  * 残留的原生触点、拖拽按键与惯性也必须清掉，否则只能重启进程才能恢复。
  */
 internal fun MainActivityV2.resetInputStateForNewSession() {
+    hwModifierUsageMask = 0
+    hwModifierBits = 0
     cancelActiveNativeTouches()
     cancelTouchPointerGesture()
     stopTwoFingerFling()
