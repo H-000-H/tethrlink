@@ -44,6 +44,46 @@ namespace tethrlink::win32
             return std::format("{} 失败 (HRESULT=0x{:08x})", what, static_cast<std::uint32_t>(hr));
         }
 
+        // 安全桌面 GDI 回退路径：CPU 侧 BGRA → BT.709 NV12（与 staging 回退路径同色域/量化）。
+        void bgra_to_nv12_scaled(const std::uint8_t *src, int pitch, int sw, int sh,
+                                 std::uint8_t *dst, int dw, int dh)
+        {
+            std::uint8_t *y_plane = dst;
+            std::uint8_t *uv_plane = dst + static_cast<std::size_t>(dw) * static_cast<std::size_t>(dh);
+            for (int y = 0; y < dh; ++y)
+            {
+                const int sy = (sh == dh) ? y : (y * sh / dh);
+                const std::uint8_t *row = src + static_cast<std::size_t>(sy) * pitch;
+                std::uint8_t *ydst = y_plane + static_cast<std::size_t>(y) * dw;
+                for (int x = 0; x < dw; ++x)
+                {
+                    const int sx = (sw == dw) ? x : (x * sw / dw);
+                    const std::uint8_t *px = row + static_cast<std::size_t>(sx) * 4;
+                    const int b = px[0];
+                    const int g = px[1];
+                    const int r = px[2];
+                    ydst[x] =
+                        static_cast<std::uint8_t>(((47 * r + 157 * g + 16 * b + 128) >> 8) + 16);
+                }
+                if ((y & 1) == 0)
+                {
+                    std::uint8_t *uvdst = uv_plane + static_cast<std::size_t>(y / 2) * dw;
+                    for (int x = 0; x < dw; x += 2)
+                    {
+                        const int sx = (sw == dw) ? x : (x * sw / dw);
+                        const std::uint8_t *px = row + static_cast<std::size_t>(sx) * 4;
+                        const int b = px[0];
+                        const int g = px[1];
+                        const int r = px[2];
+                        uvdst[x] = static_cast<std::uint8_t>(
+                            ((-26 * r - 87 * g + 112 * b + 128) >> 8) + 128);
+                        uvdst[x + 1] = static_cast<std::uint8_t>(
+                            ((112 * r - 102 * g - 10 * b + 128) >> 8) + 128);
+                    }
+                }
+            }
+        }
+
         // 光标合成用动态加载 D3DCompile（d3dcompiler_47.dll 为 Win10+ 系统自带，无需额外链接库）。
         using D3DCompileFn = HRESULT(WINAPI *)(LPCVOID, SIZE_T, LPCSTR, const D3D_SHADER_MACRO *,
                                                ID3DInclude *, LPCSTR, LPCSTR, UINT, UINT,
@@ -323,6 +363,10 @@ float4 main(float4 pos : SV_Position, float2 uv : TEXCOORD0) : SV_Target
 
         if (auto st = create_duplication(); !st.is_ok())
         {
+            // 锁屏/登录界面（Winlogon 安全桌面）下 Desktop Duplication 可能被系统拒绝：
+            // 回退 GDI BitBlt 采集，保证服务进程切到 Winlogon 桌面后仍能投屏。
+            if (init_gdi_fallback())
+                return pse::ok();
             shutdown();
             return st;
         }
@@ -885,6 +929,7 @@ float4 main(float4 pos : SV_Position, float2 uv : TEXCOORD0) : SV_Target
 
     void DxgiCapture::shutdown() noexcept
     {
+        shutdown_gdi();
         release_duplication();
         safe_release(staging_nv12_);
         safe_release(staging_bgra_);
@@ -940,6 +985,140 @@ float4 main(float4 pos : SV_Position, float2 uv : TEXCOORD0) : SV_Target
         safe_release(device_);
     }
 
+    auto DxgiCapture::init_gdi_fallback() -> bool
+    {
+        shutdown_gdi();
+        const int sw = monitor_.width > 0 ? monitor_.width : GetSystemMetrics(SM_CXSCREEN);
+        const int sh = monitor_.height > 0 ? monitor_.height : GetSystemMetrics(SM_CYSCREEN);
+        if (sw <= 0 || sh <= 0 || out_w_ <= 0 || out_h_ <= 0)
+            return false;
+
+        HDC screen = GetDC(nullptr);
+        if (screen == nullptr)
+            return false;
+        HDC mem = CreateCompatibleDC(screen);
+        BITMAPINFO bmi{};
+        bmi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+        bmi.bmiHeader.biWidth = sw;
+        bmi.bmiHeader.biHeight = -sh;  // top-down，行序与 BGRA 扫描一致
+        bmi.bmiHeader.biPlanes = 1;
+        bmi.bmiHeader.biBitCount = 32;
+        bmi.bmiHeader.biCompression = BI_RGB;
+        void *bits = nullptr;
+        HBITMAP bmp = CreateDIBSection(screen, &bmi, DIB_RGB_COLORS, &bits, nullptr, 0);
+        if (mem == nullptr || bmp == nullptr || bits == nullptr)
+        {
+            if (bmp != nullptr)
+                DeleteObject(bmp);
+            if (mem != nullptr)
+                DeleteDC(mem);
+            ReleaseDC(nullptr, screen);
+            return false;
+        }
+        gdi_screen_dc_ = screen;
+        gdi_mem_dc_ = mem;
+        gdi_bmp_ = bmp;
+        gdi_old_bmp_ = SelectObject(mem, bmp);
+        gdi_bits_ = bits;
+        gdi_w_ = sw;
+        gdi_h_ = sh;
+        gdi_left_ = monitor_.width > 0 ? monitor_.left : 0;
+        gdi_top_ = monitor_.height > 0 ? monitor_.top : 0;
+        gdi_bgra_.assign(static_cast<std::size_t>(sw) * static_cast<std::size_t>(sh) * 4, 0);
+        gdi_nv12_.assign(static_cast<std::size_t>(out_w_) * static_cast<std::size_t>(out_h_) * 3 / 2,
+                         0);
+        std::memset(gdi_bits_, 0, gdi_bgra_.size());
+        gdi_has_frame_ = false;
+        gdi_ready_ = true;
+        return true;
+    }
+
+    void DxgiCapture::shutdown_gdi() noexcept
+    {
+        if (gdi_mem_dc_ != nullptr && gdi_old_bmp_ != nullptr)
+        {
+            SelectObject(gdi_mem_dc_, gdi_old_bmp_);
+            gdi_old_bmp_ = nullptr;
+        }
+        if (gdi_bmp_ != nullptr)
+        {
+            DeleteObject(gdi_bmp_);
+            gdi_bmp_ = nullptr;
+        }
+        if (gdi_mem_dc_ != nullptr)
+        {
+            DeleteDC(gdi_mem_dc_);
+            gdi_mem_dc_ = nullptr;
+        }
+        if (gdi_screen_dc_ != nullptr)
+        {
+            ReleaseDC(nullptr, gdi_screen_dc_);
+            gdi_screen_dc_ = nullptr;
+        }
+        gdi_ready_ = false;
+        gdi_has_frame_ = false;
+        gdi_bits_ = nullptr;
+        gdi_w_ = 0;
+        gdi_h_ = 0;
+        gdi_left_ = 0;
+        gdi_top_ = 0;
+        gdi_bgra_.clear();
+        gdi_nv12_.clear();
+        access_lost_count_ = 0;
+    }
+
+    auto DxgiCapture::acquire_gdi(UINT timeout_ms, ID3D11Texture2D **out_nv12,
+                                  std::int64_t &out_pts_100ns) -> AcquireStatus
+    {
+        (void)timeout_ms;
+        if (!gdi_ready_ && !init_gdi_fallback())
+            return AcquireStatus::Error;
+        if (gdi_mem_dc_ == nullptr || gdi_screen_dc_ == nullptr)
+            return AcquireStatus::Error;
+        if (!BitBlt(gdi_mem_dc_, 0, 0, gdi_w_, gdi_h_, gdi_screen_dc_, gdi_left_, gdi_top_,
+                    SRCCOPY | CAPTUREBLT))
+            return AcquireStatus::Error;
+
+        CURSORINFO ci{};
+        ci.cbSize = sizeof(ci);
+        if (GetCursorInfo(&ci) && (ci.flags & CURSOR_SHOWING) && ci.hCursor != nullptr)
+        {
+            ICONINFO ii{};
+            if (GetIconInfo(ci.hCursor, &ii))
+            {
+                const int x = ci.ptScreenPos.x - gdi_left_ - static_cast<int>(ii.xHotspot);
+                const int y = ci.ptScreenPos.y - gdi_top_ - static_cast<int>(ii.yHotspot);
+                DrawIconEx(gdi_mem_dc_, x, y, ci.hCursor, 0, 0, 0, nullptr, DI_NORMAL);
+                if (ii.hbmMask != nullptr)
+                    DeleteObject(ii.hbmMask);
+                if (ii.hbmColor != nullptr)
+                    DeleteObject(ii.hbmColor);
+            }
+        }
+        GdiFlush();
+
+        if (gdi_bgra_.size() != static_cast<std::size_t>(gdi_w_) * gdi_h_ * 4)
+            return AcquireStatus::Error;
+        std::memcpy(gdi_bgra_.data(), gdi_bits_, gdi_bgra_.size());
+        if (gdi_nv12_.size()
+            != static_cast<std::size_t>(out_w_) * static_cast<std::size_t>(out_h_) * 3 / 2)
+            gdi_nv12_.assign(
+                static_cast<std::size_t>(out_w_) * static_cast<std::size_t>(out_h_) * 3 / 2, 0);
+        bgra_to_nv12_scaled(gdi_bgra_.data(), gdi_w_ * 4, gdi_w_, gdi_h_, gdi_nv12_.data(), out_w_,
+                            out_h_);
+
+        gdi_has_frame_ = true;
+        has_cpu_bgra_frame_ = false;
+        last_nv12_ = nullptr;
+        has_last_frame_ = true;
+        LARGE_INTEGER now{};
+        QueryPerformanceCounter(&now);
+        const std::int64_t ticks = now.QuadPart - qpc_start_.QuadPart;
+        out_pts_100ns = (ticks * 10'000'000LL) / std::max<LONGLONG>(1, qpc_freq_.QuadPart);
+        *out_nv12 = nullptr;
+        return AcquireStatus::FrameReady;
+    }
+
     auto DxgiCapture::acquire_nv12(UINT timeout_ms, ID3D11Texture2D **out_nv12,
                                    std::int64_t &out_pts_100ns) -> AcquireStatus
     {
@@ -947,10 +1126,17 @@ float4 main(float4 pos : SV_Position, float2 uv : TEXCOORD0) : SV_Target
             return AcquireStatus::Error;
         *out_nv12 = nullptr;
 
+        if (gdi_ready_)
+            return acquire_gdi(timeout_ms, out_nv12, out_pts_100ns);
+
         if (dupl_ == nullptr)
         {
             if (!create_duplication().is_ok())
+            {
+                if (init_gdi_fallback())
+                    return acquire_gdi(timeout_ms, out_nv12, out_pts_100ns);
                 return AcquireStatus::AccessLost;
+            }
         }
 
         DXGI_OUTDUPL_FRAME_INFO frame_info{};
@@ -961,10 +1147,13 @@ float4 main(float4 pos : SV_Position, float2 uv : TEXCOORD0) : SV_Target
         if (hr == DXGI_ERROR_ACCESS_LOST)
         {
             release_duplication();
+            if (++access_lost_count_ >= 3 && init_gdi_fallback())
+                return acquire_gdi(timeout_ms, out_nv12, out_pts_100ns);
             return AcquireStatus::AccessLost;
         }
         if (FAILED(hr))
             return AcquireStatus::Error;
+        access_lost_count_ = 0;
 
         // 必须在 ReleaseFrame 之前读取光标形状/位置（GetFramePointerShape 仅有帧期间有效）。
         const bool cursor_changed = update_cursor_state(frame_info);
@@ -1112,6 +1301,14 @@ float4 main(float4 pos : SV_Position, float2 uv : TEXCOORD0) : SV_Target
         const std::size_t uv_size = y_size / 2;
         if (dst == nullptr || dst_cap < y_size + uv_size)
             return false;
+
+        if (nv12_tex == nullptr && gdi_ready_ && gdi_has_frame_)
+        {
+            if (gdi_nv12_.size() != y_size + uv_size)
+                return false;
+            std::memcpy(dst, gdi_nv12_.data(), y_size + uv_size);
+            return true;
+        }
 
         if (nv12_tex == nullptr)
         {

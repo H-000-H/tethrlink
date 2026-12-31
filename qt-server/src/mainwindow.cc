@@ -56,8 +56,9 @@ namespace tl
                 const QSignalBlocker b(touchSwitch_);
                 touchSwitch_->setChecked(touch);
             }
-            if (!autoStarted_ && !qEnvironmentVariableIsSet("TETHRLINK_UI_PREVIEW"))
+            if (!qEnvironmentVariableIsSet("TETHRLINK_UI_PREVIEW"))
             {
+                // 每次后端就绪（含锁屏解锁后自动重建）都重新下发开始指令。
                 autoStarted_ = true;
                 control_->startService();
             }

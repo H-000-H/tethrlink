@@ -88,11 +88,20 @@ namespace tl
                 [this](int code, QProcess::ExitStatus) {
                     running_ = false;
                     emit logLine(QStringLiteral("后端退出（code=%1）").arg(code));
+                    if (quitting_)
+                        return;
+                    // Windows 锁屏时服务会接管后端（释放端口），解锁后需要界面自动重建后端；
+                    // 短暂延迟后重启，后端内部对端口占用做退避重试。
+                    QTimer::singleShot(1500, this, [this] {
+                        if (!quitting_ && proc_.state() == QProcess::NotRunning)
+                            startBackend();
+                    });
                 });
     }
 
     Control::~Control()
     {
+        quitting_ = true;
         if (proc_.state() != QProcess::NotRunning)
         {
             send(QJsonObject{{"cmd", "quit"}});
@@ -121,6 +130,7 @@ namespace tl
         // 万一以后要读相对路径的配置文件，从可执行文件所在目录找
         // 比从界面进程继承 cwd 可预测得多。
         proc_.setWorkingDirectory(QFileInfo(bin).absolutePath());
+        buf_.clear();
         proc_.start(bin, {QStringLiteral("control")});
         if (!proc_.waitForStarted(4000))
         {
@@ -158,6 +168,7 @@ namespace tl
     }
     void Control::quit()
     {
+        quitting_ = true;
         send({{"cmd", "quit"}});
     }
 

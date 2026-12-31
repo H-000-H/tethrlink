@@ -52,5 +52,6 @@ namespace tl
         QProcess proc_;
         QByteArray buf_;
         bool running_ = false;
+        bool quitting_ = false;
     };
 }  // namespace tl

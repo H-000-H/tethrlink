@@ -109,6 +109,15 @@ namespace tethrlink::win32
         [[nodiscard]] auto create_video_processor() -> Status;
         void release_duplication() noexcept;
 
+        // ── 安全桌面（锁屏/登录界面）GDI BitBlt 回退采集 ──
+        // 锁屏/UAC 的 Winlogon 安全桌面上 DXGI Desktop Duplication 可能返回
+        // E_ACCESSDENIED/持续 ACCESS_LOST；参考 RustDesk 等成熟实现，此时改用
+        // GDI BitBlt（进程本身运行在 Winlogon 桌面，可抓到登录界面）并在 CPU 转 NV12。
+        [[nodiscard]] auto init_gdi_fallback() -> bool;
+        [[nodiscard]] auto acquire_gdi(UINT timeout_ms, ID3D11Texture2D **out_nv12,
+                                       std::int64_t &out_pts_100ns) -> AcquireStatus;
+        void shutdown_gdi() noexcept;
+
         // ── 桌面光标合成（DXGI 指针形状 + GPU 混合 / CPU 回退叠加）──
         auto update_cursor_state(const DXGI_OUTDUPL_FRAME_INFO &frame_info) -> bool;
         [[nodiscard]] auto fetch_pointer_shape(UINT buffer_size) -> bool;
@@ -155,6 +164,22 @@ namespace tethrlink::win32
         bool has_cpu_bgra_frame_ = false;
         LARGE_INTEGER qpc_freq_{};
         LARGE_INTEGER qpc_start_{};
+
+        // GDI 安全桌面回退状态
+        bool gdi_ready_ = false;
+        bool gdi_has_frame_ = false;
+        int gdi_w_ = 0;
+        int gdi_h_ = 0;
+        int gdi_left_ = 0;
+        int gdi_top_ = 0;
+        HDC gdi_screen_dc_ = nullptr;
+        HDC gdi_mem_dc_ = nullptr;
+        HBITMAP gdi_bmp_ = nullptr;
+        HGDIOBJ gdi_old_bmp_ = nullptr;
+        void *gdi_bits_ = nullptr;
+        std::vector<std::uint8_t> gdi_bgra_;
+        std::vector<std::uint8_t> gdi_nv12_;
+        int access_lost_count_ = 0;
 
         // 光标状态（CPU 侧，GPU 上传与 CPU 回退合成共用）
         bool cursor_state_valid_ = false;

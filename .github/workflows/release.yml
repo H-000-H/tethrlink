@@ -121,7 +121,8 @@ jobs:
             $makensis = (Get-Command makensis.exe -ErrorAction SilentlyContinue).Source
           }
           if (-not $makensis) { throw "makensis.exe not found" }
-          & $makensis /D"OUTFILE=$PWD\dist\tethrlink-windows-x64.exe" /D"BUNDLEDIR=$PWD\dist\tethrlink-win64" /D"ICONFILE=$PWD\qt-server\packaging\tethrlink-server.ico" packaging\windows\tethrlink-installer.nsi
+          $ver = "$env:RELEASE_TAG" -replace '^v',''
+          & $makensis /D"OUTFILE=$PWD\dist\tethrlink-windows-x64.exe" /D"BUNDLEDIR=$PWD\dist\tethrlink-win64" /D"ICONFILE=$PWD\qt-server\packaging\tethrlink-server.ico" /D"VERSION=$ver" packaging\windows\tethrlink-installer.nsi
 
       - uses: actions/upload-artifact@v4
         with:

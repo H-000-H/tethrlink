@@ -31,6 +31,10 @@
   - Video capture now defaults to the PipeWire zero-copy (DMA-BUF) path (`always-copy=false`); set `TETHRLINK_ZERO_COPY=0` to force copy mode. If downstream negotiation rejects DMA-BUF, it automatically falls back to copy mode instead of failing to start.
 - **Connecting while the GNOME session is locked**
   - Root cause: while locked, GNOME Shell inhibits remote access, so Mutter/portal rejects new ScreenCast / RemoteDesktop sessions with `Session creation inhibited`. TethrLink now bundles the mature "Allow Locked Remote Desktop" GNOME Shell extension approach and idempotently installs + enables it on startup (and on such attach failures), appending an actionable hint to the error. The lock screen itself persists and unlocking still requires the system password; the first install requires signing out/in once so GNOME Shell loads the extension.
+- **Windows lock-screen connection & installer upgrade fixes**
+  - Fixed "cannot connect after locking Windows": the installer previously invoked `tethrlink-server.exe --install-autostart` (the Qt UI does not recognize that option) and the Windows UI autostart switch wrote a Linux `.desktop` file, so the `TethrLinkServer` SYSTEM service was never actually installed and nothing served the Winlogon secure desktop. The installer now installs/starts the service through `tethrlink-core.exe --install-autostart`, and the UI autostart switch delegates to the core service commands.
+  - Added a secure-desktop capture path: when DXGI Desktop Duplication is denied or repeatedly lost on the lock/login (Winlogon) desktop, the Winlogon-desktop service child falls back to GDI BitBlt capture with cursor compositing and CPU BGRA→NV12 conversion (same approach as mature remote-desktop projects). Also fixed cold-boot PSK lookup from `settings.json`; the service now kills the user-session backend to free the port when locking and spawns its Winlogon instance, then yields back after unlock (the UI backend auto-restarts and retries binding while the port is briefly occupied).
+  - Fixed the Windows upgrade "This program might not have installed correctly" (noinstall) prompt and incomplete in-place upgrades: the NSIS installer now requests administrator elevation, writes proper "Apps & features" uninstall registration and generates `Uninstall.exe`, embeds the release `VERSION` in installer VERSIONINFO / `DisplayVersion`, stops the old service and terminates `tethrlink-core.exe` / `tethrlink-server.exe` before overwriting files, re-installs/starts the service, and relaunches the UI unelevated; CI passes `/DVERSION` to `makensis`.
 
 ### Highlights
 
@@ -102,6 +106,10 @@ External dependencies: GStreamer / PipeWire, libei, OpenSSL 3, libxcb + xcb-xfix
   - 视频采集默认走 PipeWire 零拷贝（DMA-BUF）路线（`always-copy=false`），可用 `TETHRLINK_ZERO_COPY=0` 强制关闭；若下游协商不支持 DMA-BUF 会自动回退到拷贝模式，避免默认零拷贝导致管线启动失败。
 - **GNOME 锁屏后仍可连接**
   - 根因：锁屏时 GNOME Shell 会 inhibit 远程访问，Mutter/门户拒绝创建 ScreenCast / RemoteDesktop 会话并报错 `Session creation inhibited`。现内置成熟开源方案 “Allow Locked Remote Desktop” GNOME Shell 扩展并在启动时（以及此类连接失败时）幂等安装并启用，同时在失败原因里给出可操作提示。锁屏仍保留、解锁仍需系统密码；首次安装需重新登录桌面会话一次让 GNOME Shell 加载扩展。
+- **Windows 锁屏后仍可连接与安装升级修复**
+  - 修复 Windows 锁屏后连不上：此前安装器调用的是 `tethrlink-server.exe --install-autostart`（Qt 界面并不识别该参数），而界面里的开机自启动开关在 Windows 上写的是 Linux `.desktop` 文件，导致 `TethrLinkServer` SYSTEM 服务实际从未安装，锁屏/登录的 Winlogon 安全桌面无人提供投屏。现在安装器改用 `tethrlink-core.exe --install-autostart` 安装并启动服务，Windows 界面自启动开关也改为转发 core 的服务命令。
+  - 新增安全桌面采集回退：锁屏/登录（Winlogon）桌面上 DXGI Desktop Duplication 被拒绝或持续 `ACCESS_LOST` 时，服务在 Winlogon 桌面的子进程自动回退 GDI BitBlt 采集（合成光标 + CPU BGRA→NV12 转换，参考 RustDesk 等成熟远控做法）；同时修复冷启动时从 `settings.json` 兜底读取 PSK 的缺陷；锁屏时服务会结束用户会话后端释放端口并在 Winlogon 桌面拉起实例，解锁后让出端口（界面后端自动重启，端口短暂被占用时退避重试）。
+  - 修复 Windows 升级被提示“可能未正确安装（noinstall）”以及覆盖升级不完整：NSIS 安装器现在请求管理员权限、写入完整“应用和功能”卸载注册表并生成 `Uninstall.exe`、把发布版本号写入安装器 VERSIONINFO 与 `DisplayVersion`；覆盖安装前先停止旧服务并结束 `tethrlink-core.exe` / `tethrlink-server.exe` 再写文件，随后重新安装启动服务并以普通用户权限重新启动界面；CI 通过 `/DVERSION` 传入版本号。
 
 ### 主要特性
 

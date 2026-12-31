@@ -4,11 +4,121 @@
 #include <QDir>
 #include <QFile>
 #include <QFileInfo>
+#include <QProcess>
 #include <QStandardPaths>
+#include <QStringList>
 #include <QTextStream>
 
 namespace tl::autostart
 {
+#ifdef Q_OS_WIN
+    namespace
+    {
+        // 与 core/control.cc 保持一致的后端定位规则。
+        QString findCoreExe()
+        {
+            const QString env = qEnvironmentVariable("TETHRLINK_SERVER_BIN");
+            if (!env.isEmpty() && QFileInfo::exists(env))
+                return env;
+            const QString appDir = QCoreApplication::applicationDirPath();
+            const QStringList candidates = {
+                appDir + QStringLiteral("/tethrlink-core.exe"),
+                appDir + QStringLiteral("/../../server-cpp/build/tethrlink-core.exe"),
+                appDir + QStringLiteral("/../../server-cpp/build/Release/tethrlink-core.exe"),
+                appDir + QStringLiteral("/../../server-cpp/build-win/tethrlink-core.exe"),
+                appDir + QStringLiteral("/../server-cpp/build/tethrlink-core.exe"),
+            };
+            for (const QString &path : candidates)
+                if (QFileInfo::exists(path))
+                    return QDir::cleanPath(path);
+            return {};
+        }
+
+        struct CoreResult
+        {
+            int code = -1;
+            QString text;
+        };
+
+        CoreResult runCore(const QStringList &args, int timeoutMs)
+        {
+            CoreResult r;
+            const QString core = findCoreExe();
+            if (core.isEmpty())
+            {
+                r.text = QStringLiteral("未找到 tethrlink-core.exe");
+                return r;
+            }
+            QProcess proc;
+            proc.setProgram(core);
+            proc.setArguments(args);
+            proc.start();
+            if (!proc.waitForStarted(4000))
+            {
+                r.text = QStringLiteral("无法启动 tethrlink-core.exe");
+                return r;
+            }
+            if (!proc.waitForFinished(timeoutMs))
+            {
+                proc.kill();
+                proc.waitForFinished(1000);
+                r.text = QStringLiteral("操作超时");
+                return r;
+            }
+            r.code = proc.exitCode();
+            QString out = QString::fromUtf8(proc.readAllStandardOutput());
+            const QString err = QString::fromUtf8(proc.readAllStandardError());
+            if (out.trimmed().isEmpty())
+                out = err;
+            else if (!err.trimmed().isEmpty())
+                out += QLatin1Char('\n') + err;
+            r.text = out.trimmed();
+            return r;
+        }
+    }  // namespace
+
+    // Windows：开机自启动由 tethrlink-core 的 SYSTEM 服务（锁屏可运行）负责，
+    // 界面层只做转发，不再写 Linux 的 XDG .desktop 文件。
+    bool isEnabled()
+    {
+        const CoreResult r = runCore({QStringLiteral("--autostart-status")}, 5000);
+        if (r.code < 0)
+            return false;
+        return r.text.contains(QStringLiteral("已安装"))
+            || r.text.contains(QStringLiteral("已开启"));
+    }
+
+    bool enable(QString *error)
+    {
+        const CoreResult r = runCore({QStringLiteral("--install-autostart")}, 120000);
+        // 返回 2 表示无管理员权限时已降级写入用户 Run 键，仍视为已开启。
+        if (r.code == 0 || r.code == 2)
+            return true;
+        if (error)
+            *error = r.text.isEmpty() ? QStringLiteral("开启开机自启动失败") : r.text;
+        return false;
+    }
+
+    bool disable(QString *error)
+    {
+        const CoreResult r = runCore({QStringLiteral("--uninstall-autostart")}, 60000);
+        if (r.code == 0)
+            return true;
+        if (error)
+            *error = r.text.isEmpty() ? QStringLiteral("关闭开机自启动失败") : r.text;
+        return false;
+    }
+
+    QString statusText()
+    {
+        const CoreResult r = runCore({QStringLiteral("--autostart-status")}, 5000);
+        QString t = r.text.trimmed();
+        const QString prefix = QStringLiteral("autostart:");
+        if (t.startsWith(prefix))
+            t = t.mid(prefix.size()).trimmed();
+        return t.isEmpty() ? QStringLiteral("状态未知") : t;
+    }
+#else
     namespace
     {
         QString quotedExec(const QString &path)
@@ -104,4 +214,5 @@ namespace tl::autostart
             return QStringLiteral("未开启");
         return QStringLiteral("已开启 · ") + desktopFilePath();
     }
+#endif
 }  // namespace tl::autostart

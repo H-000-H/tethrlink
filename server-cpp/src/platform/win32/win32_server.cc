@@ -800,13 +800,59 @@ namespace tethrlink::win32
         }
 
         Win32Discovery discovery;
-        discovery.start(snap.port, mon.width, mon.height);
-
         Win32ClipboardServer clipboard_srv;
+        Win32AudioServer audio_srv;
+
+        sockaddr_in addr{};
+        addr.sin_family = AF_INET;
+        addr.sin_port = htons(snap.port);
+        addr.sin_addr.s_addr = INADDR_ANY;
+
+        // 锁屏切换/服务接管端口时，旧实例退出与端口释放可能有短暂延迟：
+        // 绑定遇端口占用时退避重试，直到成功或收到停止请求，避免 UI 后端因一时占用直接退出。
+        SOCKET listen_s = INVALID_SOCKET;
+        bool bind_ok = false;
+        for (int attempt = 0; !stop_.load(std::memory_order_acquire); ++attempt)
+        {
+            listen_s = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+            if (listen_s == INVALID_SOCKET)
+            {
+                emit_log("✗ 创建监听 socket 失败");
+                WSACleanup();
+                return 1;
+            }
+            const BOOL reuse = TRUE;
+            (void)setsockopt(listen_s, SOL_SOCKET, SO_REUSEADDR,
+                             reinterpret_cast<const char *>(&reuse), sizeof(reuse));
+            if (bind(listen_s, reinterpret_cast<const sockaddr *>(&addr), sizeof(addr)) == 0
+                && listen(listen_s, 4) == 0)
+            {
+                bind_ok = true;
+                break;
+            }
+            const int err = WSAGetLastError();
+            closesocket(listen_s);
+            listen_s = INVALID_SOCKET;
+            if (err != WSAEADDRINUSE)
+            {
+                emit_log(std::format("✗ 绑定/监听端口 {} 失败 (WSA={})", snap.port, err));
+                WSACleanup();
+                return 1;
+            }
+            if (attempt == 0)
+                emit_log(std::format("端口 {} 暂时被占用，等待旧实例释放后重试…", snap.port));
+            Sleep(500);
+        }
+        if (!bind_ok)
+        {
+            WSACleanup();
+            return 1;
+        }
+        listen_sock_ = static_cast<std::uintptr_t>(listen_s);
+
+        discovery.start(snap.port, mon.width, mon.height);
         clipboard_srv.start(static_cast<std::uint16_t>(snap.port + 2), snap.psk,
                             [this](const std::string &m) { emit_log(m); });
-
-        Win32AudioServer audio_srv;
         audio_srv.start(static_cast<std::uint16_t>(snap.port + 3), snap.psk,
                         [this](const std::string &m) { emit_log(m); });
         {
@@ -826,37 +872,6 @@ namespace tethrlink::win32
                 cptr = nullptr;
             }
         } audio_srv_guard{audio_srv_mu_, active_audio_srv_, active_clipboard_srv_};
-
-        SOCKET listen_s = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
-        if (listen_s == INVALID_SOCKET)
-        {
-            emit_log("✗ 创建监听 socket 失败");
-            audio_srv.stop();
-            clipboard_srv.stop();
-            discovery.stop();
-            WSACleanup();
-            return 1;
-        }
-        const BOOL reuse = TRUE;
-        (void)setsockopt(listen_s, SOL_SOCKET, SO_REUSEADDR, reinterpret_cast<const char *>(&reuse),
-                         sizeof(reuse));
-
-        sockaddr_in addr{};
-        addr.sin_family = AF_INET;
-        addr.sin_port = htons(snap.port);
-        addr.sin_addr.s_addr = INADDR_ANY;
-        if (bind(listen_s, reinterpret_cast<const sockaddr *>(&addr), sizeof(addr)) != 0
-            || listen(listen_s, 4) != 0)
-        {
-            emit_log(std::format("✗ 绑定/监听端口 {} 失败 (WSA={})", snap.port, WSAGetLastError()));
-            closesocket(listen_s);
-            audio_srv.stop();
-            clipboard_srv.stop();
-            discovery.stop();
-            WSACleanup();
-            return 1;
-        }
-        listen_sock_ = static_cast<std::uintptr_t>(listen_s);
         {
             std::lock_guard<std::mutex> lock(state_mu_);
             state_.running = true;
@@ -2210,9 +2225,11 @@ namespace tethrlink::win32
 
             if (st == DxgiCapture::AcquireStatus::AccessLost)
             {
-                // UAC / 全屏切换 / 锁屏：下次 acquire_nv12 自动重建 Duplication
+                // UAC / 全屏切换 / 锁屏：下次 acquire_nv12 自动重建 Duplication；
+                // 若持续拿不到桌面则退避，避免没有采到帧时忙等占满 CPU。
                 consec_capture_err = 0;
                 encoder.request_keyframe();
+                Sleep(50);
                 continue;
             }
             ++consec_capture_err;

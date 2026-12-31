@@ -136,6 +136,41 @@ namespace tethrlink::win32
             return found;
         }
 
+        // 终止指定会话内同名进程（用于锁屏时释放被用户态后端占用的端口/桌面）。
+        void kill_session_processes(const wchar_t *exe_name, DWORD session, DWORD except_pid)
+        {
+            HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+            if (snap == INVALID_HANDLE_VALUE)
+                return;
+            PROCESSENTRY32W pe{};
+            pe.dwSize = sizeof(pe);
+            if (Process32FirstW(snap, &pe))
+            {
+                do
+                {
+                    if (_wcsicmp(pe.szExeFile, exe_name) != 0)
+                        continue;
+                    if (pe.th32ProcessID == except_pid
+                        || pe.th32ProcessID == GetCurrentProcessId())
+                        continue;
+                    DWORD sid = 0xFFFFFFFFu;
+                    if (!ProcessIdToSessionId(pe.th32ProcessID, &sid) || sid != session)
+                        continue;
+                    HANDLE h = OpenProcess(PROCESS_TERMINATE | SYNCHRONIZE, FALSE,
+                                           pe.th32ProcessID);
+                    if (!h)
+                        h = OpenProcess(PROCESS_TERMINATE, FALSE, pe.th32ProcessID);
+                    if (h)
+                    {
+                        (void)TerminateProcess(h, 1);
+                        (void)WaitForSingleObject(h, 1500);
+                        CloseHandle(h);
+                    }
+                } while (Process32NextW(snap, &pe));
+            }
+            CloseHandle(snap);
+        }
+
         HANDLE token_from_self_for_session(DWORD session)
         {
             HANDLE tok = nullptr;
@@ -202,21 +237,25 @@ namespace tethrlink::win32
                     };
                     for (const auto &p : candidates)
                     {
-                        std::ifstream f(p, std::ios::binary);
-                        if (!f)
-                            continue;
-                        std::string raw((std::istreambuf_iterator<char>(f)),
-                                        std::istreambuf_iterator<char>());
-                        while (!raw.empty()
-                               && (raw.back() == '\n' || raw.back() == '\r' || raw.back() == ' '
-                                   || raw.back() == '\t'))
-                            raw.pop_back();
-                        while (!raw.empty()
-                               && (raw.front() == ' ' || raw.front() == '\t'))
-                            raw.erase(raw.begin());
-                        if (raw.size() >= 16)
-                            return raw;
-                        // 冷启动停在登录界面时，也从 settings.json 的 "psk" 字段兜底。
+                        {
+                            std::ifstream f(p, std::ios::binary);
+                            if (f)
+                            {
+                                std::string raw((std::istreambuf_iterator<char>(f)),
+                                                std::istreambuf_iterator<char>());
+                                while (!raw.empty()
+                                       && (raw.back() == '\n' || raw.back() == '\r'
+                                           || raw.back() == ' ' || raw.back() == '\t'))
+                                    raw.pop_back();
+                                while (!raw.empty()
+                                       && (raw.front() == ' ' || raw.front() == '\t'))
+                                    raw.erase(raw.begin());
+                                if (raw.size() >= 16)
+                                    return raw;
+                            }
+                        }
+                        // 冷启动停在登录界面时，也从 settings.json 的 "psk" 字段兜底
+                        // （即使 psk 文件不存在也要检查）。
                         const auto settings = p.parent_path() / L"settings.json";
                         std::ifstream sf(settings, std::ios::binary);
                         if (sf)
@@ -391,15 +430,47 @@ namespace tethrlink::win32
             if (session == 0xFFFFFFFFu)
                 return;
             const bool secure = process_in_session_exists(L"LogonUI.exe", session);
-            bool need = force;
+            // 用户态界面（tethrlink-server.exe）已打开时，由界面自带的后端监听常规桌面，
+            // 服务不额外占用同一端口；锁屏时则无条件接管：先清掉用户态后端释放端口，
+            // 再在 Winlogon 桌面启动 SYSTEM 子进程。
+            const bool ui_running = process_in_session_exists(L"tethrlink-server.exe", session);
+            bool alive = false;
+            bool child_secure = false;
+            DWORD child_session = 0xFFFFFFFFu;
             {
                 std::lock_guard<std::mutex> lk(g_child_mutex);
-                const bool alive = child_alive_locked();
-                if (!alive || g_child_session != session || g_child_secure != secure)
-                    need = true;
+                alive = child_alive_locked();
+                child_secure = g_child_secure;
+                child_session = g_child_session;
             }
-            if (need)
-                (void)spawn_child_once(session, secure);
+
+            if (secure)
+            {
+                if (force || !alive || !child_secure || child_session != session)
+                {
+                    // 释放可能被用户桌面后端（包括界面拉起的 control 后端）占用的端口。
+                    kill_session_processes(L"tethrlink-core.exe", session, 0);
+                    (void)spawn_child_once(session, true);
+                }
+                return;
+            }
+
+            if (ui_running)
+            {
+                if (alive)
+                {
+                    std::lock_guard<std::mutex> lk(g_child_mutex);
+                    service_log("monitor: 用户界面/后端已接管，服务停止独立实例并释放端口");
+                    kill_child_locked();
+                }
+                return;
+            }
+
+            if (force || !alive || child_secure || child_session != session)
+            {
+                // 没有界面运行时由服务托管常规桌面后端，保持开机自启动可用。
+                (void)spawn_child_once(session, false);
+            }
         }
 
         void monitor_loop()
