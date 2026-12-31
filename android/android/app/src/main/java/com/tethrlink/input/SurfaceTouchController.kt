@@ -432,9 +432,7 @@ internal fun MainActivityV2.handleSurfaceTouch(event: MotionEvent): Boolean {
                                 twoFingerScrollActive = true
                                 twoFingerVelX = 0f
                                 twoFingerVelY = 0f
-                                twoFingerScrollAxis = 0
-                                twoFingerScrollAccX = 0f
-                                twoFingerScrollAccY = 0f
+                                twoFingerScrollLocker.reset()
                                 twoFingerLastMoveMs = android.os.SystemClock.uptimeMillis()
                                 val startX = pBase?.x ?: pCur.x
                                 val startY = pBase?.y ?: pCur.y
@@ -443,10 +441,13 @@ internal fun MainActivityV2.handleSurfaceTouch(event: MotionEvent): Boolean {
                                 val twoGain = 1.2f * twoFingerSensState.value
                                 val initDx = (pCur.x - startX) * twoGain
                                 val initDy = (pCur.y - startY) * twoGain
+                                val vw = streamWidthPx.takeIf { it > 1 }?.toFloat() ?: 1920f
+                                val vh = streamHeightPx.takeIf { it > 1 }?.toFloat() ?: 1080f
+                                val (fdx, fdy) = twoFingerScrollLocker.filter(initDx, initDy, vw, vh)
                                 val acts = ArrayList<PointerAction>(2)
                                 acts.add(PointerAction.Move(startX, startY))
-                                if (kotlin.math.abs(initDx) > 1e-4f || kotlin.math.abs(initDy) > 1e-4f) {
-                                    acts.add(PointerAction.Scroll(initDx, initDy))
+                                if (kotlin.math.abs(fdx) > 1e-4f || kotlin.math.abs(fdy) > 1e-4f) {
+                                    acts.add(PointerAction.Scroll(fdx, fdy))
                                 }
                                 dispatchPointerActions(acts)
                             }
@@ -486,18 +487,9 @@ internal fun MainActivityV2.handleSurfaceTouch(event: MotionEvent): Boolean {
                         val rawDy = (pCur.y - twoFingerLastCyNorm) * twoGain
                         twoFingerLastCxNorm = pCur.x
                         twoFingerLastCyNorm = pCur.y
-                        twoFingerScrollAccX += rawDx
-                        twoFingerScrollAccY += rawDy
-                        if (twoFingerScrollAxis == 0) {
-                            val ax = kotlin.math.abs(twoFingerScrollAccX)
-                            val ay = kotlin.math.abs(twoFingerScrollAccY)
-                            if (maxOf(ax, ay) >= 0.012f) {
-                                if (ay >= ax * 1.25f) twoFingerScrollAxis = 1
-                                else if (ax >= ay * 1.25f) twoFingerScrollAxis = 2
-                            }
-                        }
-                        val sdx = if (twoFingerScrollAxis == 1) 0f else rawDx
-                        val sdy = if (twoFingerScrollAxis == 2) 0f else rawDy
+                        val vw = streamWidthPx.takeIf { it > 1 }?.toFloat() ?: 1920f
+                        val vh = streamHeightPx.takeIf { it > 1 }?.toFloat() ?: 1080f
+                        val (sdx, sdy) = twoFingerScrollLocker.filter(rawDx, rawDy, vw, vh)
                         val nowMs = android.os.SystemClock.uptimeMillis()
                         val dt = (nowMs - twoFingerLastMoveMs).coerceIn(4L, 80L).toFloat()
                         twoFingerLastMoveMs = nowMs
@@ -661,6 +653,7 @@ internal fun MainActivityV2.handleSurfaceTouch(event: MotionEvent): Boolean {
                         } else {
                             val nowMs = android.os.SystemClock.uptimeMillis()
                             touchPointerRecognizer.updateViewport(viewW.toFloat(), viewH.toFloat())
+                            touchPointerRecognizer.updateVideoSize(streamWidthPx.toFloat(), streamHeightPx.toFloat())
                             dispatchRecognizerCommands(touchPointerRecognizer.onPointerDown(0, p0.x, p0.y, nowMs))
                             dispatchRecognizerCommands(touchPointerRecognizer.onPointerUp(0, p0.x, p0.y, nowMs))
                             rescheduleRecognizerTimer()
@@ -1116,6 +1109,7 @@ internal fun MainActivityV2.handlePointerModelTouch(event: MotionEvent, viewW: I
     }
     val nowMs = android.os.SystemClock.uptimeMillis()
     touchPointerRecognizer.updateViewport(viewW.toFloat(), viewH.toFloat())
+    touchPointerRecognizer.updateVideoSize(streamWidthPx.toFloat(), streamHeightPx.toFloat())
     touchPointerRecognizer.singleFingerScrollScale = singleFingerSensState.value
     touchPointerRecognizer.twoFingerScrollScale = twoFingerSensState.value
 
@@ -1175,8 +1169,15 @@ internal fun MainActivityV2.stopTwoFingerFling() {
 internal fun MainActivityV2.startTwoFingerFlingIfFast() {
     val idleMs = android.os.SystemClock.uptimeMillis() - twoFingerLastMoveMs
     if (idleMs > 90L) return
-    val fvx = if (twoFingerScrollAxis == 1) 0f else twoFingerVelX
-    val fvy = if (twoFingerScrollAxis == 2) 0f else twoFingerVelY
+    val vw = streamWidthPx.takeIf { it > 1 }?.toFloat() ?: 1920f
+    val vh = streamHeightPx.takeIf { it > 1 }?.toFloat() ?: 1080f
+    val flingAxis = if (twoFingerScrollLocker.axis != 0) {
+        twoFingerScrollLocker.axis
+    } else {
+        if (kotlin.math.abs(twoFingerVelY) * vh >= kotlin.math.abs(twoFingerVelX) * vw) 1 else 2
+    }
+    val fvx = if (flingAxis == 1) 0f else twoFingerVelX
+    val fvy = if (flingAxis == 2) 0f else twoFingerVelY
     val speed = kotlin.math.hypot(fvx, fvy)
     if (speed < 0.00035f) return
     val maxSpeed = 0.009f

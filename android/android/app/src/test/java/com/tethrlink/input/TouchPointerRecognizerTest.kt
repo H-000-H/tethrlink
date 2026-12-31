@@ -145,6 +145,35 @@ class TouchPointerRecognizerTest {
         assertTrue(r.onPointerUp(2, 0.6f, 0.80f, 1090).none { it is TouchPointerRecognizer.Cmd.Button })
     }
 
+    @Test fun verticalSwipeWithSmallInitialSidewaysDriftNeverLeaksHorizontalScroll() {
+        val r = recognizer()
+        r.onPointerDown(1, 0.5f, 0.5f, 1000)
+        // 起手先有一点点横向漂移（5px）+ 2px 纵向，尚未越过起滚阈值：不能提前输出横向滚动
+        val m1 = r.onMove(mapOf(1 to (0.505f to 0.496f)), 1010)
+        assertTrue(m1.filterIsInstance<TouchPointerRecognizer.Cmd.Scroll>().isEmpty())
+        // 接着竖向滑动：锁纵向，只输出纵向 dy，绝不能带 dx
+        val m2 = r.onMove(mapOf(1 to (0.505f to 0.46f)), 1020)
+        val s2 = m2.filterIsInstance<TouchPointerRecognizer.Cmd.Scroll>()
+        assertTrue(s2.isNotEmpty())
+        assertTrue(s2.all { it.dx == 0f && it.dy < 0f })
+        // 滑动中途手指再横向漂移一点，仍保持纵向锁定
+        val m3 = r.onMove(mapOf(1 to (0.507f to 0.42f)), 1030)
+        val s3 = m3.filterIsInstance<TouchPointerRecognizer.Cmd.Scroll>()
+        assertTrue(s3.isNotEmpty())
+        assertTrue(s3.all { it.dx == 0f && it.dy < 0f })
+        // 松手后的惯性同样不能带出横向分量
+        r.onPointerUp(1, 0.507f, 0.42f, 1034)
+        var now = 1034L
+        var ticks = 0
+        while (r.nextDeadlineMs() != null && ticks < 500) {
+            now = r.nextDeadlineMs()!!
+            r.onTimer(now).filterIsInstance<TouchPointerRecognizer.Cmd.Scroll>().forEach {
+                assertEquals(0f, it.dx, 0f)
+            }
+            ticks++
+        }
+    }
+
     @Test fun holdThenMoveDragsWithLeftButtonHeld() {
         val r = recognizer()
         r.onPointerDown(1, 0.3f, 0.2f, 1000)

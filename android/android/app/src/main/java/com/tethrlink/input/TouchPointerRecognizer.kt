@@ -95,6 +95,8 @@ class TouchPointerRecognizer(tuning: Tuning = Tuning.forDensity(2.0f)) {
 
     private var viewW: Float = 1000f
     private var viewH: Float = 600f
+    private var videoW: Float = 0f
+    private var videoH: Float = 0f
     private var pointerCount: Int = 0
 
     private var leftDown = false
@@ -125,40 +127,44 @@ class TouchPointerRecognizer(tuning: Tuning = Tuning.forDensity(2.0f)) {
     private var flingVy = 0f
     private var lastFlingTickMs: Long = 0L
 
-    // 一次滚动手势的主轴锁定（0 未定 / 1 纵向 / 2 横向）：
-    // 两指上下滑动时两指中心会有轻微左右漂移，不锁定会被 Windows/Linux 当成横向滚轮指令。
-    private var scrollAxisLock = 0
-    private var scrollAxisAccX = 0f
-    private var scrollAxisAccY = 0f
+    // 一次滚动手势的主轴锁定：起手阶段不漏横向分量，判定后整段手势只输出单一轴向，
+    // 避免两指/单指上下滑时手指的轻微左右漂移让远端应用横向滚动。
+    private val scrollAxisLocker = ScrollAxisLocker()
 
     private fun resetScrollAxisLock() {
-        scrollAxisLock = 0
-        scrollAxisAccX = 0f
-        scrollAxisAccY = 0f
+        scrollAxisLocker.reset()
     }
 
     private fun filterScrollAxis(dx: Float, dy: Float): Pair<Float, Float> {
-        scrollAxisAccX += dx
-        scrollAxisAccY += dy
-        if (scrollAxisLock == 0) {
-            val ax = kotlin.math.abs(scrollAxisAccX)
-            val ay = kotlin.math.abs(scrollAxisAccY)
-            if (maxOf(ax, ay) >= 0.006f) {
-                if (ay >= ax * 1.25f) scrollAxisLock = 1
-                else if (ax >= ay * 1.25f) scrollAxisLock = 2
-            }
+        return scrollAxisLocker.filter(dx, dy, metricW(), metricH())
+    }
+
+    private fun metricW(): Float = if (videoW > 1f) videoW else viewW
+    private fun metricH(): Float = if (videoH > 1f) videoH else viewH
+
+    /** 惯性滚动同样只沿主轴输出，防止松手后的残余横向速度让页面横移。 */
+    private fun applyAxis(dx: Float, dy: Float): Pair<Float, Float> {
+        var axis = scrollAxisLocker.axis
+        if (axis == 0) {
+            val ax = abs(dx) * metricW()
+            val ay = abs(dy) * metricH()
+            axis = if (ay >= ax) 1 else 2
         }
-        return when (scrollAxisLock) {
-            1 -> 0f to dy
-            2 -> dx to 0f
-            else -> dx to dy
-        }
+        return if (axis == 1) 0f to dy else dx to 0f
     }
 
     fun updateViewport(wPx: Float, hPx: Float) {
         if (wPx > 1f && hPx > 1f) {
             viewW = wPx
             viewH = hPx
+        }
+    }
+
+    /** 远端画面像素尺寸（与归一化坐标对应），用于让横纵轴锁定阈值使用同一把尺子。 */
+    fun updateVideoSize(wPx: Float, hPx: Float) {
+        if (wPx > 1f && hPx > 1f) {
+            videoW = wPx
+            videoH = hPx
         }
     }
 
@@ -510,7 +516,8 @@ class TouchPointerRecognizer(tuning: Tuning = Tuning.forDensity(2.0f)) {
                 flingNextMs = nowMs + tuning.flingFrameMs
             }
             if (abs(rawDx) > 1e-7f || abs(rawDy) > 1e-7f) {
-                out.add(Cmd.Scroll(rawDx, rawDy))
+                val (fdx, fdy) = applyAxis(rawDx, rawDy)
+                if (abs(fdx) > 1e-7f || abs(fdy) > 1e-7f) out.add(Cmd.Scroll(fdx, fdy))
             }
         }
         return out

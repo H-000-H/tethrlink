@@ -114,10 +114,13 @@ class GestureInterpreter(
     private var tapDragArmed = false
     private var scrollStartX = 0f
     private var scrollStartY = 0f
-    private var scrollAxisLock = 0
-    private var scrollAxisAccX = 0f
-    private var scrollAxisAccY = 0f
     private var scrollMoved = false
+    /** 一次滚动手势的主轴锁定器（归一化坐标，0.012 ≈ 1.2% 画面位移后判轴）。 */
+    private val scrollLocker = ScrollAxisLocker(
+        lockPx = 0.012f,
+        forceLockPx = 0.04f,
+        dominanceRatio = axisLockRatio,
+    )
 
     /** True while the left button is almost actually pressed on the remote. */
     private var leftPressed = false
@@ -270,9 +273,7 @@ class GestureInterpreter(
             scrollMoved = false
             scrollStartX = x
             scrollStartY = y
-            scrollAxisLock = 0
-            scrollAxisAccX = 0f
-            scrollAxisAccY = 0f
+            scrollLocker.reset()
             lastPointerCount = pointerCount
             lastX = x
             lastY = y
@@ -446,27 +447,8 @@ class GestureInterpreter(
         val adx = abs(dx)
         val ady = abs(dy)
         if (adx < scrollNoiseFloor && ady < scrollNoiseFloor) return 0f to 0f
-        // 一次滚动手势只判定一次主轴：竖直滑动中手指难免有轻微横向漂移，
-        // 若逐事件判断，某个小事件可能被误判成横向，累积起来就是"上下滑变左右移"。
-        scrollAxisAccX += dx
-        scrollAxisAccY += dy
-        if (scrollAxisLock == 0) {
-            val ax = abs(scrollAxisAccX)
-            val ay = abs(scrollAxisAccY)
-            if (maxOf(ax, ay) >= 0.005f) {
-                if (ay >= ax * axisLockRatio) scrollAxisLock = 1
-                else if (ax >= ay * axisLockRatio) scrollAxisLock = 2
-            }
-        }
-        return when (scrollAxisLock) {
-            1 -> 0f to dy
-            2 -> dx to 0f
-            else -> when {
-                ady >= adx * axisLockRatio -> 0f to dy
-                adx >= ady * axisLockRatio -> dx to 0f
-                else -> dx to dy
-            }
-        }
+        // 判定前不透传横向分量；判定后整段手势只输出单一轴向。
+        return scrollLocker.filter(dx, dy, 1f, 1f)
     }
 
     private fun touchpadAccelGain(dx: Float, dy: Float, dtMs: Float): Float {
@@ -500,9 +482,7 @@ class GestureInterpreter(
         tapDragArmed = false
         velX = 0f
         velY = 0f
-        scrollAxisLock = 0
-        scrollAxisAccX = 0f
-        scrollAxisAccY = 0f
+        scrollLocker.reset()
         if (!keepFling) stopFling()
     }
 }
