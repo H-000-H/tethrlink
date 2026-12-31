@@ -211,16 +211,22 @@ namespace tethrlink::stream
                                  + ",height=" + std::to_string(opt.height)
                                  + ",max-framerate=" + std::to_string(opt.fps) + "/1";
 
+            // GL 合成路径把 RGB→NV12 转色交给 GPU 的 glcolorconvert 完成：
+            // 原先在 CPU 上 videoconvert 吞吐只有 ~85 fps（1080p120），导致源帧只有 70~90 fps、
+            // 帧间隔 10~14 ms 抖动，120 Hz 屏上拖动窗口/光标明显一顿一顿。
+            // 背景转换只保留尺寸约束，转色与缩放禁止在 GL 前强制 NV12。
+            const std::string scaler_format = use_gl ? "" : ",format=" + src_fmt;
             const std::string scaler = opt.mirror ? " ! videoscale add-borders=true"
                                                     " ! video/x-raw,width="
                                                         + std::to_string(opt.width)
                                                         + ",height=" + std::to_string(opt.height)
-                                                        + ",format=" + src_fmt :
-                                                    " ! video/x-raw,format=" + src_fmt;
+                                                        + scaler_format :
+                                                    (use_gl ? "" : " ! video/x-raw,format=" + src_fmt);
 
             const std::string head = std::string("pipewiresrc path=") + std::to_string(opt.node_id)
                                    + (opt.zero_copy ? " always-copy=false " : " always-copy=true ")
-                                   + src_caps + " ! videoconvert name=srcprobe" + scaler + steady;
+                                   + src_caps + " ! identity name=srcprobe"
+                                   + (use_gl ? "" : " ! videoconvert") + scaler + steady;
 
             if (jpeg)
             {

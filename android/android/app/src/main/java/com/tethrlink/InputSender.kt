@@ -287,11 +287,17 @@ internal fun MainActivityV2.hidForKey(e: android.view.KeyEvent): Pair<Int, Int>?
 
 
     /** 纯命令键（退格/回车/方向键/快捷组合键），HID 用法码。 */
-internal fun MainActivityV2.sendKeyHid(usage: Int, ctrl: Boolean = false, alt: Boolean = false, meta: Boolean = false) {
+internal fun MainActivityV2.sendKeyHid(
+    usage: Int,
+    ctrl: Boolean = false,
+    shift: Boolean = false,
+    alt: Boolean = false,
+    meta: Boolean = false,
+) {
         if (!inputSupported) return
         val out = inputOutputStream ?: return
-        val m = (if (ctrl) InputCodec.Mods.CTRL else 0) or (if (alt) InputCodec.Mods.ALT else 0) or
-                (if (meta) InputCodec.Mods.META else 0)
+        val m = (if (ctrl) InputCodec.Mods.CTRL else 0) or (if (shift) InputCodec.Mods.SHIFT else 0) or
+                (if (alt) InputCodec.Mods.ALT else 0) or (if (meta) InputCodec.Mods.META else 0)
         ioScope.launch {
             try {
                 synchronized(inputWriteLock) {

@@ -1429,6 +1429,40 @@ class MainActivityV2 : AppCompatActivity() {
             sendKeyHid(0x2A)
             streamOverlay.visibility = View.GONE
         }
+        // 组合键行：无实体键盘时切换远端 Caps Lock / 常用 Ctrl、Shift、Alt 组合
+        findViewById<android.view.View>(R.id.keyCapsBtn)?.setOnClickListener {
+            sendKeyHid(0x39)
+            android.widget.Toast.makeText(this, "已切换远端大小写锁定 (Caps Lock)", android.widget.Toast.LENGTH_SHORT).show()
+            streamOverlay.visibility = View.GONE
+        }
+        findViewById<android.view.View>(R.id.keyCopyBtn)?.setOnClickListener {
+            sendKeyHid(0x06, ctrl = true)
+            streamOverlay.visibility = View.GONE
+        }
+        findViewById<android.view.View>(R.id.keyPasteBtn)?.setOnClickListener {
+            sendKeyHid(0x19, ctrl = true)
+            streamOverlay.visibility = View.GONE
+        }
+        findViewById<android.view.View>(R.id.keyUndoBtn)?.setOnClickListener {
+            sendKeyHid(0x1D, ctrl = true)
+            streamOverlay.visibility = View.GONE
+        }
+        findViewById<android.view.View>(R.id.keySelectAllBtn)?.setOnClickListener {
+            sendKeyHid(0x04, ctrl = true)
+            streamOverlay.visibility = View.GONE
+        }
+        findViewById<android.view.View>(R.id.keyTermPasteBtn)?.setOnClickListener {
+            sendKeyHid(0x19, ctrl = true, shift = true)
+            streamOverlay.visibility = View.GONE
+        }
+        findViewById<android.view.View>(R.id.keyAltTabBtn)?.setOnClickListener {
+            sendKeyHid(0x2B, alt = true)
+            streamOverlay.visibility = View.GONE
+        }
+        findViewById<android.view.View>(R.id.keyAltF4Btn)?.setOnClickListener {
+            sendKeyHid(0x3D, alt = true)
+            streamOverlay.visibility = View.GONE
+        }
         disconnectBtn.setOnClickListener {
             // 1) 关 socket —— 读循环立刻抛错并走完整 finally 清理；
             // 2) 再 cancel job 兜底；
