@@ -273,9 +273,11 @@ internal fun modifierBitsFromUsageMask(mask: Int): Int {
 
 /** 焦点丢失/断连时把仍按住的物理修饰键补抬起，避免远端 Ctrl/Alt 卡住。 */
 internal fun MainActivityV2.releaseHardwareModifiers() {
-    val mask = hwModifierUsageMask
+    // 合并真实物理修饰键和按 metaState 自动补发的修饰键，二者都要抬起来。
+    val mask = hwModifierUsageMask or (remoteModBits and 0x0F)
     hwModifierUsageMask = 0
     hwModifierBits = 0
+    remoteModBits = 0
     if (mask == 0 || !inputSupported || inputOutputStream == null) return
     val frames = ArrayList<ByteArray>(8)
     for (i in 0 until 8) {
@@ -858,9 +860,17 @@ internal fun MainActivityV2.sendImeKeyTaps(usage: Int, count: Int) {
     enqueueDiscreteInputFrames(frames)
 }
 
-/** 物理键 / IME sendKeyEvent 共用的 HID 转换发送。 */
-internal fun MainActivityV2.sendImeHidKey(ev: android.view.KeyEvent): Boolean {
-    if (!inputSupported) return false
+/**
+ * 物理键 / IME sendKeyEvent 共用的 HID 转换发送。
+ *
+ * 除发送按键本身外，还会把事件 metaState 里携带、但还没显式发给远端的修饰键
+ * 补成独立的 HID 修饰键帧（0xE0~0xE3），并在抬键后回收多余的修饰位：
+ * - 有些平板 ROM 会先把 Ctrl/Alt 键事件吞掉，只在后续字母的 metaState 里带修饰位；
+ * - 有些 ROM 的 ACTION_UP metaState 会丢修饰位，旧逻辑会让服务端自动按下的 Ctrl 卡住。
+ * 显式发送后，Ctrl↓ → C↓ → C↑ → Ctrl↑ 始终完整且保序，组合键在外部键盘上稳定生效。
+ */
+internal fun MainActivityV2.enqueuePhysicalHidKey(ev: android.view.KeyEvent): Boolean {
+    if (!inputSupported || inputOutputStream == null) return false
     if (ev.action != android.view.KeyEvent.ACTION_DOWN &&
         ev.action != android.view.KeyEvent.ACTION_UP) {
         return false
@@ -869,8 +879,47 @@ internal fun MainActivityV2.sendImeHidKey(ev: android.view.KeyEvent): Boolean {
     val down = ev.action == android.view.KeyEvent.ACTION_DOWN
     val mapped = hidForKey(ev) ?: return false
     val (usage, mods) = mapped
-    return enqueueDiscreteInputFrames(listOf(InputCodec.keyHid(usage, down, mods)))
+    val want = mods and 0x0F
+    val frames = ArrayList<ByteArray>(6)
+    val modBitIdx = when (usage) {
+        0xE0, 0xE4 -> 0
+        0xE1, 0xE5 -> 1
+        0xE2, 0xE6 -> 2
+        0xE3, 0xE7 -> 3
+        else -> -1
+    }
+    if (modBitIdx >= 0) {
+        val bit = 1 shl modBitIdx
+        frames.add(InputCodec.keyHid(usage, down, want))
+        if (down) remoteModBits = remoteModBits or bit
+        else remoteModBits = remoteModBits and bit.inv()
+    } else if (down) {
+        val missing = want and remoteModBits.inv()
+        for (i in 0 until 4) {
+            val bit = 1 shl i
+            if ((missing and bit) != 0) {
+                frames.add(InputCodec.keyHid(0xE0 + i, true, 0))
+                remoteModBits = remoteModBits or bit
+            }
+        }
+        frames.add(InputCodec.keyHid(usage, true, want))
+    } else {
+        frames.add(InputCodec.keyHid(usage, false, want))
+        val stale = remoteModBits and want.inv()
+        for (i in 0 until 4) {
+            val bit = 1 shl i
+            if ((stale and bit) != 0) {
+                frames.add(InputCodec.keyHid(0xE0 + i, false, 0))
+                remoteModBits = remoteModBits and bit.inv()
+            }
+        }
+    }
+    return enqueueDiscreteInputFrames(frames)
 }
+
+/** 物理键 / IME sendKeyEvent 共用的 HID 转换发送。 */
+internal fun MainActivityV2.sendImeHidKey(ev: android.view.KeyEvent): Boolean =
+    enqueuePhysicalHidKey(ev)
 
 internal fun MainActivityV2.setupImeBridge() {
         // 预编辑与落定完全交给 ImeBridgeEditText 的自定义 InputConnection，

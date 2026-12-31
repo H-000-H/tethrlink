@@ -170,10 +170,17 @@ internal fun MainActivityV2.handleCapturedPointer(event: MotionEvent): Boolean {
             return true
         }
         MotionEvent.ACTION_BUTTON_PRESS, MotionEvent.ACTION_BUTTON_RELEASE -> {
-            val masked = event.buttonState and maskAll
-            syncMouseButtons(if (masked == 0 && event.actionMasked == MotionEvent.ACTION_BUTTON_PRESS) {
-                MotionEvent.BUTTON_PRIMARY
-            } else masked)
+            val isPress = event.actionMasked == MotionEvent.ACTION_BUTTON_PRESS
+            // 按下时把 event.button 也并入，抬起时显式清掉 event.button：
+            // 部分 ROM 的 ACTION_BUTTON_RELEASE 里 buttonState 仍带着刚松开的键，
+            // 旧写法会以为左键一直按着，之后触控滑动就变成左键拖选文字 / 点击错位。
+            val actionBtn = event.actionButton
+            val masked = if (isPress) {
+                ((event.buttonState or actionBtn) and maskAll)
+            } else {
+                ((event.buttonState and maskAll) and actionBtn.inv())
+            }
+            syncMouseButtons(if (masked == 0 && isPress) MotionEvent.BUTTON_PRIMARY else masked)
             return true
         }
         MotionEvent.ACTION_SCROLL -> {
@@ -297,8 +304,17 @@ internal fun MainActivityV2.handleGenericMotion(event: MotionEvent): Boolean {
                 lastMoveY = p.y
                 gestureInterpreter?.syncPointer(p.x, p.y)
             }
+            val pressMask = MotionEvent.BUTTON_PRIMARY or MotionEvent.BUTTON_SECONDARY or
+                MotionEvent.BUTTON_TERTIARY
+            val isPress = event.actionMasked == MotionEvent.ACTION_BUTTON_PRESS
+            val actionBtn = event.actionButton
+            val masked = if (isPress) {
+                ((event.buttonState or actionBtn) and pressMask)
+            } else {
+                ((event.buttonState and pressMask) and actionBtn.inv())
+            }
             syncMouseButtons(
-                event.buttonState,
+                if (masked == 0 && isPress) MotionEvent.BUTTON_PRIMARY else masked,
                 prefixMove = p?.let { PointerAction.Move(it.x, it.y) },
             )
             return true

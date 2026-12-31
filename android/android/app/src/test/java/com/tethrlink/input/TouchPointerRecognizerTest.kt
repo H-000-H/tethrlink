@@ -174,31 +174,32 @@ class TouchPointerRecognizerTest {
         }
     }
 
-    @Test fun holdThenMoveDragsWithLeftButtonHeld() {
+    @Test fun holdThenMoveKeepsScrollingWithoutLeftDrag() {
         val r = recognizer()
         r.onPointerDown(1, 0.3f, 0.2f, 1000)
-        // 停顿 300ms（超过 holdDragDelayMs=260ms，未到右键 650ms）后移动 → 左键按住拖拽窗口
+        // 停顿 300ms 后移动只滚动，不再升级成左键拖拽，避免慢一点的滑动划选文字
         val m1 = r.onMove(mapOf(1 to (0.4f to 0.25f)), 1300)
-        assertTrue(m1.contains(TouchPointerRecognizer.Cmd.Button(TouchPointerRecognizer.BTN_LEFT, true)))
-        assertTrue(m1.none { it is TouchPointerRecognizer.Cmd.Scroll })
-        assertNull(r.nextDeadlineMs())  // 拖动后取消右键长按定时
+        assertTrue(m1.none { it == TouchPointerRecognizer.Cmd.Button(TouchPointerRecognizer.BTN_LEFT, true) })
+        assertTrue(m1.any { it is TouchPointerRecognizer.Cmd.Scroll })
+        assertNull(r.nextDeadlineMs())  // 进入滚动后取消右键长按定时
         val m2 = r.onMove(mapOf(1 to (0.5f to 0.3f)), 1320)
-        assertEquals(listOf(TouchPointerRecognizer.Cmd.Move(0.5f, 0.3f)), m2)
+        assertTrue(m2.any { it is TouchPointerRecognizer.Cmd.Scroll })
         val up = r.onPointerUp(1, 0.5f, 0.3f, 1400)
-        assertTrue(up.contains(TouchPointerRecognizer.Cmd.Button(TouchPointerRecognizer.BTN_LEFT, false)))
+        assertTrue(up.none { it == TouchPointerRecognizer.Cmd.Button(TouchPointerRecognizer.BTN_LEFT, false) })
     }
 
-    @Test fun tapAndDragStartsDraggingImmediately() {
+    @Test fun rapidSecondTapWithMoveScrollsWithoutLeftDrag() {
         val r = recognizer()
         r.onPointerDown(1, 0.3f, 0.2f, 1000)
         r.onPointerUp(1, 0.3f, 0.2f, 1040)
-        // 100ms 后在附近再次按下并立刻拖动 → 零停顿进入左键拖拽
+        // 快速再点一次并带位移仍只滚动，不应触发 Tap-and-Drag 左键划选
         r.onPointerDown(1, 0.305f, 0.205f, 1140)
         val m1 = r.onMove(mapOf(1 to (0.42f to 0.25f)), 1160)
-        assertTrue(m1.contains(TouchPointerRecognizer.Cmd.Button(TouchPointerRecognizer.BTN_LEFT, true)))
-        assertTrue(m1.none { it is TouchPointerRecognizer.Cmd.Scroll })
+        assertTrue(m1.none { it == TouchPointerRecognizer.Cmd.Button(TouchPointerRecognizer.BTN_LEFT, true) })
+        assertTrue(m1.any { it is TouchPointerRecognizer.Cmd.Scroll })
         val up = r.onPointerUp(1, 0.42f, 0.25f, 1220)
-        assertTrue(up.contains(TouchPointerRecognizer.Cmd.Button(TouchPointerRecognizer.BTN_LEFT, false)))
+        // 只可能顺带抬起第一次点击残留的左键，绝不能再出现新的左键按下拖拽
+        assertTrue(up.none { it == TouchPointerRecognizer.Cmd.Button(TouchPointerRecognizer.BTN_LEFT, true) })
     }
 
     @Test fun cancelReleasesAnyPendingButtonAndStopsTimers() {

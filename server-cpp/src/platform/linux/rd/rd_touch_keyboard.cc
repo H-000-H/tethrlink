@@ -614,9 +614,12 @@ namespace tethrlink::rd
             {
                 ok = send(code, false);
                 held_keys_.erase(code);
+                // 自动补按的修饰键只服务于当前这次按键：普通键抬起时全部回收，
+                // 不再依赖 ACTION_UP 是否仍带 modifiers 位。部分外接键盘/ROM 在
+                // 抬键时 metaState 会丢修饰位，旧逻辑会把 Ctrl/Alt 永久按在远端。
                 for (const auto &[bit, kc] : kMods)
                 {
-                    if ((modifiers & bit) != 0 && (auto_mod_bits_ & bit) != 0)
+                    if ((auto_mod_bits_ & bit) != 0)
                     {
                         auto_mod_bits_ &= static_cast<std::uint8_t>(~bit);
                         if ((phys_mod_bits_ & bit) == 0)

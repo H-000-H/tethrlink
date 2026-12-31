@@ -246,12 +246,8 @@ class TouchPointerRecognizer(tuning: Tuning = Tuning.forDensity(2.0f)) {
 
         if (pointerCount == 1) {
             longPressDeadline = nowMs + tuning.longPressMs
-            if (lastSingleTapUpMs > 0L && nowMs - lastSingleTapUpMs <= tuning.doubleTapDragWindowMs) {
-                val distPx = hypot((x - lastSingleTapX) * viewW, (y - lastSingleTapY) * viewH)
-                if (distPx <= tuning.tapDragRadiusPx) {
-                    s.tapDragCandidate = true
-                }
-            }
+            // 不再启用 Tap-and-Drag：连续轻点/双击后带一点位移就会在 GTK/Chromium
+            // 里变成左键拖拽，直接把一片文字划选出来，这也是「点不准」的来源。
         } else {
             // 第二根手指加入：取消单指长按与未完成拖拽，进入双指手势（可能平移、缩放或双指轻点）
             longPressDeadline = null
@@ -341,30 +337,20 @@ class TouchPointerRecognizer(tuning: Tuning = Tuning.forDensity(2.0f)) {
                 axDy > tuning.moveAxisThresholdPx ||
                 hypot(axDx, axDy) >= tuning.scrollStartThresholdPx
             if (!s.confirmedScroll && !s.confirmedDrag && movedOut) {
-                val heldMs = nowMs - s.downTimeMs
-                // 两种拖拽入口（都不影响「落指即滑 = 滚屏」与「静止长按 650ms = 右键」）：
-                //   1. 轻点后 320ms 内再次按下并拖动（Tap-and-Drag，零停顿）；
-                //   2. 按住原地停顿 >= 260ms 后开始拖动（Hold-then-Drag，直觉拖窗口/滑块）。
-                if (s.tapDragCandidate || heldMs >= tuning.holdDragDelayMs) {
-                    s.confirmedDrag = true
-                    s.confirmedMove = true
-                    longPressDeadline = null
-                    lastSingleTapUpMs = 0L
-                    out.add(Cmd.Move(s.anchorX, s.anchorY))
-                    press(out, BTN_LEFT)
-                } else {
-                    s.confirmedScroll = true
-                    s.confirmedMove = true
-                    longPressDeadline = null
-                    s.emitX = s.anchorX
-                    s.emitY = s.anchorY
-                    velX = 0f
-                    velY = 0f
-                    resetScrollAxisLock()
-                    lastScrollMoveMs = nowMs - 16L
-                    // 滚动前先把指针落到起滑点，避免滚轮误投给之前悬停的别的窗口。
-                    out.add(Cmd.Move(s.anchorX, s.anchorY))
-                }
+                // 单指移动只做滚动，不再在停顿/微调后升级成左键拖拽：
+                // 用户对准目标时手指很容易停顿略久或轻微调整，旧逻辑会误判成
+                // 按住拖动，在文本控件里直接划选出一堆文字。
+                s.confirmedScroll = true
+                s.confirmedMove = true
+                longPressDeadline = null
+                s.emitX = s.anchorX
+                s.emitY = s.anchorY
+                velX = 0f
+                velY = 0f
+                resetScrollAxisLock()
+                lastScrollMoveMs = nowMs - 16L
+                // 滚动前先把指针落到起滑点，避免滚轮误投给之前悬停的别的窗口。
+                out.add(Cmd.Move(s.anchorX, s.anchorY))
             }
 
             if (s.confirmedDrag) {

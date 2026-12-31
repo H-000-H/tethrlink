@@ -572,6 +572,8 @@ class MainActivityV2 : AppCompatActivity() {
     /** 外接键盘当前按住的 HID 修饰位，以及具体按住的修饰键 usage 位图（0xE0~0xE7）。 */
     @Volatile internal var hwModifierBits: Int = 0
     @Volatile internal var hwModifierUsageMask: Int = 0
+    /** 已显式发给远端的修饰键位（含按 metaState 自动补发的位），用于去重与抬键回收。 */
+    @Volatile internal var remoteModBits: Int = 0
     @Volatile internal var gestureInterpreter: GestureInterpreter? = null
     @Volatile internal var activeSocket: java.net.Socket? = null
 
@@ -1975,25 +1977,6 @@ class MainActivityV2 : AppCompatActivity() {
             if (event.action == android.view.KeyEvent.ACTION_UP) disableMouseLock()
             return true
         }
-        val hasRemoteComboModifier = (event.metaState and
-            (android.view.KeyEvent.META_CTRL_ON or
-                android.view.KeyEvent.META_ALT_ON or
-                android.view.KeyEvent.META_META_ON)) != 0
-        val isModifierKey = event.keyCode == android.view.KeyEvent.KEYCODE_CTRL_LEFT ||
-            event.keyCode == android.view.KeyEvent.KEYCODE_CTRL_RIGHT ||
-            event.keyCode == android.view.KeyEvent.KEYCODE_ALT_LEFT ||
-            event.keyCode == android.view.KeyEvent.KEYCODE_ALT_RIGHT ||
-            event.keyCode == android.view.KeyEvent.KEYCODE_SHIFT_LEFT ||
-            event.keyCode == android.view.KeyEvent.KEYCODE_SHIFT_RIGHT ||
-            event.keyCode == android.view.KeyEvent.KEYCODE_META_LEFT ||
-            event.keyCode == android.view.KeyEvent.KEYCODE_META_RIGHT
-        // 输入框有焦点时普通打字仍交给 IME 路径，避免同一个键发两次；
-        // 但外接键盘的 Ctrl/Alt/Meta 组合键必须先在这里拦截，否则会被
-        // EditText/输入法当作文本编辑快捷键吞掉（Ctrl+C/Ctrl+V/Alt+Tab 无反应）。
-        if (::imeEdit.isInitialized && imeEdit.hasFocus() &&
-            !hasRemoteComboModifier && !isModifierKey) {
-            return super.dispatchKeyEvent(event)
-        }
         if (!inputSupported || inputOutputStream == null) {
             return super.dispatchKeyEvent(event)
         }
@@ -2007,15 +1990,20 @@ class MainActivityV2 : AppCompatActivity() {
         // 否则系统会把它当未处理事件继续播按键音。
         if (event.repeatCount > 0) return true
 
-        val mapped = hidForKey(event) ?: return super.dispatchKeyEvent(event)
-        val (usage, mods) = mapped
-        // 所有键盘/控制帧统一进单发送泵队列，保证 Ctrl↓ → C↓ → C↑ → Ctrl↑ 严格保序；
-        // 以前每键 ioScope.launch 抢锁，Dispatchers.IO 可能把快速组合键乱序执行。
-        enqueueDiscreteInputFrames(listOf(InputCodec.keyHid(usage, down, mods)))
-        if (down) {
-            android.util.Log.d("TethrLink", "hw key: kc=${event.keyCode} usage=0x${usage.toString(16)} mods=0x${mods.toString(16)}")
+        // 物理键盘所有按键（包括输入框有焦点时的组合键）都直接走 HID 发送，
+        // 不再交给 EditText/输入法；否则 Ctrl+C/V/A 会被本机文本编辑快捷键吞掉。
+        // enqueuePhysicalHidKey 还会按 metaState 补齐/回收修饰键，避免部分 ROM
+        // 漏报修饰键或 ACTION_UP 丢 metaState 导致组合键失效、修饰键卡住。
+        if (enqueuePhysicalHidKey(event)) {
+            if (down) {
+                android.util.Log.d(
+                    "TethrLink",
+                    "hw key: kc=${event.keyCode} action=${event.action} meta=0x${event.metaState.toString(16)}",
+                )
+            }
+            return true
         }
-        return true
+        return super.dispatchKeyEvent(event)
     }
 
 
