@@ -660,10 +660,10 @@ internal fun MainActivityV2.handleSurfaceTouch(event: MotionEvent): Boolean {
                         event.x, event.y, viewW, viewH,
                         streamWidthPx, streamHeightPx, streamLetterboxed)
                     if (p0 != null) {
-                        // 与单指路径一致：仅触控 / Windows 原生触控走原生物理轻点，
-                        // Linux both 模式回退触控板模型（指针精确定位 + 鼠标左键）。
-                        if (mode == "touch" ||
-                            (hostNativeTouch && !hostIsLinux && mode != "mouse")) {
+                        // 与单指路径一致：Linux 主机的仅触控/混合模式统一走触控板模型
+                        // （指针精确定位 + 左键）；Windows 原生触控走原生物理轻点。
+                        if (!hostIsLinux &&
+                            (mode == "touch" || (hostNativeTouch && mode != "mouse"))) {
                             dispatchTouchBatch(listOf(
                                 TouchWireEvent(InputCodec.TOUCH_DOWN, 0, p0.x, p0.y),
                                 TouchWireEvent(InputCodec.TOUCH_UP, 0, p0.x, p0.y)))
@@ -688,15 +688,13 @@ internal fun MainActivityV2.handleSurfaceTouch(event: MotionEvent): Boolean {
     }
 
     if (mode == "mouse") return true
-    // 「仅触控」保持原生触控通路（不向桌面发送鼠标事件）。
-    if (mode == "touch") return handleNativeTouch(event, viewW, viewH)
-    // Windows 原生 InjectTouchInput 触控完善，both 模式单指保留原生触控；
-    // Linux 桌面（GTK/Electron/Chromium 文本编辑）原生单指拖动会被当作文本划词，
-    // 手指稍微移动就选出一大片文字且无法精确落点；both 模式改回触控板/鼠标模型：
-    // 轻点 = 指针精确落到触点并左键（放置光标/点目标），滑动 = 滚动，不会误选文字。
-    // 需要 1:1 原生跟手时切「仅触控」模式。
-    if (hostNativeTouch && !hostIsLinux) return handleNativeTouch(event, viewW, viewH)
-    // 触控板/鼠标模型（Linux both 与不支持原生触控的服务端）。
+    // Linux 主机（GTK/Electron/Chromium 文本编辑）的原生单指触控会被桌面当作文本划词，
+    // 稍微移动就选出一大片文字且无法精确落点：仅触控和混合模式都统一走已修复的
+    // 触控板/鼠标模型（轻点 = 指针精确落点并左键、移动 = 平滑滚动、长按 = 右键，
+    // 不会因停顿/微调误触发左键拖选）。仅触控模式只是禁用物理鼠标事件，触控本身不再用
+    // 老的原生单指通路。Windows 原生 InjectTouchInput 完善，仍保留原生触控。
+    if (hostIsLinux) return handlePointerModelTouch(event, viewW, viewH)
+    if (mode == "touch" || hostNativeTouch) return handleNativeTouch(event, viewW, viewH)
     return handlePointerModelTouch(event, viewW, viewH)
 }
 
