@@ -140,12 +140,12 @@ namespace tethrlink::core
             }
             kbps = use;
         }
-        // 跨网段/Tailscale 中继拉长自然 GOP（4 秒）：丢包仍由客户端 on_keyframe 立刻补 IDR，
-        // 避免无丢包时每秒硬插一个 100~250KB 大关键帧打爆高延迟中继导致周期性卡顿。
-        const int gop_frames = is_wide ? (fps * 4) : fps;
+        // 跨网段/Tailscale 中继拉长自然 GOP（10 秒）：丢包仍由客户端 on_keyframe 立刻补 IDR，
+        // 避免无丢包时每 4 秒硬插一个关键帧在 Wi-Fi 上造成周期性微卡顿。
+        const int gop_frames = is_wide ? (fps * 10) : fps;
         enc::EncoderConfig enc_cfg{
             .bitrate_kbps = kbps,
-            .gop_length = is_wide ? (fps * 4) : (fps * 2),
+            .gop_length = is_wide ? (fps * 10) : (fps * 2),
             .rate_control = std::string(enc::rc::kCbr),
             .low_latency = true,
             .fps = fps,

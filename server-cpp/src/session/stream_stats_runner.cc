@@ -219,9 +219,12 @@ namespace tethrlink::core
                                 baseline_rtt = std::min(crtt, baseline_rtt + 1);
                             rtt_limit = std::max(180, baseline_rtt * 2 + 50);
                         }
+                        // 相对基线只允许 10ms/35% 的余量：Wi-Fi 链路上 17Mbps 的 120fps
+                        // 流会把 RTT P95 从 ~20ms 抬到 ~41ms，但还没到丢包/180ms；
+                        // 等丢帧再降码率已经太晚，放大/高速滑动时就是持续小卡顿。
                         const bool jitter_bad =
                             crtt > 0 && baseline_rtt > 0
-                            && crtt > std::max(85, baseline_rtt * 2);
+                            && crtt > std::max(baseline_rtt + 10, baseline_rtt * 135 / 100);
                         latest_jitter_bad = jitter_bad;
                         if (jitter_bad)
                             ++jitter_streak;
