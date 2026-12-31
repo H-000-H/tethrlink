@@ -43,6 +43,11 @@ namespace tethrlink::core
 
         int cur_kbps = start_kbps;
         int cur_quality = start_quality;
+        // 恢复上限：记下最近一次触发拥塞的码率，之后最多回升到它的 90%，
+        // 避免「平稳 10s 升 8% → 再次抖动降 25% → 再升」的极限环把用户
+        // 每隔几秒到几十秒就看到一次码率/画质波动。
+        int recover_ceiling_kbps = start_kbps;
+        int ceiling_raise_streak = 0;
         // 与 Windows 端一致的底线保护：高分屏且非跨网段时 10 Mbps，其余 8 Mbps。
         const auto effective_floor_kbps = [&]() -> int {
             if (floor_kbps <= 0)
@@ -65,6 +70,10 @@ namespace tethrlink::core
             const int next = std::max(eff_floor, cur_kbps * 75 / 100);
             if (next >= cur_kbps || !proc_ptr->set_bitrate(next))
                 return false;
+            // 失败点在当前码率附近；恢复时压到失败点的 90%，留出 Wi-Fi 波动余量。
+            recover_ceiling_kbps =
+                std::min(recover_ceiling_kbps, std::max(eff_floor, cur_kbps * 90 / 100));
+            ceiling_raise_streak = 0;
             cur_kbps = next;
             if (tunnel_ptr != nullptr)
                 tunnel_ptr->update_pacing_kbps(next);
@@ -81,7 +90,9 @@ namespace tethrlink::core
                 what = "JPEG 画质升到 " + std::to_string(next);
                 return true;
             }
-            const int next = std::min(start_kbps, cur_kbps * 108 / 100);
+            // 恢复步幅放缓到 +6%，并严格受最近失败点限制，稳定后不会反复冲顶。
+            const int cap = std::min(start_kbps, recover_ceiling_kbps);
+            const int next = std::min(cap, cur_kbps * 106 / 100);
             if (next <= cur_kbps || !proc_ptr->set_bitrate(next))
                 return false;
             cur_kbps = next;
@@ -298,15 +309,26 @@ namespace tethrlink::core
                 {
                     prev_waits = waits_now;
                     ++calm_streak;
-                    // 10 秒平稳才慢回升 8%：4 秒就 +12% 会在临界链路反复冲顶、周期性
-                    // 拥塞并触发关键帧，用户看到的就是一放大就卡。
-                    if (calm_streak >= 10
-                        && (is_jpeg ? cur_quality < start_quality : cur_kbps < start_kbps))
+                    // 15 秒平稳才慢回升 6%：缩短/加大会在临界链路形成
+                    //「恢复→抖动→降码率」极限环，每次降码率都会让画面短暂变模糊。
+                    if (calm_streak >= 15
+                        && (is_jpeg ? cur_quality < start_quality
+                                    : cur_kbps < std::min(start_kbps, recover_ceiling_kbps)))
                     {
                         calm_streak = 0;
                         std::string what;
                         if (recover(what))
                             log("链路恢复稳定 → " + what);
+                    }
+                    // 长时间（>=2 分钟）无抖动时才允许把恢复上限缓慢上探 3%，
+                    // 这样网络真的变好时码率还能升回去，但不会每 10 秒试探一次。
+                    ++ceiling_raise_streak;
+                    if (ceiling_raise_streak >= 120
+                        && recover_ceiling_kbps < start_kbps)
+                    {
+                        ceiling_raise_streak = 0;
+                        recover_ceiling_kbps =
+                            std::min(start_kbps, recover_ceiling_kbps * 103 / 100);
                     }
                 }
             }

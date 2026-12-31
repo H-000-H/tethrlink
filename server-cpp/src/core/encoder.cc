@@ -78,8 +78,11 @@ namespace tethrlink::enc
                 // VBV 取 1 帧预算（Sunshine NVENC 同款：bitrate/framerate），
                 // 而不是 0.5 秒。0.5s 缓冲下强制关键帧/场景切换可瞬间冲到 20~24Mbps，
                 // 在 Wi-Fi/跨网链路直接打爆队列并触发丢帧→再请求关键帧的恶性循环。
+                // 2 帧 VBV：给快速滚动/复杂帧一点跨帧借码空间，避免 1 帧预算下
+                // NVENC 在大动态帧瞬间压低 QP 导致「糊一下」；2 帧仍只有几十 KB，
+                // 不会像 0.5s 缓冲那样打爆 Wi-Fi 队列。
                 set(s, "vbv-buffer-size",
-                    std::to_string(std::max(1, cfg.bitrate_kbps / std::max(1, cfg.fps))));
+                    std::to_string(std::max(1, cfg.bitrate_kbps * 2 / std::max(1, cfg.fps))));
             }
             set(s, "rc-mode", rc_nick("nvh264enc", cfg.rate_control));
             if (cfg.rate_control == rc::kCqp)

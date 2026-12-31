@@ -186,8 +186,10 @@ namespace tethrlink::core
                     add("nonref-p", "true");
                     // VBV 取 1 帧预算（与 Sunshine NVENC 的 bitrate/framerate 一致），
                     // 避免关键帧/场景切换突发到 20~24Mbps 打满 Wi-Fi/跨网链路。
+                    // 2 帧 VBV：防止 1 帧预算下复杂帧 QP 骤降导致画面短暂变糊，
+                    // 同时仍保持很小的突发窗口，不打满 Wi-Fi/跨网链路。
                     add("vbv-buffer-size",
-                        std::to_string(std::max(1, kbps / std::max(1, fps))));
+                        std::to_string(std::max(1, kbps * 2 / std::max(1, fps))));
                 }
                 else
                 {
