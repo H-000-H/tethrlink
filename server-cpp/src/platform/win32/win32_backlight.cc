@@ -3,6 +3,7 @@
 #include "platform/win32/win32_backlight.hh"
 
 #include <algorithm>
+#include <vector>
 
 #ifndef WDA_EXCLUDEFROMCAPTURE
 #define WDA_EXCLUDEFROMCAPTURE 0x00000011
@@ -12,9 +13,11 @@ namespace tethrlink::win32
 {
     namespace
     {
-        constexpr UINT kMsgStopOverlay = WM_APP + 0x2A;
-        constexpr UINT_PTR kOverlayTimerId = 1;
+        constexpr UINT kMsgShowOverlay = WM_APP + 0x2A;
+        constexpr UINT kMsgHideOverlay = WM_APP + 0x2B;
+        constexpr UINT kMsgStopOverlay = WM_APP + 0x2C;
         constexpr wchar_t kOverlayClassName[] = L"TethrLinkPrivacyOverlay";
+        constexpr DWORD kDwmwaExcludedFromPeek = 12;
 
         /** 读取真实 Windows 版本号（GetVersionEx 受清单影响会撒谎，改走 ntdll 的 RtlGetVersion）。 */
         auto query_windows_build(ULONG &build) -> bool
@@ -44,14 +47,35 @@ namespace tethrlink::win32
             return info.major >= 10;
         }
 
-        /** 让叠层窗口重新覆盖整个虚拟桌面并保持最顶层。 */
+        /**
+ * 防止任务栏 “显示桌面 / Peek” 预览绕过隐私叠层暴露真实桌面内容
+ * （对应 RustDesk 等成熟实现的 DWMWA_EXCLUDED_FROM_PEEK）。
+ */
+        void set_excluded_from_peek(HWND hwnd) noexcept
+        {
+            using DwmSetWindowAttributeFn = HRESULT(WINAPI *)(HWND, DWORD, LPCVOID, DWORD);
+            static const DwmSetWindowAttributeFn fn = []() -> DwmSetWindowAttributeFn {
+                const HMODULE dwm = LoadLibraryW(L"dwmapi.dll");
+                if (dwm == nullptr)
+                    return nullptr;
+                return reinterpret_cast<DwmSetWindowAttributeFn>(
+                    reinterpret_cast<void *>(GetProcAddress(dwm, "DwmSetWindowAttribute")));
+            }();
+            if (fn != nullptr)
+            {
+                const BOOL exclude = TRUE;
+                (void)fn(hwnd, kDwmwaExcludedFromPeek, &exclude, sizeof(exclude));
+            }
+        }
+
+        /** 让叠层窗口重新覆盖整个虚拟桌面并保持最顶层（不改变显示/隐藏状态）。 */
         void position_privacy_overlay(HWND hwnd) noexcept
         {
             const int x = GetSystemMetrics(SM_XVIRTUALSCREEN);
             const int y = GetSystemMetrics(SM_YVIRTUALSCREEN);
             const int w = std::max(1, GetSystemMetrics(SM_CXVIRTUALSCREEN));
             const int h = std::max(1, GetSystemMetrics(SM_CYVIRTUALSCREEN));
-            SetWindowPos(hwnd, HWND_TOPMOST, x, y, w, h, SWP_NOACTIVATE | SWP_SHOWWINDOW);
+            SetWindowPos(hwnd, HWND_TOPMOST, x, y, w, h, SWP_NOACTIVATE | SWP_NOOWNERZORDER);
         }
 
         LRESULT CALLBACK overlay_wnd_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam)
@@ -75,17 +99,28 @@ namespace tethrlink::win32
                 EndPaint(hwnd, &ps);
                 return 0;
             }
-            case WM_TIMER:
-                if (wparam == kOverlayTimerId)
-                {
-                    // 定期重新置顶并覆盖全部显示器；显示配置变化后重新声明不参与采集。
-                    position_privacy_overlay(hwnd);
-                    (void)SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE);
-                }
-                return 0;
-            case WM_DISPLAYCHANGE:
+            case kMsgShowOverlay:
+                // 先摆好位置、声明不参与采集并同步绘制黑底，再显示窗口：
+                // 保证窗口出现的第一帧就是纯黑且已被排除出采集，避免“先闪一下桌面/透明”。
                 position_privacy_overlay(hwnd);
-                InvalidateRect(hwnd, nullptr, TRUE);
+                (void)SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE);
+                RedrawWindow(hwnd, nullptr, nullptr,
+                             RDW_INVALIDATE | RDW_UPDATENOW | RDW_ERASE);
+                ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+                SetWindowPos(hwnd, HWND_TOPMOST, 0, 0, 0, 0,
+                             SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW);
+                return 1;
+            case kMsgHideOverlay:
+                ShowWindow(hwnd, SW_HIDE);
+                return 1;
+            case WM_DISPLAYCHANGE:
+                // 显示配置变化时刷新尺寸并重新声明不参与采集（不在闲置时周期重设，
+                // 周期性 SetWindowDisplayAffinity / SetWindowPos 会造成远端采集短暂闪黑）。
+                position_privacy_overlay(hwnd);
+                (void)SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE);
+                set_excluded_from_peek(hwnd);
+                RedrawWindow(hwnd, nullptr, nullptr,
+                             RDW_INVALIDATE | RDW_UPDATENOW | RDW_ERASE);
                 return 0;
             case WM_SYSCOMMAND:
                 if ((wparam & 0xFFF0u) == SC_CLOSE)
@@ -126,6 +161,14 @@ namespace tethrlink::win32
             return TRUE;
         }
     }  // namespace
+
+    Win32Backlight::Win32Backlight()
+    {
+        std::lock_guard<std::mutex> lock(mu_);
+        // 预创建隐藏叠层窗口：首次开启隐私屏时直接显示已绘制的纯黑窗口，
+        // 避免现场创建线程/窗口造成桌面短暂可见或闪屏。
+        (void)ensure_overlay_thread_locked();
+    }
 
     Win32Backlight::~Win32Backlight()
     {
@@ -173,8 +216,9 @@ namespace tethrlink::win32
         using_overlay_ = false;
         active_ = false;
 
-        // 首选：全屏置顶黑色叠层 + WDA_EXCLUDEFROMCAPTURE（本地变黑、远端画面不受影响）。
-        if (start_overlay_locked())
+        // 首选：复用预创建的隐藏全屏置顶黑色叠层 + WDA_EXCLUDEFROMCAPTURE
+        // （本地变黑、远端画面不受影响，显隐切换即时无闪烁）。
+        if (show_overlay_locked())
         {
             using_overlay_ = true;
             active_ = true;
@@ -187,19 +231,24 @@ namespace tethrlink::win32
 
     void Win32Backlight::disable_locked() noexcept
     {
-        if (using_overlay_ || overlay_thread_.joinable())
-            stop_overlay_locked();
+        hide_overlay_locked();
         using_overlay_ = false;
         restore_gamma_locked();
         active_ = false;
     }
 
-    auto Win32Backlight::start_overlay_locked() -> bool
+    auto Win32Backlight::ensure_overlay_thread_locked() -> bool
     {
-        if (overlay_thread_.joinable())
-            return overlay_ok_.load(std::memory_order_acquire);
         if (!overlay_supported())
             return false;
+        const HWND existing = overlay_hwnd_.load(std::memory_order_acquire);
+        if (overlay_thread_.joinable() && overlay_ok_.load(std::memory_order_acquire)
+            && existing != nullptr && IsWindow(existing) != FALSE)
+        {
+            return true;
+        }
+        if (overlay_thread_.joinable())
+            stop_overlay_thread_locked();
 
         if (overlay_ready_ == nullptr)
         {
@@ -224,21 +273,54 @@ namespace tethrlink::win32
         if (!overlay_ok_.load(std::memory_order_acquire)
             || overlay_hwnd_.load(std::memory_order_acquire) == nullptr)
         {
-            stop_overlay_locked();
+            stop_overlay_thread_locked();
             return false;
         }
         return true;
     }
 
-    void Win32Backlight::stop_overlay_locked() noexcept
+    auto Win32Backlight::show_overlay_locked() -> bool
+    {
+        for (int attempt = 0; attempt < 2; ++attempt)
+        {
+            if (!ensure_overlay_thread_locked())
+                return false;
+            const HWND hwnd = overlay_hwnd_.load(std::memory_order_acquire);
+            if (hwnd == nullptr)
+                return false;
+            DWORD_PTR result = 0;
+            const LRESULT sent = SendMessageTimeoutW(hwnd, kMsgShowOverlay, 0, 0,
+                                                     SMTO_ABORTIFHUNG, 1000, &result);
+            if (sent != 0 && result != 0)
+                return true;
+            // 窗口句柄失活（桌面切换等）：重建一次再尝试显示。
+            stop_overlay_thread_locked();
+        }
+        return false;
+    }
+
+    void Win32Backlight::hide_overlay_locked() noexcept
+    {
+        // 只隐藏不销毁：保留窗口与线程，下一次开启隐私屏无需重新创建，显隐零延迟。
+        const HWND hwnd = overlay_hwnd_.load(std::memory_order_acquire);
+        if (hwnd == nullptr)
+            return;
+        DWORD_PTR result = 0;
+        (void)SendMessageTimeoutW(hwnd, kMsgHideOverlay, 0, 0, SMTO_ABORTIFHUNG, 1000, &result);
+    }
+
+    void Win32Backlight::stop_overlay_thread_locked() noexcept
     {
         const HWND hwnd = overlay_hwnd_.load(std::memory_order_acquire);
         if (overlay_thread_.joinable())
         {
             if (hwnd != nullptr)
-                (void)PostMessageW(hwnd, kMsgStopOverlay, 0, 0);
+                (void)SendMessageTimeoutW(hwnd, kMsgStopOverlay, 0, 0, SMTO_ABORTIFHUNG, 1000,
+                                          nullptr);
             if (overlay_thread_.get_id() != std::this_thread::get_id())
                 overlay_thread_.join();
+            else
+                overlay_thread_.detach();
         }
         overlay_hwnd_.store(nullptr, std::memory_order_release);
         overlay_ok_.store(false, std::memory_order_release);
@@ -268,6 +350,7 @@ namespace tethrlink::win32
         const int h = std::max(1, GetSystemMetrics(SM_CYVIRTUALSCREEN));
 
         // 分层 + 透明样式：不抢焦点、不进 Alt+Tab、不拦截鼠标/触摸命中测试。
+        // 创建后保持隐藏，只在开启隐私屏时显示，保证切换瞬时且第一帧即纯黑。
         const DWORD ex_style = WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE
                              | WS_EX_TRANSPARENT | WS_EX_LAYERED;
         HWND hwnd = CreateWindowExW(ex_style, kOverlayClassName, L"TethrLink Privacy",
@@ -279,9 +362,10 @@ namespace tethrlink::win32
             // 失败时绝不能让黑窗显示出来，否则远端采集也会变成黑屏，直接销毁走回退。
             if (SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE) != FALSE)
             {
-                position_privacy_overlay(hwnd);
-                ShowWindow(hwnd, SW_SHOWNOACTIVATE);
-                SetTimer(hwnd, kOverlayTimerId, 1000, nullptr);
+                set_excluded_from_peek(hwnd);
+                // 预绘制黑底，避免首次显示出现白/透明帧。
+                RedrawWindow(hwnd, nullptr, nullptr,
+                             RDW_INVALIDATE | RDW_UPDATENOW | RDW_ERASE);
             }
             else
             {
@@ -350,7 +434,11 @@ namespace tethrlink::win32
     void Win32Backlight::restore() noexcept
     {
         std::lock_guard<std::mutex> lock(mu_);
-        disable_locked();
+        hide_overlay_locked();
+        stop_overlay_thread_locked();
+        using_overlay_ = false;
+        restore_gamma_locked();
+        active_ = false;
     }
 
 }  // namespace tethrlink::win32

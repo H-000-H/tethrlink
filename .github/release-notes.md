@@ -14,11 +14,11 @@
   - Fixed "privacy mode can be turned on but never off": the server now pushes the privacy state back to the client (`subtype=2` control frame) whenever it changes, so the tablet button reflects the real state instead of staying stuck on "on" and re-sending `true`.
   - Qt/Linux desktop privacy switch now actually reaches the backend (`ServerBackend::set_privacy`) instead of only editing a local config copy; UI state is read from the core's real state.
   - With no active session, toggling privacy only records the intent and shows the hint "takes effect after client connects" without blacking out the host display (so you are never locked out); on service stop the display is restored and intent cleared.
-  - Windows hosts now support privacy mode: a topmost full-screen black overlay window marked with `SetWindowDisplayAffinity(WDA_EXCLUDEFROMCAPTURE)` blacks out the physical displays while staying excluded from DXGI Desktop Duplication capture (and click-through for remote input), so the remote picture is unaffected and stays controllable; on systems without exclude-from-capture support it falls back to gamma-ramp blackout, and the overlay/gamma is restored on exit / session end. Added `InputType::Privacy` handling, status frame push, real `privacy` config/state reporting, and Qt control-channel plumbing.
+  - Windows hosts now support privacy mode: a topmost full-screen black overlay window marked with `SetWindowDisplayAffinity(WDA_EXCLUDEFROMCAPTURE)` blacks out the physical displays while staying excluded from DXGI Desktop Duplication capture (and click-through for remote input), so the remote picture is unaffected and stays controllable; the overlay is pre-created hidden, pre-painted, and reused across toggles (no create/destroy latency, no periodic affinity/position re-apply that caused brief flashes), also excluded from taskbar Peek (`DWMWA_EXCLUDED_FROM_PEEK`); on systems without exclude-from-capture support it falls back to gamma-ramp blackout, and the overlay/gamma is restored on exit / session end. Added `InputType::Privacy` handling, status frame push, real `privacy` config/state reporting, and Qt control-channel plumbing.
 - **Windows client fixes**
   - The NSIS installer now creates Desktop and Start Menu shortcuts (`TethrLink.lnk`) pointing to `tethrlink-server.exe`.
   - Remote mouse cursor is visible again: capture now reads `PointerPosition` / `GetFramePointerShape` and composites the cursor into the desktop frame (GPU shader blending, CPU fallback overlay), including mouse-only updates with cached clean desktop.
-  - Fixed touch injection dying after a while: touch frames are now diffs between desired contact state and kernel state, with `ERROR_TIMEOUT` retry, forced release / re-init on state desync, and stall/new-touch recovery for the custom-title-bar drag pseudo-mouse so later touches are never swallowed.
+  - Fixed touch injection dying after a while: per Windows touch-injection rules, UP frames now reuse the exact last injected coordinates (a mismatched UP returns error 87 and cancels all active contacts), a keep-alive loop re-sends same-position UPDATE frames every ~80 ms so press-and-hold contacts are not cancelled by the system, `ERROR_NOT_READY` / `ERROR_TIMEOUT` are retried, recovery after desync preserves still-held contacts and re-DOWNs them, and fast down+up taps within one batch are replayed as DOWN→UP; plus stall/new-touch recovery for the custom-title-bar drag pseudo-mouse so later touches are never swallowed.
 - **Keep host awake while streaming (fixes tablet unable to wake host into login screen)**
   - Linux: while a streaming session is active, the server holds systemd-logind sleep/idle inhibitors and a GNOME SessionManager suspend+idle inhibitor (auto-released on disconnect). The host no longer auto-suspends or blanks/locks itself mid-session, so tablet input keeps working and can unlock the login screen.
   - Windows: session threads use `SetThreadExecutionState(ES_CONTINUOUS | ES_SYSTEM_REQUIRED | ES_DISPLAY_REQUIRED)` to block sleep and display-off during streaming, restoring the default state on disconnect.
@@ -28,6 +28,9 @@
   - Fixed IME composition/deletion glitches, adaptive FPS downgrade expiry, and P2P STUN exit-target negotiation (server-driven).
 - **Linux capture performance**
   - Fixed GPU colour-conversion path causing stutter/judder when moving any application window.
+  - Video capture now defaults to the PipeWire zero-copy (DMA-BUF) path (`always-copy=false`); set `TETHRLINK_ZERO_COPY=0` to force copy mode. If downstream negotiation rejects DMA-BUF, it automatically falls back to copy mode instead of failing to start.
+- **Connecting while the GNOME session is locked**
+  - Root cause: while locked, GNOME Shell inhibits remote access, so Mutter/portal rejects new ScreenCast / RemoteDesktop sessions with `Session creation inhibited`. TethrLink now bundles the mature "Allow Locked Remote Desktop" GNOME Shell extension approach and idempotently installs + enables it on startup (and on such attach failures), appending an actionable hint to the error. The lock screen itself persists and unlocking still requires the system password; the first install requires signing out/in once so GNOME Shell loads the extension.
 
 ### Highlights
 
@@ -82,11 +85,11 @@ External dependencies: GStreamer / PipeWire, libei, OpenSSL 3, libxcb + xcb-xfix
   - 修复「隐私模式只能开不能关」：服务端在隐私状态变化时会把状态通过控制帧（`subtype=2`）回推给平板，按钮不再停留在「开」而一直重复发送 `true`。
   - 修复 Qt/Linux 桌面端隐私开关无效：现在会真正通知后端（`ServerBackend::set_privacy`），不再只改控制层本地配置副本；界面状态改为读取核心真实状态。
   - 无会话时切换隐私只记录意图并提示「客户端连接后生效」，不会立刻关黑主机屏幕把人锁在外面；停服务时恢复亮度并清空隐私意图。
-  - Windows 主机新增隐私模式：使用带 `SetWindowDisplayAffinity(WDA_EXCLUDEFROMCAPTURE)` 的置顶全屏黑色叠层窗口遮挡物理屏幕，该窗口不参与 DXGI Desktop Duplication 采集且点击穿透（远端画面与操控均不受影响）；不支持 exclude-from-capture 的系统回退到 gamma ramp 拉黑，退出/会话结束会恢复。同时接入 `InputType::Privacy`、状态控制帧下发、真实 `privacy` 配置/状态上报与 Qt 控制通道。
+  - Windows 主机新增隐私模式：使用带 `SetWindowDisplayAffinity(WDA_EXCLUDEFROMCAPTURE)` 的置顶全屏黑色叠层窗口遮挡物理屏幕，该窗口不参与 DXGI Desktop Duplication 采集且点击穿透（远端画面与操控均不受影响）；叠层窗口预创建并保持隐藏复用、显示前同步预绘制纯黑底，去掉每秒重设 affinity/位置的定时器（避免远端采集周期性短暂闪黑），并设置 `DWMWA_EXCLUDED_FROM_PEEK` 防止任务栏 Peek 预览绕过；不支持 exclude-from-capture 的系统回退到 gamma ramp 拉黑，退出/会话结束会恢复。同时接入 `InputType::Privacy`、状态控制帧下发、真实 `privacy` 配置/状态上报与 Qt 控制通道。
 - **Windows 客户端修复**
   - NSIS 安装包现在会创建桌面与开始菜单快捷方式（`TethrLink.lnk`），指向 `tethrlink-server.exe`。
   - 修复远端看不见鼠标：采集端读取 `PointerPosition` / `GetFramePointerShape` 并把光标合成进桌面帧（GPU Shader 混合，CPU 回退路径叠加），纯鼠标移动帧复用干净桌面重绘。
-  - 修复触控一段时间后失效：触摸注入改为期望状态与内核状态对账，`ERROR_TIMEOUT` 重试、状态失步时强制释放并重新初始化；自绘顶栏拖拽伪鼠标增加超时与新按下兜底，避免吞掉后续触摸。
+  - 修复触控一段时间后失效：按 Windows 触摸注入规范，UP 帧坐标固定复用上一帧成功注入的坐标（抬起点坐标不一致会返回 87 并取消全部活动触点），增加约 80ms 的同坐标 UPDATE 保活线程防止按住不动时被系统取消注入，重试 `ERROR_NOT_READY` / `ERROR_TIMEOUT`，状态失步复位时保留仍按住的多点触点并自动重新 DOWN，同一批输入内快速按下+抬起会补发 DOWN→UP；自绘顶栏拖拽伪鼠标增加超时与新按下兜底，避免吞掉后续触摸。
 - **投屏期间阻止主机休眠/息屏（修复休眠后平板无法唤醒进登录界面）**
   - Linux：投屏会话期间同时持有 systemd-logind（sleep/idle）与 GNOME SessionManager（挂起+空闲）抑制器，断开自动释放；主机不再在投屏中途自动休眠或息屏锁屏，平板输入可持续工作并解锁登录界面。
   - Windows：会话线程使用 `SetThreadExecutionState(ES_CONTINUOUS | ES_SYSTEM_REQUIRED | ES_DISPLAY_REQUIRED)` 阻止休眠与息屏，断开恢复默认。
@@ -96,6 +99,9 @@ External dependencies: GStreamer / PipeWire, libei, OpenSSL 3, libxcb + xcb-xfix
   - 修复输入法组字/删除异常、自适应降帧过期问题，P2P STUN 出口目标改为服务端下发。
 - **Linux 采集性能**
   - 修复 GPU 转色路径导致的移动任意应用窗口时窗口卡顿/掉帧问题。
+  - 视频采集默认走 PipeWire 零拷贝（DMA-BUF）路线（`always-copy=false`），可用 `TETHRLINK_ZERO_COPY=0` 强制关闭；若下游协商不支持 DMA-BUF 会自动回退到拷贝模式，避免默认零拷贝导致管线启动失败。
+- **GNOME 锁屏后仍可连接**
+  - 根因：锁屏时 GNOME Shell 会 inhibit 远程访问，Mutter/门户拒绝创建 ScreenCast / RemoteDesktop 会话并报错 `Session creation inhibited`。现内置成熟开源方案 “Allow Locked Remote Desktop” GNOME Shell 扩展并在启动时（以及此类连接失败时）幂等安装并启用，同时在失败原因里给出可操作提示。锁屏仍保留、解锁仍需系统密码；首次安装需重新登录桌面会话一次让 GNOME Shell 加载扩展。
 
 ### 主要特性
 

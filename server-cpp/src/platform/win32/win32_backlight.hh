@@ -38,7 +38,7 @@ namespace tethrlink::win32
     class Win32Backlight
     {
     public:
-        Win32Backlight() = default;
+        Win32Backlight();
         ~Win32Backlight();
 
         Win32Backlight(const Win32Backlight &) = delete;
@@ -63,8 +63,10 @@ namespace tethrlink::win32
         void disable_locked() noexcept;
 
         [[nodiscard]] static auto overlay_supported() -> bool;
-        [[nodiscard]] auto start_overlay_locked() -> bool;
-        void stop_overlay_locked() noexcept;
+        [[nodiscard]] auto ensure_overlay_thread_locked() -> bool;
+        [[nodiscard]] auto show_overlay_locked() -> bool;
+        void hide_overlay_locked() noexcept;
+        void stop_overlay_thread_locked() noexcept;
         void overlay_thread_main();
 
         [[nodiscard]] auto enable_gamma_locked() -> bool;

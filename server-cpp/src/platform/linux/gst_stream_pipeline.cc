@@ -118,7 +118,8 @@ namespace tethrlink::stream
             bool mirror = false;
             bool compositor = true;
             bool cpu_compositor = false;
-            bool zero_copy = false;
+            // 默认走 PipeWire 零拷贝（DMA-BUF）路线；协商失败时 start() 会自动回退到拷贝模式。
+            bool zero_copy = true;
             std::string encoder;
             std::string pixfmt = "nv12";
             std::uint8_t notice_mask = 0;
@@ -1997,63 +1998,78 @@ namespace tethrlink::stream
         if (spec.node_id <= 0 || spec.width <= 0 || spec.height <= 0 || spec.fps <= 0)
             return pse::err(io_error("StreamSpec 视频参数无效（node_id/width/height/fps）"));
 
-        int tcp_dup = -1;
-        if (spec.udp_tunnel == nullptr)
-        {
-            tcp_dup = ::dup(spec.socket_fd);
-            if (tcp_dup < 0)
-                return pse::err(
-                    io_error("dup(socket_fd) 失败：" + std::string(std::strerror(errno))));
-            (void)::fcntl(tcp_dup, F_SETFD, FD_CLOEXEC);
-        }
+        // 默认零拷贝（always-copy=false）；显式 TETHRLINK_ZERO_COPY=0 可关闭，
+        // 显式 =1 时锁定零拷贝且不做拷贝回退。
+        const char *zc_env = std::getenv("TETHRLINK_ZERO_COPY");
+        bool zero_copy = !(zc_env != nullptr && std::strcmp(zc_env, "0") == 0);
+        const bool allow_copy_fallback = !(zc_env != nullptr && std::strcmp(zc_env, "1") == 0);
 
-        PipelineOptions opt{};
-        opt.node_id = spec.node_id;
-        opt.width = spec.width;
-        opt.height = spec.height;
-        opt.fps = spec.fps;
-        opt.mirror = spec.mirror;
-        opt.encoder = spec.encoder_fragment;
-        opt.pixfmt = spec.pixel_format.empty() ? "nv12" : spec.pixel_format;
-        opt.notice_mask = spec.notice_mask;
-
-        if (const char *comp = std::getenv("TETHRLINK_COMPOSITOR");
-            comp != nullptr && std::strcmp(comp, "0") == 0)
+        for (int attempt = 0; attempt < 2; ++attempt)
         {
-            opt.compositor = false;
-        }
-        if (const char *cpu_comp = std::getenv("TETHRLINK_CPU_COMPOSITOR");
-            cpu_comp != nullptr && std::strcmp(cpu_comp, "1") == 0)
-        {
-            opt.cpu_compositor = true;
-        }
-        if (const char *zc = std::getenv("TETHRLINK_ZERO_COPY");
-            zc != nullptr && std::strcmp(zc, "1") == 0)
-        {
-            opt.zero_copy = true;
-        }
-
-        auto impl = std::make_shared<Impl>(std::move(opt), spec.keys, spec.udp_tunnel, tcp_dup);
-        const bool has_tunnel = (spec.udp_tunnel != nullptr);
-        {
-            std::lock_guard<std::mutex> lock(impl->runner_mu);
-            impl->runner_thread =
-                std::thread([p = impl, has_tunnel] { p->run_pipeline(has_tunnel); });
-        }
-
-        {
-            std::unique_lock<std::mutex> lock(impl->init_mu);
-            impl->init_cv.wait(lock, [&impl] { return impl->init_done; });
-            if (!impl->init_error.empty())
+            int tcp_dup = -1;
+            if (spec.udp_tunnel == nullptr)
             {
-                const std::string err = impl->init_error;
-                lock.unlock();
-                impl->stop();
-                return pse::err(io_error(err));
+                tcp_dup = ::dup(spec.socket_fd);
+                if (tcp_dup < 0)
+                    return pse::err(
+                        io_error("dup(socket_fd) 失败：" + std::string(std::strerror(errno))));
+                (void)::fcntl(tcp_dup, F_SETFD, FD_CLOEXEC);
             }
-        }
 
-        return pse::ok(std::unique_ptr<GstStreamPipeline>(new GstStreamPipeline(std::move(impl))));
+            PipelineOptions opt{};
+            opt.node_id = spec.node_id;
+            opt.width = spec.width;
+            opt.height = spec.height;
+            opt.fps = spec.fps;
+            opt.mirror = spec.mirror;
+            opt.encoder = spec.encoder_fragment;
+            opt.pixfmt = spec.pixel_format.empty() ? "nv12" : spec.pixel_format;
+            opt.notice_mask = spec.notice_mask;
+            opt.zero_copy = zero_copy;
+
+            if (const char *comp = std::getenv("TETHRLINK_COMPOSITOR");
+                comp != nullptr && std::strcmp(comp, "0") == 0)
+            {
+                opt.compositor = false;
+            }
+            if (const char *cpu_comp = std::getenv("TETHRLINK_CPU_COMPOSITOR");
+                cpu_comp != nullptr && std::strcmp(cpu_comp, "1") == 0)
+            {
+                opt.cpu_compositor = true;
+            }
+
+            auto impl = std::make_shared<Impl>(std::move(opt), spec.keys, spec.udp_tunnel, tcp_dup);
+            const bool has_tunnel = (spec.udp_tunnel != nullptr);
+            {
+                std::lock_guard<std::mutex> lock(impl->runner_mu);
+                impl->runner_thread =
+                    std::thread([p = impl, has_tunnel] { p->run_pipeline(has_tunnel); });
+            }
+
+            std::string init_err;
+            {
+                std::unique_lock<std::mutex> lock(impl->init_mu);
+                impl->init_cv.wait(lock, [&impl] { return impl->init_done; });
+                init_err = impl->init_error;
+            }
+            if (init_err.empty())
+            {
+                return pse::ok(
+                    std::unique_ptr<GstStreamPipeline>(new GstStreamPipeline(std::move(impl))));
+            }
+
+            impl->stop();
+            impl.reset();
+            if (zero_copy && allow_copy_fallback)
+            {
+                // 下游（例如 CPU compositor / videoconvert）不接受 DMA-BUF 时协商会失败：
+                // 自动退回 always-copy=true，保证默认零拷贝不会让整条管线起不来。
+                zero_copy = false;
+                continue;
+            }
+            return pse::err(io_error(init_err));
+        }
+        return pse::err(io_error("视频管线启动失败"));
     }
 
     void GstStreamPipeline::stop() noexcept

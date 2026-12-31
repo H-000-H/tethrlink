@@ -8,10 +8,12 @@
 #include <windows.h>
 
 #include <array>
+#include <atomic>
 #include <cstdint>
 #include <mutex>
 #include <set>
 #include <string_view>
+#include <thread>
 
 #include "platform/host_platform.hh"
 #include "platform/win32/win32_capture.hh"
@@ -67,8 +69,12 @@ namespace tethrlink::win32
 
         void to_monitor_pixels(float nx, float ny, LONG &px, LONG &py) const noexcept;
         void to_virtual_desktop_abs(float nx, float ny, LONG &abs_x, LONG &abs_y) const noexcept;
+        auto inject_touch_frame_retry(const POINTER_TOUCH_INFO *frame, UINT32 count,
+                                      DWORD &last_err) noexcept -> bool;
         void commit_touch_frame_locked() noexcept;
+        void handle_touch_failure_locked(DWORD err) noexcept;
         void reset_touch_injection_locked() noexcept;
+        void touch_keepalive_loop() noexcept;
         void release_all_touches_locked() noexcept;
         void release_all_buttons_locked() noexcept;
         void send_scancode(std::uint16_t sc, bool extended, bool pressed) noexcept;
@@ -96,7 +102,17 @@ namespace tethrlink::win32
         // 内核中实际处于按下状态的触点（只有 InjectTouchInput 成功才更新），
         // 用于与 contacts_ 期望状态对账，避免注入失败后状态失步导致触控永久失效。
         std::array<bool, kMaxTouchSlots> kernel_active_{};
+        // 内核侧最后一次成功注入的坐标：Windows 要求 UP 帧的 ptPixelLocation
+        // 必须与上一帧 UPDATE/DOWN 完全一致，否则 InjectTouchInput 返回
+        // ERROR_INVALID_PARAMETER 并取消全部活动触点（表现为多点触控突然全灭）。
+        std::array<LONG, kMaxTouchSlots> kernel_x_{};
+        std::array<LONG, kMaxTouchSlots> kernel_y_{};
+        // 同一批输入里 DOWN + UP 都到达（快速点击 / 抬起丢包合并）时补发一次完整点击。
+        std::array<bool, kMaxTouchSlots> tap_pending_{};
         int touch_consecutive_fail_ = 0;
+        ULONGLONG last_touch_inject_ms_ = 0;
+        std::thread touch_keepalive_;
+        std::atomic<bool> touch_keepalive_stop_{false};
         std::uint8_t held_buttons_mask_ = 0;  // 5 键位图替代 std::set<uint8_t>（零红黑树节点分配）
         std::set<std::uint16_t> held_keys_;   // 高字节 bit0 = extended，低字节 = scancode
 

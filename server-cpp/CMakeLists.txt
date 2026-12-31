@@ -283,6 +283,7 @@ else()
         src/platform/linux/rd/rd_touch_keyboard.cc
         src/platform/linux/click_feedback.cc
         src/platform/linux/sleep_inhibitor.cc
+        src/platform/linux/gnome_lock_screen.cc
     )
     set(TETHRLINK_PLATFORM_LIBS PkgConfig::GIO PkgConfig::GST PkgConfig::OPENSSL PkgConfig::LIBEI PkgConfig::XCB PkgConfig::CAIRO pthread)
 endif()

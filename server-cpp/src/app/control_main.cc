@@ -11,6 +11,10 @@
 #include "core/config.hh"
 #include "core/settings.hh"
 
+#ifndef _WIN32
+#include "platform/linux/gnome_lock_screen.hh"
+#endif
+
 namespace tethrlink::app
 {
     namespace
@@ -81,6 +85,19 @@ namespace tethrlink::app
                 notice += "；";
             notice += "设置里的帧率不在可选挡位内，已回退到默认值";
         }
+#ifndef _WIN32
+        // GNOME Wayland 锁屏时 Mutter 会禁止创建 ScreenCast/RemoteDesktop 会话
+        // （Session creation inhibited）。启动即幂等安装并启用锁屏远程访问扩展，
+        // 避免用户锁屏后才发现连不上。
+        const auto lock_ext = platform::ensure_gnome_locked_remote_desktop();
+        if (lock_ext.gnome_desktop && (lock_ext.installed || lock_ext.new_enabled || !lock_ext.loaded
+                                       || lock_ext.user_extensions_disabled))
+        {
+            if (!notice.empty())
+                notice += "；";
+            notice += lock_ext.detail;
+        }
+#endif
         ctl.set_deferred_notice(std::move(notice));
 
         const int rc = ctl.run();

@@ -16,6 +16,10 @@
 #include "proto/input_protocol.hh"
 #include "proto/protocol_ext.hh"
 
+#ifndef _WIN32
+#include "platform/linux/gnome_lock_screen.hh"
+#endif
+
 namespace tethrlink::bridge
 {
 
@@ -252,6 +256,16 @@ namespace tethrlink::bridge
             }
             out.kind = AttachOutcome::Kind::Failed;
             out.reason = display.error().message;
+#ifndef _WIN32
+            if (out.reason.find("Session creation inhibited") != std::string::npos)
+            {
+                // 锁屏时 GNOME Shell 会 inhibit 远程访问会话。此时再确保一次内置的
+                // Allow Locked Remote Desktop 扩展已安装/启用，并把可操作提示带回界面。
+                const auto lock_ext = platform::ensure_gnome_locked_remote_desktop();
+                log(2, "锁屏远程访问：" + lock_ext.detail);
+                out.reason += "（" + lock_ext.detail + "）";
+            }
+#endif
             // 放锁 —— 失败不该让下一次连接收到 BUSY。
             lock_guard.armed = false;
             session_locked_.store(false);
