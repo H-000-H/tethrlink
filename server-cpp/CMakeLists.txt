@@ -446,6 +446,12 @@ target_link_libraries(geometry_test PRIVATE tlcore)
 target_compile_options(geometry_test PRIVATE -Wall -Wextra -Wpedantic)
 add_test(NAME geometry_test COMMAND geometry_test)
 
+# 标准库串行工作队列：FIFO/异常隔离/flush
+add_executable(serial_worker_test tests/serial_worker_test.cc)
+target_link_libraries(serial_worker_test PRIVATE tlcore)
+target_compile_options(serial_worker_test PRIVATE -Wall -Wextra -Wpedantic)
+add_test(NAME serial_worker_test COMMAND serial_worker_test)
+
 # ── 手工验证工具 ────────────────────────────────────────────────────────────
 # 不进 ctest：它需要活的 GNOME/Wayland 会话和已构建的 desktop-bridge。
 # 在无头环境上它必然失败，而"必然失败的测试"最终只会被加进 skip 列表。

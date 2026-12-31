@@ -19,6 +19,7 @@ extern char **environ;
 #include "app/stream_process.hh"
 #include "core/capture_encoder.hh"
 #include "core/constants.hh"
+#include "core/serial_worker.hh"
 #include "core/display_detect.hh"
 #include "core/encoder.hh"
 #include "core/encoder_probe.hh"
@@ -46,6 +47,8 @@ namespace tethrlink::core
         crypto::SessionKeys keys{};
         auto bridge_owner = std::unique_ptr<bridge::DesktopBridge>();
         platform::SleepInhibitor sleep_inhibitor;
+        // 会话级标准库串行工作队列：把声音路由/隐私屏/电源等阻塞副作用从输入线程挪走。
+        SerialWorker control_exec("tl-session-control");
 
         struct Guard
         {
@@ -57,10 +60,9 @@ namespace tethrlink::core
             std::atomic<bool> *stats_stop;
             std::thread *stats_thread;
             std::unique_ptr<net::RudpTunnel> *tunnel_slot;
+            SerialWorker *control_exec;
             ~Guard()
             {
-                self.audio_router_.restore();
-                self.refresh_boost_.boost_off();
                 // 先注销 UDP 带内输入回调（阻塞等在途注入返回），再拆除桌面桥，防止悬空引用。
                 if (tunnel_slot != nullptr && *tunnel_slot)
                     (*tunnel_slot)->set_on_input({});
@@ -69,6 +71,11 @@ namespace tethrlink::core
                     (*bridge_slot)->shutdown();
                     bridge_slot->reset();
                 }
+                // 输入线程已停，排空控制协程后再恢复音频/退出，避免任务访问已析构对象。
+                if (control_exec != nullptr)
+                    control_exec->flush();
+                self.audio_router_.restore();
+                self.refresh_boost_.boost_off();
                 {
                     std::lock_guard<std::mutex> lock(self.live_stream_mutex_);
                     self.live_stream_ = nullptr;
@@ -103,7 +110,7 @@ namespace tethrlink::core
         std::thread stats_thread;
         std::unique_ptr<net::RudpTunnel> udp_tunnel;
         Guard guard{*this,         conn_fd,     got_lock,      &procs,
-                    &bridge_owner, &stats_stop, &stats_thread, &udp_tunnel};
+                    &bridge_owner, &stats_stop, &stats_thread, &udp_tunnel, &control_exec};
 
         detail::set_socket_timeouts(conn_fd, detail::kHandshakeTimeout);
 
@@ -376,37 +383,45 @@ namespace tethrlink::core
         }
         bspec.setup_timeout_ms = 10000;
 
-        bspec.on_audio_route = [this](int mode) {
-            const bool ok = audio_router_.apply(mode);
-            std::string msg =
-                "声音路由切换："
-                + std::string(mode == kAudioRoutePhoneOnly ? "只有手机有声" : "电脑和手机都有声");
-            if (!ok)
-                msg += "（失败：" + audio_router_.last_error() + "）";
-            else if (mode == kAudioRoutePhoneOnly)
-                msg += "（已切到虚拟声卡，电脑静音、采集不受影响）";
-            else
-                msg += "（物理声卡恢复输出）";
-            log(msg);
-            invalidate_audio_capture();
+        // 控制类回调全部投递到串行后台队列：输入线程只做 post 入队，不阻塞，
+        // 工作线程按 FIFO 依次执行，保证隐私/音效/电源操作顺序不被打乱。
+        bspec.on_audio_route = [this, &control_exec](int mode) {
+            control_exec.post([this, mode] {
+                const bool ok = audio_router_.apply(mode);
+                std::string msg =
+                    "声音路由切换："
+                    + std::string(mode == kAudioRoutePhoneOnly ? "只有手机有声" : "电脑和手机都有声");
+                if (!ok)
+                    msg += "（失败：" + audio_router_.last_error() + "）";
+                else if (mode == kAudioRoutePhoneOnly)
+                    msg += "（已切到虚拟声卡，电脑静音、采集不受影响）";
+                else
+                    msg += "（物理声卡恢复输出）";
+                log(msg);
+                invalidate_audio_capture();
+            });
         };
 
-        bspec.on_privacy = [this](bool on) { (void)apply_privacy(on); };
+        bspec.on_privacy = [this, &control_exec](bool on) {
+            control_exec.post([this, on] { (void)apply_privacy(on); });
+        };
 
-        bspec.on_power = [this](int action) {
-            const char *verb = action == 1 ? "reboot" : "poweroff";
-            log(std::string("收到客户端电源指令：") + verb);
-            posix_spawn_file_actions_t acts;
-            posix_spawn_file_actions_init(&acts);
-            posix_spawn_file_actions_addopen(&acts, STDIN_FILENO, "/dev/null", O_RDONLY, 0);
-            posix_spawn_file_actions_addopen(&acts, STDOUT_FILENO, "/dev/null", O_WRONLY, 0);
-            posix_spawn_file_actions_addopen(&acts, STDERR_FILENO, "/dev/null", O_WRONLY, 0);
-            char *argv[] = {const_cast<char *>("systemctl"), const_cast<char *>(verb), nullptr};
-            pid_t pid = -1;
-            const int rc = ::posix_spawnp(&pid, "systemctl", &acts, nullptr, argv, environ);
-            posix_spawn_file_actions_destroy(&acts);
-            if (rc != 0)
-                log(std::string("电源指令执行失败（posix_spawn: ") + std::strerror(rc) + "）");
+        bspec.on_power = [this, &control_exec](int action) {
+            control_exec.post([this, action] {
+                const char *verb = action == 1 ? "reboot" : "poweroff";
+                log(std::string("收到客户端电源指令：") + verb);
+                posix_spawn_file_actions_t acts;
+                posix_spawn_file_actions_init(&acts);
+                posix_spawn_file_actions_addopen(&acts, STDIN_FILENO, "/dev/null", O_RDONLY, 0);
+                posix_spawn_file_actions_addopen(&acts, STDOUT_FILENO, "/dev/null", O_WRONLY, 0);
+                posix_spawn_file_actions_addopen(&acts, STDERR_FILENO, "/dev/null", O_WRONLY, 0);
+                char *argv[] = {const_cast<char *>("systemctl"), const_cast<char *>(verb), nullptr};
+                pid_t pid = -1;
+                const int rc = ::posix_spawnp(&pid, "systemctl", &acts, nullptr, argv, environ);
+                posix_spawn_file_actions_destroy(&acts);
+                if (rc != 0)
+                    log(std::string("电源指令执行失败（posix_spawn: ") + std::strerror(rc) + "）");
+            });
         };
 
         bspec.on_request_keyframe = [trigger_keyframe] { trigger_keyframe(true); };
@@ -682,6 +697,8 @@ namespace tethrlink::core
             bridge_owner->shutdown();
             bridge_owner.reset();
         }
+        // 输入读取线程已退出，等所有已投递的后台控制任务跑完，再恢复音频/隐私状态。
+        control_exec.flush();
         {
             std::lock_guard<std::mutex> lock(live_stream_mutex_);
             live_stream_ = nullptr;
