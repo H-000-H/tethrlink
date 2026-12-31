@@ -96,6 +96,9 @@ namespace tethrlink::stream
         /** 运行中热更 JPEG 编码器画质（0-100）。 */
         [[nodiscard]] auto set_quality(int quality) -> bool;
 
+        /** 运行中调整补帧节拍帧率（Linux CUDA 路线支持，不重启管线）。 */
+        [[nodiscard]] auto set_pace_fps(int fps) -> bool;
+
         /** 把隐私模式状态下发给客户端（带内信令 subtype=2）。 */
         [[nodiscard]] auto set_privacy(bool on) -> bool;
 

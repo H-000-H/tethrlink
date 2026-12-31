@@ -46,6 +46,9 @@ namespace tethrlink::stream
         /** 运行中热更 JPEG 编码器画质（0-100）。 */
         [[nodiscard]] auto set_quality(int quality) -> bool;
 
+        /** 运行中调整补帧节拍帧率（不重启管线；降低等节拍频率可立即削减实际码率与包率）。 */
+        [[nodiscard]] auto set_pace_fps(int fps) -> bool;
+
         /** 立刻请求编码器生成一个 IDR 关键帧（JPEG 忽略并返回 true）。 */
         [[nodiscard]] auto request_keyframe() -> bool;
 

@@ -1443,6 +1443,7 @@ namespace tethrlink::stream
         std::mutex pacer_mu;
         std::condition_variable pacer_cv;
         std::thread pacer_thread;
+        std::atomic<int> pace_fps{0};  // 实际补帧节拍帧率（可由链路拥塞在线下调）
 
         // 启动握手：runner_thread 完成 gst_parse_launch + set_state(PLAYING) 后通知 start()
         std::mutex init_mu;
@@ -1463,6 +1464,7 @@ namespace tethrlink::stream
             : opt(std::move(o)),
               sender(keys, tunnel, tcp_dup, events, opt.fps)
         {
+            pace_fps.store(std::max(1, opt.fps), std::memory_order_relaxed);
             jpeg = opt.encoder.find("jpeg") != std::string::npos;
             hevc = !jpeg
                 && (opt.encoder.find("265") != std::string::npos
@@ -1594,10 +1596,8 @@ namespace tethrlink::stream
             (void)::prctl(PR_SET_TIMERSLACK, 1UL, 0UL, 0UL, 0UL);
             core::tune_realtime_thread(-10, true);
             using Clock = std::chrono::steady_clock;
-            const int fps = std::max(1, opt.fps);
-            const auto period = std::chrono::microseconds(1'000'000 / fps);
-            const std::uint64_t dur_ns = static_cast<std::uint64_t>(1'000'000'000LL / fps);
-            auto next_due = Clock::now() + period;
+            const int max_fps = std::max(1, opt.fps);
+            auto next_due = Clock::now() + std::chrono::microseconds(1'000'000 / max_fps);
             GstBuffer *last_buf = nullptr;
             gint64 last_new_us = 0;
             std::uint64_t pts_ns = 0;
@@ -1620,6 +1620,10 @@ namespace tethrlink::stream
                 {
                     break;
                 }
+                const int fps_now = std::max(1, pace_fps.load(std::memory_order_relaxed));
+                const auto period = std::chrono::microseconds(1'000'000 / fps_now);
+                const std::uint64_t dur_ns =
+                    static_cast<std::uint64_t>(1'000'000'000LL / fps_now);
                 const auto now_clk = Clock::now();
                 next_due += period;
                 if (next_due < now_clk)
@@ -2513,6 +2517,15 @@ namespace tethrlink::stream
             return false;
         g_object_set(G_OBJECT(enc), "quality", static_cast<guint>(quality), nullptr);
         gst_object_unref(enc);
+        return true;
+    }
+
+    auto GstStreamPipeline::set_pace_fps(int fps) -> bool
+    {
+        if (!impl_ || fps <= 0 || fps > 240)
+            return false;
+        impl_->pace_fps.store(fps, std::memory_order_relaxed);
+        impl_->pacer_cv.notify_all();
         return true;
     }
 
