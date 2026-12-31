@@ -94,6 +94,7 @@ if(WIN32)
         src/platform/win32/win32_audio.cc
         src/platform/win32/win32_rudp.cc
         src/platform/win32/win32_discovery.cc
+        src/platform/win32/win32_backlight.cc
         src/platform/win32/win32_server.cc
         src/platform/win32/win32_control.cc
         src/platform/win32/win32_autostart.cc
@@ -127,6 +128,7 @@ if(WIN32)
         iphlpapi
         ole32
         oleaut32
+        gdi32
     )
     set(OPUS_ROOT "" CACHE PATH "Windows 静态 libopus 安装前缀（含 include/opus 与 lib/opus.lib）")
     if(OPUS_ROOT AND EXISTS "${OPUS_ROOT}/include/opus/opus.h")
@@ -280,6 +282,7 @@ else()
         src/platform/linux/rd/rd_pointer.cc
         src/platform/linux/rd/rd_touch_keyboard.cc
         src/platform/linux/click_feedback.cc
+        src/platform/linux/sleep_inhibitor.cc
     )
     set(TETHRLINK_PLATFORM_LIBS PkgConfig::GIO PkgConfig::GST PkgConfig::OPENSSL PkgConfig::LIBEI PkgConfig::XCB PkgConfig::CAIRO pthread)
 endif()

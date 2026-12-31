@@ -18,7 +18,7 @@ namespace tethrlink::platform
             .supports_native_touch = true,
             .supports_audio_loopback = true,
             .supports_clipboard_sync = true,
-            .supports_privacy_backlight = false,
+            .supports_privacy_backlight = true,
         };
     }
 #else

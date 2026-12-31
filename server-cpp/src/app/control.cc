@@ -305,6 +305,8 @@ namespace tethrlink::control
         // 当前值不动。两者共用会退化成"改一个字段、其他全被重置"。
         // 整段写入包在一把锁里：ticker 线程每 0.4 秒读 port / privacy_mode，
         // 分开加锁会让它有机会看到一个"改了一半"的配置。
+        bool privacy_set = false;
+        bool privacy_value = false;
         {
             std::lock_guard<std::mutex> lock(cfg_mutex_);
             if (const auto q = json::get_number(obj, "quality"); q.has_value())
@@ -351,15 +353,16 @@ namespace tethrlink::control
                 if (!json::has(obj, "width"))
                     cfg_.width = 0;
             }
-            // 私密模式要真的去动背光，不只是改字段。这里只记录意图，
-            // 由 backend 在合适的时机（有连接时）落实 —— 没连接时把屏关掉
-            // 会让人被锁在外面，没有画面可看。
             // 同上：界面发 `privacy_mode`，脚本发 `privacy`。
             auto privacy = json::get_bool(obj, "privacy");
             if (!privacy.has_value())
                 privacy = json::get_bool(obj, "privacy_mode");
             if (privacy.has_value())
+            {
                 cfg_.privacy_mode = *privacy;
+                privacy_set = true;
+                privacy_value = *privacy;
+            }
         }
 
         /**
@@ -390,6 +393,8 @@ namespace tethrlink::control
             backend_.set_quality(cfg_.quality);
             backend_.set_orientation(cfg_.orientation);
         }
+        if (privacy_set)
+            backend_.set_privacy(privacy_value);
 
         /**
      * 帧率要重开采集管线，只能下次连接生效。当前会话仍在跑旧值，

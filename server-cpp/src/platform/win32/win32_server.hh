@@ -10,6 +10,7 @@
 #include <thread>
 
 #include "core/constants.hh"
+#include "platform/win32/win32_backlight.hh"
 
 namespace tethrlink::win32
 {
@@ -29,7 +30,8 @@ namespace tethrlink::win32
         bool enable_udp = true;
         bool touch_enabled = true;
         bool adapt_fps = false;
-        std::string psk;  // 非空时优先于环境变量/配置文件
+        bool privacy_mode = false;  // 隐私模式意图：有连接时才真正关闭物理屏背光
+        std::string psk;            // 非空时优先于环境变量/配置文件
     };
 
     struct LiveState
@@ -44,6 +46,7 @@ namespace tethrlink::win32
         std::uint16_t port = 0;
         int dropped = 0;
         int overflows = 0;
+        bool privacy = false;
     };
 
     /**
@@ -81,6 +84,17 @@ namespace tethrlink::win32
     private:
         void emit_log(const std::string &msg) const;
         void handle_client(std::uintptr_t client_sock, std::string peer_ip);
+
+        /** 应用隐私模式（背光 + 配置/状态 + 可选状态信令）。 */
+        void apply_privacy(bool on, bool notify_client);
+        /** 会话结束：无条件恢复背光并清掉隐私意图，防止把人锁在黑屏外。 */
+        void end_privacy_session();
+
+        // 隐私模式内部状态。control_notifier_ 指向当前会话的 WinFrameSender，
+        // 由 handle_client 在 sender 存活期间注册、销毁前清空。
+        Win32Backlight backlight_;
+        std::mutex privacy_mu_;
+        std::function<void(std::uint8_t, std::uint8_t)> control_notifier_;
 
         mutable std::mutex cfg_mu_;
         MirrorServerConfig cfg_;

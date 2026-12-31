@@ -33,6 +33,7 @@ namespace tethrlink::app
 
         void set_quality(int quality) override;
         void set_orientation(const std::string &orientation) override;
+        void set_privacy(bool on) override;
 
         [[nodiscard]] auto live_fps() const -> int override;
         [[nodiscard]] auto state() const -> config::ServerState override;

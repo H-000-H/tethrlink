@@ -237,8 +237,15 @@ namespace tethrlink::core
 
         ::tethrlink::privacy::recover_if_stuck(privacy_ctx_);
         {
-            std::lock_guard<std::mutex> lock(cfg_mutex_);
-            cfg_.privacy_mode = false;
+            // 启动时背光已无条件恢复，但保留配置里的隐私意图（如果用户在没连接时
+            // 就把开关打开，下一次客户端连接应自动应用），并把界面状态同步成当前意图。
+            bool privacy_now = false;
+            {
+                std::lock_guard<std::mutex> lock(cfg_mutex_);
+                privacy_now = cfg_.privacy_mode;
+            }
+            std::lock_guard<std::mutex> slock(state_mutex_);
+            state_.privacy_mode = privacy_now;
         }
 
         accept_thread_ = std::thread([this] { accept_loop(); });
@@ -325,6 +332,16 @@ namespace tethrlink::core
 
         audio_router_.restore();
         refresh_boost_.boost_off();
+        {
+            // 停服务必须回到"不关屏"：背光已由会话收尾恢复，这里清掉隐私意图，
+            // 避免下次启动还残留上一轮的开关状态。
+            std::lock_guard<std::mutex> lock(cfg_mutex_);
+            cfg_.privacy_mode = false;
+        }
+        {
+            std::lock_guard<std::mutex> lock(state_mutex_);
+            state_.privacy_mode = false;
+        }
 
         log("服务已停止");
     }
@@ -372,8 +389,22 @@ namespace tethrlink::core
         }
         if (privacy_changed)
         {
-            (void)apply_privacy(privacy_now);
-            push_privacy_to_client(privacy_now);
+            if (session_active())
+            {
+                // 有客户端在看：立刻生效并下发状态信令。
+                (void)apply_privacy(privacy_now);
+            }
+            else
+            {
+                // 没连接时只记录意图与界面状态，不真的关屏 —— 否则屏一黑
+                // 人就看不到任何画面，连"开回隐私"都做不到。
+                {
+                    std::lock_guard<std::mutex> lock(state_mutex_);
+                    state_.privacy_mode = privacy_now;
+                }
+                log(std::string("隐私模式已记为") + (privacy_now ? "开" : "关")
+                    + "（客户端连接后生效）");
+            }
         }
     }
 
@@ -388,6 +419,9 @@ namespace tethrlink::core
             std::lock_guard<std::mutex> lock(state_mutex_);
             state_.privacy_mode = on;
         }
+        // 必须把状态回推给客户端，否则平板端 privacyMode 永远停留在旧值：
+        // 按钮一直显示"开"，再点也只会继续发 true，表现为"只能开不能关"。
+        push_privacy_to_client(on);
         log(std::string("隐私模式 → ") + (on ? "开（电脑屏幕已关）" : "关（已恢复亮度）")
             + (ok ? "" : "，但背光操作失败（可能没有可写设备）"));
         return ok;

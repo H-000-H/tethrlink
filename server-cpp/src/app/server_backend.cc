@@ -98,6 +98,16 @@ namespace tethrlink::app
         cfg_.orientation = orientation;
     }
 
+    void ServerBackend::set_privacy(bool on)
+    {
+        // 同 set_quality：隐私开关的真正执行（背光 + 状态信令）在 ServerCore，
+        // 必须写回它的配置，只改本类 cfg_ 不会产生任何效果。
+        auto cfg = core_.config();
+        cfg.privacy_mode = on;
+        core_.update_config(cfg);
+        cfg_.privacy_mode = on;
+    }
+
     auto ServerBackend::live_fps() const -> int
     {
         // 没连接就没有"当前会话的帧率"。返回 0 让控制层跳过
@@ -128,9 +138,12 @@ namespace tethrlink::app
      * 只在有会话时覆盖：没会话时会话层那份是上次的残留，
      * 拿来用会让界面在断开后还显示"120 fps / 丢 3 帧"。
      */
+        // 隐私模式一律以 ServerCore 的真实状态为准：平板（InputType::Privacy）
+        // 和界面开关都会改它，只读本类快照会永远停在旧值。
+        const config::ServerState live = core_.stream_state();
+        st.privacy_mode = live.privacy_mode;
         if (st.connected)
         {
-            const config::ServerState live = core_.stream_state();
             st.fps = live.fps;
             st.dropped = live.dropped;
             st.overflows = live.overflows;

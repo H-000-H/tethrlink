@@ -342,6 +342,26 @@ namespace tethrlink::win32
                 return peer_dead_.load(std::memory_order_acquire);
             }
 
+            /**
+             * 发送 6 字节非加密控制帧（`FF FF FF FF subtype value`），
+             * 用于把隐私模式等状态同步给客户端。与视频帧共用同一条连接，
+             * 所以 TCP 路径必须和 send_loop 的发送互斥。
+             */
+            [[nodiscard]] auto write_control(std::uint8_t subtype, std::uint8_t value) noexcept
+                -> bool
+            {
+                if (peer_dead_.load(std::memory_order_acquire)
+                    || stop_.load(std::memory_order_acquire))
+                {
+                    return false;
+                }
+                if (tunnel_ != nullptr)
+                    return tunnel_->push_control(subtype, value);
+                const std::array<std::uint8_t, 6> frame{0xFF, 0xFF, 0xFF, 0xFF, subtype, value};
+                std::lock_guard<std::mutex> lock(tcp_write_mu_);
+                return send_all_tcp(tcp_sock_, frame.data(), frame.size(), stop_);
+            }
+
             [[nodiscard]] auto write(std::span<const std::uint8_t> payload) noexcept -> WriteResult
             {
                 if (peer_dead_.load(std::memory_order_acquire)
@@ -496,6 +516,7 @@ namespace tethrlink::win32
                             }
                             else
                             {
+                                std::lock_guard<std::mutex> lock(tcp_write_mu_);
                                 ok = send_all_tcp(tcp_sock_, s.bytes.data(), wire_len, stop_);
                             }
                             const auto dt_us = static_cast<std::uint64_t>(
@@ -542,6 +563,7 @@ namespace tethrlink::win32
             crypto::FrameCryptor cryptor_;
             Win32RudpTunnel *tunnel_ = nullptr;
             SOCKET tcp_sock_ = INVALID_SOCKET;
+            std::mutex tcp_write_mu_;
 
             std::array<Slot, kSlotCount> slots_{};
             LockFreeRing<kSlotCount> free_ring_{true};
@@ -556,7 +578,10 @@ namespace tethrlink::win32
 
     }  // namespace
 
-    MirrorServer::MirrorServer(MirrorServerConfig cfg) : cfg_(std::move(cfg)) {}
+    MirrorServer::MirrorServer(MirrorServerConfig cfg) : cfg_(std::move(cfg))
+    {
+        state_.privacy = cfg_.privacy_mode;
+    }
 
     MirrorServer::~MirrorServer()
     {
@@ -571,9 +596,34 @@ namespace tethrlink::win32
 
     void MirrorServer::update_config(const MirrorServerConfig &cfg)
     {
+        bool privacy_changed = false;
+        bool privacy_now = false;
+        bool connected = false;
         {
             std::lock_guard<std::mutex> lock(cfg_mu_);
+            privacy_changed = cfg_.privacy_mode != cfg.privacy_mode;
+            privacy_now = cfg.privacy_mode;
             cfg_ = cfg;
+        }
+        if (privacy_changed)
+        {
+            {
+                std::lock_guard<std::mutex> lock(state_mu_);
+                connected = state_.connected;
+                if (!connected)
+                    state_.privacy = privacy_now;
+            }
+            if (connected)
+            {
+                // 正在投屏：立刻应用并通知客户端。
+                apply_privacy(privacy_now, true);
+            }
+            else
+            {
+                // 没连接时只记意图，不实际关屏（否则人被锁在黑屏外面）。
+                emit_log(privacy_now ? "隐私模式已记为开（客户端连接后生效）"
+                                     : "隐私模式已记为关（客户端连接后生效）");
+            }
         }
         if (!cfg.psk.empty())
         {
@@ -589,6 +639,60 @@ namespace tethrlink::win32
     {
         std::lock_guard<std::mutex> lock(state_mu_);
         return state_;
+    }
+
+    void MirrorServer::apply_privacy(bool on, bool notify_client)
+    {
+        bool ok = false;
+        std::function<void(std::uint8_t, std::uint8_t)> notifier;
+        {
+            std::lock_guard<std::mutex> lock(privacy_mu_);
+            {
+                std::lock_guard<std::mutex> cfg_lock(cfg_mu_);
+                cfg_.privacy_mode = on;
+            }
+            {
+                std::lock_guard<std::mutex> state_lock(state_mu_);
+                state_.privacy = on;
+            }
+            ok = backlight_.set_enabled(on);
+            if (notify_client)
+                notifier = control_notifier_;
+        }
+        // 在锁外发送：写 socket 可能阻塞，不能拽着 privacy_mu_ 挡住会话收尾。
+        // 回调捕获的是 sender 的 shared_ptr，即使此刻 sender 正在析构也安全。
+        if (notifier)
+            notifier(proto::kControlSubtypePrivacy, on ? 1U : 0U);
+        if (on)
+        {
+            emit_log(ok ? "隐私模式 → 开（已关闭物理显示器背光）"
+                        : "隐私模式 → 开（背光操作失败：当前显示驱动不支持 gamma 调节）");
+        }
+        else
+        {
+            emit_log("隐私模式 → 关（已恢复物理显示器亮度）");
+        }
+    }
+
+    void MirrorServer::end_privacy_session()
+    {
+        bool was_active = false;
+        {
+            std::lock_guard<std::mutex> lock(privacy_mu_);
+            {
+                std::lock_guard<std::mutex> cfg_lock(cfg_mu_);
+                cfg_.privacy_mode = false;
+            }
+            {
+                std::lock_guard<std::mutex> state_lock(state_mu_);
+                was_active = state_.privacy;
+                state_.privacy = false;
+            }
+            if (was_active || backlight_.active())
+                (void)backlight_.set_enabled(false);
+        }
+        if (was_active)
+            emit_log("隐私模式 → 关（会话结束已恢复物理显示器亮度）");
     }
 
     void MirrorServer::emit_log(const std::string &msg) const
@@ -806,6 +910,13 @@ namespace tethrlink::win32
         audio_srv.stop();
         clipboard_srv.stop();
         discovery.stop();
+        // 兜底：无论会话线程是否已收尾，退出前都把物理显示器亮度恢复，
+        // 并清掉隐私意图（与 Linux 停服务语义一致）。
+        backlight_.restore();
+        {
+            std::lock_guard<std::mutex> lock(cfg_mu_);
+            cfg_.privacy_mode = false;
+        }
         {
             std::lock_guard<std::mutex> lock(state_mu_);
             state_ = {};
@@ -832,6 +943,27 @@ namespace tethrlink::win32
                     closesocket(s);
             }
         } closer{conn};
+
+        // 会话期间阻止主机休眠与息屏：否则空闲休眠/锁屏后，平板发来的
+        // 触控与鼠标没法把主机唤醒回登录界面。退出时恢复默认执行状态。
+        struct ExecutionStateGuard
+        {
+            bool armed = false;
+            ExecutionStateGuard()
+            {
+                if (SetThreadExecutionState(ES_CONTINUOUS | ES_SYSTEM_REQUIRED
+                                            | ES_DISPLAY_REQUIRED)
+                    != 0)
+                {
+                    armed = true;
+                }
+            }
+            ~ExecutionStateGuard()
+            {
+                if (armed)
+                    (void)SetThreadExecutionState(ES_CONTINUOUS);
+            }
+        } execution_guard;
 
         // ── 1. 读取 TLHELO ───────────────────────────────────────────────────
         set_recv_timeout_ms(conn, 5000);
@@ -1101,7 +1233,7 @@ namespace tethrlink::win32
         // 先构造编码器探测实际可用 codec（例如无 HEVC 硬编时回落 H.264，握手应答必须如实告知客户端）
         std::atomic<bool> session_stop{false};
         std::unique_ptr<Win32RudpTunnel> udp_tunnel;
-        std::unique_ptr<WinFrameSender> sender;
+        std::shared_ptr<WinFrameSender> sender;
 
         std::mutex idr_mu;
         std::vector<std::uint8_t> last_idr;
@@ -1315,8 +1447,44 @@ namespace tethrlink::win32
                                  use_gcm ? "AES-128-GCM" : "CTR+HMAC"));
         }
 
-        sender = std::make_unique<WinFrameSender>(keys, udp_tunnel.get(), conn);
+        sender = std::make_shared<WinFrameSender>(keys, udp_tunnel.get(), conn);
         sender->start();
+
+        // 注册隐私状态下发回调（shared_ptr 持有 sender，避免与收尾析构竞态）。
+        {
+            std::lock_guard<std::mutex> lock(privacy_mu_);
+            control_notifier_ = [sender](std::uint8_t subtype, std::uint8_t value) {
+                (void)sender->write_control(subtype, value);
+            };
+        }
+        struct NotifierGuard
+        {
+            std::mutex *mu;
+            std::function<void(std::uint8_t, std::uint8_t)> *fn;
+            void clear() noexcept
+            {
+                std::lock_guard<std::mutex> lock(*mu);
+                *fn = nullptr;
+            }
+            ~NotifierGuard() { clear(); }
+        } privacy_guard{&privacy_mu_, &control_notifier_};
+
+        // 会话开始时应用隐私意图，并把当前状态同步给客户端（平板端按钮靠它刷新）。
+        bool want_privacy = false;
+        {
+            std::lock_guard<std::mutex> lock(cfg_mu_);
+            want_privacy = cfg_.privacy_mode;
+        }
+        if (want_privacy)
+        {
+            apply_privacy(true, false);
+        }
+        else
+        {
+            std::lock_guard<std::mutex> lock(state_mu_);
+            state_.privacy = false;
+        }
+        (void)sender->write_control(proto::kControlSubtypePrivacy, want_privacy ? 1U : 0U);
 
         // ── 7. 加密输入通道线程（鼠标 + 原生多点触控 + 键盘 + UTF-16 文本）──
         Win32InputInjector input_injector(capture.monitor());
@@ -1593,6 +1761,10 @@ namespace tethrlink::win32
                             (void)input_injector.input_text(
                                 std::string_view(reinterpret_cast<const char *>(payload), plen));
                         }
+                        break;
+                    case proto::InputType::Privacy:
+                        if (plen >= 1)
+                            apply_privacy(payload[0] != 0, true);
                         break;
                     case proto::InputType::AudioRoute:
                         if (auto phone_only = input::decode_audio_route(
@@ -2066,6 +2238,8 @@ namespace tethrlink::win32
 
         // ── 10. 优雅收尾（保证无悬空引用与卡键）──────────────────────────────
         session_stop.store(true, std::memory_order_release);
+        // 先断开隐私状态回调，确保 sender 停掉/析构期间不会再被其它线程调用。
+        privacy_guard.clear();
         sender->stop();
         // 仅在服务端真的被用户停止时发送 subtype=1（"服务端已停止投屏"），
         // 若是编码/链路异常退出则静默断开连接，让平板端自动无感重连而非报错停在停止页！
@@ -2091,6 +2265,7 @@ namespace tethrlink::win32
 
         udp_tunnel.reset();
         sender.reset();
+        end_privacy_session();
         encoder.shutdown();
         capture.shutdown();
         {
@@ -2101,6 +2276,7 @@ namespace tethrlink::win32
             state_.dropped = 0;
             state_.overflows = 0;
             state_.input_active = false;
+            state_.privacy = false;
         }
         emit_log("客户端已断开：" + hello.device_name);
     }

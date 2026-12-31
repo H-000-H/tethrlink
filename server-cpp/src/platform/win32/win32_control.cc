@@ -183,7 +183,8 @@ namespace tethrlink::win32
             out += ",\"port\":" + std::to_string(c.port);
             out += ",\"touch\":";
             out += c.touch_enabled ? "true" : "false";
-            out += ",\"privacy\":false";
+            out += ",\"privacy\":";
+            out += c.privacy_mode ? "true" : "false";
             out += ",\"adapt_fps\":";
             out += c.adapt_fps ? "true" : "false";
             out += "}";
@@ -209,7 +210,9 @@ namespace tethrlink::win32
             out += R"(,"port":)" + std::to_string(st.port != 0 ? st.port : fallback_port);
             out += R"(,"dropped":)" + std::to_string(st.dropped);
             out += R"(,"overflows":)" + std::to_string(st.overflows);
-            out += R"(,"privacy":false})";
+            out += R"(,"privacy":)";
+            out += st.privacy ? "true" : "false";
+            out += "}";
             return out;
         }
 
@@ -302,6 +305,8 @@ namespace tethrlink::win32
                     std::lock_guard<std::mutex> lk(cfg_mu);
                     if (cfg.psk.empty())
                         cfg.psk = read_saved_psk();
+                    // 隐私状态以服务端真实状态为准（平板可能改过、断开/停止会复位）。
+                    cfg.privacy_mode = server.state().privacy;
                     server.update_config(cfg);
                 }
                 const std::string err = server.start_async();
@@ -330,7 +335,7 @@ namespace tethrlink::win32
                 {
                     bool port_changed_while_running = false;
                     std::uint16_t next_port = 0;
-                    bool privacy_requested = false;
+
                     std::string cfg_reply;
                     {
                         std::lock_guard<std::mutex> lk(cfg_mu);
@@ -378,8 +383,10 @@ namespace tethrlink::win32
                         auto privacy = json::get_bool(obj, "privacy");
                         if (!privacy.has_value())
                             privacy = json::get_bool(obj, "privacy_mode");
-                        if (privacy.has_value() && *privacy)
-                            privacy_requested = true;
+                        // 没有显式下发隐私开关时，也把本地副本同步成服务端真实状态，
+                        // 避免下一次 set/genpsk 用陈旧的 true 把已关闭的隐私又打开。
+                        cfg.privacy_mode =
+                            privacy.has_value() ? *privacy : server.state().privacy;
 
                         server.update_config(cfg);
                         save_settings(cfg);
@@ -389,10 +396,6 @@ namespace tethrlink::win32
                     {
                         emit_log("监听端口已记为 " + std::to_string(next_port)
                                  + "，点击「停止服务」再「启动服务」后生效");
-                    }
-                    if (privacy_requested)
-                    {
-                        emit_log("提示：Windows 端暂不支持硬件背光私密模式");
                     }
                     emit(R"({"ev":"reply","ok":true,"config":)" + cfg_reply + "}");
                 }
@@ -412,6 +415,7 @@ namespace tethrlink::win32
                 {
                     std::lock_guard<std::mutex> lk(cfg_mu);
                     cfg.psk = psk;
+                    cfg.privacy_mode = server.state().privacy;
                     server.update_config(cfg);
                 }
                 std::string out = R"({"ev":"reply","ok":true,"psk":)";

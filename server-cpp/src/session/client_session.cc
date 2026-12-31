@@ -25,6 +25,7 @@ extern char **environ;
 #include "core/privacy.hh"
 #include "core/settings.hh"
 #include "net/rudp_tunnel.hh"
+#include "platform/linux/sleep_inhibitor.hh"
 #include "proto/protocol_ext.hh"
 #include "session/session_internal.hh"
 
@@ -44,6 +45,7 @@ namespace tethrlink::core
 
         crypto::SessionKeys keys{};
         auto bridge_owner = std::unique_ptr<bridge::DesktopBridge>();
+        platform::SleepInhibitor sleep_inhibitor;
 
         struct Guard
         {
@@ -566,9 +568,22 @@ namespace tethrlink::core
                     want_privacy = cfg_.privacy_mode;
                 }
                 if (want_privacy)
+                {
+                    // apply_privacy 内部会同时把状态信令推给客户端。
                     (void)apply_privacy(true);
-                (void)procs.back()->set_privacy(want_privacy);
+                }
+                else
+                {
+                    {
+                        std::lock_guard<std::mutex> lock(state_mutex_);
+                        state_.privacy_mode = false;
+                    }
+                    push_privacy_to_client(false);
+                }
             }
+            // 投屏期间禁止主机休眠/息屏：否则主机空闲挂起后，平板再怎么点
+            // 都唤不醒它，更进不了登录界面。
+            sleep_inhibitor.acquire([this](const std::string &msg) { log(msg); });
         }
 
         // ── 统计与自适应码率控制线程 ──────────────────────────────────────────
@@ -677,6 +692,8 @@ namespace tethrlink::core
         procs.clear();
         detail::send_stop_control_frame(conn_fd);
         log("已发送停止控制帧（服务端主动结束会话）");
+        // 会话已结束，立刻解除休眠/息屏抑制，避免断开后还拖着主机保持唤醒。
+        sleep_inhibitor.release();
         if (::tethrlink::privacy::is_active(privacy_ctx_))
             (void)apply_privacy(false);
         audio_router_.restore();
