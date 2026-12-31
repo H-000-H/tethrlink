@@ -151,6 +151,10 @@ namespace tethrlink::core
         // 跨网段/Tailscale 中继拉长自然 GOP（10 秒）：丢包仍由客户端 on_keyframe 立刻补 IDR，
         // 避免无丢包时每 4 秒硬插一个关键帧在 Wi-Fi 上造成周期性微卡顿。
         const int gop_frames = is_wide ? (fps * 10) : fps;
+        // NVENC 直接关闭周期性自然 IDR：日志里每 10 秒一次关键帧会把一帧 intra 编码
+        // 塞进很小的 VBV，导致画面周期性「糊一下」。丢包/手工刷新时客户端会发
+        // RequestKeyframe，服务端 force-key-unit 立刻补一个 IDR，不依赖定时关键帧。
+        const int nv_gop_frames = -1;
         enc::EncoderConfig enc_cfg{
             .bitrate_kbps = kbps,
             .gop_length = is_wide ? (fps * 10) : (fps * 2),
@@ -173,7 +177,8 @@ namespace tethrlink::core
                     spec->props.emplace_back(std::move(k), std::move(v));
                 };
                 add("bitrate", std::to_string(kbps));
-                add(is_nv ? "gop-size" : "key-int-max", std::to_string(gop_frames));
+                add(is_nv ? "gop-size" : "key-int-max",
+                    std::to_string(is_nv ? nv_gop_frames : gop_frames));
                 add(is_nv ? "rc-mode" : "rate-control", "cbr");
                 if (is_nv)
                 {
@@ -184,12 +189,11 @@ namespace tethrlink::core
                     add("aq-strength", "15");
                     add("rc-lookahead", "0");
                     add("nonref-p", "true");
-                    // VBV 取 1 帧预算（与 Sunshine NVENC 的 bitrate/framerate 一致），
-                    // 避免关键帧/场景切换突发到 20~24Mbps 打满 Wi-Fi/跨网链路。
-                    // 2 帧 VBV：防止 1 帧预算下复杂帧 QP 骤降导致画面短暂变糊，
-                    // 同时仍保持很小的突发窗口，不打满 Wi-Fi/跨网链路。
+                    // VBV 取 8 帧预算（120fps 下约 67ms）：1~2 帧预算过紧，复杂帧和
+                    // 偶发 IDR 会被瞬间压 QP 导致「糊一下」；8 帧仍远小于旧的 0.5 秒
+                    // 缓冲（约 1/8），突发窗口小，不会打满 Wi-Fi/跨网链路。
                     add("vbv-buffer-size",
-                        std::to_string(std::max(1, kbps * 2 / std::max(1, fps))));
+                        std::to_string(std::max(1, kbps * 8 / std::max(1, fps))));
                 }
                 else
                 {
@@ -220,7 +224,7 @@ namespace tethrlink::core
                 if (is_nv)
                 {
                     add("bitrate", std::to_string(kbps));
-                    add("gop-size", std::to_string(gop_frames));
+                    add("gop-size", std::to_string(is_nv ? nv_gop_frames : gop_frames));
                     add("rc-mode", "cbr");
                     add("preset", "p1");
                     add("tune", "ultra-low-latency");

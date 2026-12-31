@@ -6,6 +6,8 @@ import android.view.KeyEvent
 import android.view.View
 import android.view.inputmethod.BaseInputConnection
 import android.view.inputmethod.EditorInfo
+import android.view.inputmethod.ExtractedText
+import android.view.inputmethod.ExtractedTextRequest
 import android.view.inputmethod.InputConnection
 import android.widget.EditText
 
@@ -36,6 +38,15 @@ class ImeBridgeEditText @JvmOverloads constructor(
     var onEnter: (() -> Unit)? = null
     var onImeKeyEvent: ((KeyEvent) -> Boolean)? = null
 
+    // 预编辑串保存在 View 上而不是 InputConnection 内：部分系统/中文输入法在等待候选
+    // 期间会重建或重新绑定 InputConnection，若新连接查询到空串会误判组字已被取消，
+    // 表现为「打字后不尽快选词，组字突然被中断/清空」。
+    private var composingText: String = ""
+
+    fun resetImeState() {
+        composingText = ""
+    }
+
     override fun onCreateInputConnection(outAttrs: EditorInfo): InputConnection {
         super.onCreateInputConnection(outAttrs)
         // 布局里原来是 textVisiblePassword|textNoSuggestions，中文输入法在这个模式下
@@ -48,11 +59,13 @@ class ImeBridgeEditText @JvmOverloads constructor(
     }
 
     private inner class ImeBridgeConnection(target: View) : BaseInputConnection(target, false) {
-        // 仅用于给 IME 自己查询 getTextBeforeCursor / delete 用，从不写进 EditText。
-        private var composing: String = ""
+        // 仅用于给 IME 自己查询 getTextBeforeCursor / getExtractedText / delete 用，从不写进 EditText。
+        private var composing: String
+            get() = composingText
+            set(value) { composingText = value }
 
         override fun commitText(text: CharSequence?, newCursorPosition: Int): Boolean {
-            composing = ""
+            composingText = ""
             if (!text.isNullOrEmpty()) {
                 onCommitText?.invoke(text.toString())
             }
@@ -60,13 +73,13 @@ class ImeBridgeEditText @JvmOverloads constructor(
         }
 
         override fun setComposingText(text: CharSequence?, newCursorPosition: Int): Boolean {
-            composing = text?.toString() ?: ""
+            composingText = text?.toString() ?: ""
             return true
         }
 
         override fun setComposingRegion(start: Int, end: Int): Boolean {
             // 预编辑区域没有可查询的本地文本，保持为空串即可，避免 IME 误以为远端已有未提交文本。
-            composing = ""
+            composingText = ""
             return true
         }
 
@@ -75,7 +88,7 @@ class ImeBridgeEditText @JvmOverloads constructor(
             // 中文输入法在收起键盘、失焦、取消组字或替换候选前都可能调用 finishComposingText，
             // 之前这里把 composing 当提交发出去，导致半截拼音进入远端输入框；随后 IME 的
             // 清理动作又触发 deleteSurroundingText，把已经输入的内容一起删掉。
-            composing = ""
+            composingText = ""
             return true
         }
 
@@ -109,6 +122,21 @@ class ImeBridgeEditText @JvmOverloads constructor(
 
         override fun getTextAfterCursor(n: Int, flags: Int): CharSequence = ""
         override fun getSelectedText(flags: Int): CharSequence? = null
+
+        // 默认 BaseInputConnection 从空 EditText 读取文本，中文输入法（搜狗/百度/系统输入法）
+        // 在等待候选期间会通过 getExtractedText 重新同步编辑框内容；若拿到空串会认为组字
+        // 已被宿主取消，从而突然中断/清空正在输入的拼音。这里返回内存中的预编辑串。
+        override fun getExtractedText(request: ExtractedTextRequest?, flags: Int): ExtractedText {
+            val et = ExtractedText()
+            et.text = composing
+            et.startOffset = 0
+            et.partialStartOffset = -1
+            et.partialEndOffset = -1
+            et.selectionStart = composing.length
+            et.selectionEnd = composing.length
+            et.flags = 0
+            return et
+        }
         override fun setSelection(start: Int, end: Int): Boolean = true
         override fun beginBatchEdit(): Boolean = true
         override fun endBatchEdit(): Boolean = true

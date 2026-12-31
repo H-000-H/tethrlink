@@ -48,6 +48,9 @@ namespace tethrlink::core
         // 每隔几秒到几十秒就看到一次码率/画质波动。
         int recover_ceiling_kbps = start_kbps;
         int ceiling_raise_streak = 0;
+        // 建连前几秒的 IDR 突发、P2P 打洞切换与统计冷启动会让 P95 短暂冲高，
+        // 若立刻连续降 25% 会在刚连上时糊两三次；前 8 秒只采样不作为降码率依据。
+        int stats_ticks = 0;
         // 与 Windows 端一致的底线保护：高分屏且非跨网段时 10 Mbps，其余 8 Mbps。
         const auto effective_floor_kbps = [&]() -> int {
             if (floor_kbps <= 0)
@@ -55,6 +58,8 @@ namespace tethrlink::core
             return std::max(floor_kbps, (out_width >= 2000 && wide_field == 0) ? 10000 : 8000);
         };
         const auto degrade = [&](std::string &what) -> bool {
+            if (stats_ticks <= 8)
+                return false;
             if (is_jpeg)
             {
                 const int next = std::max(detail::kJpegQualityFloor, cur_quality - 8);
@@ -144,6 +149,8 @@ namespace tethrlink::core
                 continue;
             }
             const auto &st = ev.stats;
+            ++stats_ticks;
+            const bool warming_up = stats_ticks <= 8;
 
             {
                 std::lock_guard<std::mutex> lock(state_mutex_);
@@ -195,7 +202,7 @@ namespace tethrlink::core
                     const auto sn = tunnel_ptr->stats().nacks;
                     const auto delta = sn - prev_nacks;
                     prev_nacks = sn;
-                    if (delta > 150)
+                    if (delta > 150 && !warming_up)
                         ++nack_streak;
                     else
                         nack_streak = 0;
@@ -237,7 +244,7 @@ namespace tethrlink::core
                             crtt > 0 && baseline_rtt > 0
                             && crtt > std::max(baseline_rtt + 10, baseline_rtt * 135 / 100);
                         latest_jitter_bad = jitter_bad;
-                        if (jitter_bad)
+                        if (jitter_bad && !warming_up)
                             ++jitter_streak;
                         else
                             jitter_streak = 0;
@@ -259,7 +266,7 @@ namespace tethrlink::core
                         }
                     }
                 }
-                if (queue_backed)
+                if (queue_backed && !warming_up)
                 {
                     ++queue_backed_streak;
                     if (queue_backed_streak >= 2)
@@ -289,7 +296,8 @@ namespace tethrlink::core
                 else if (waits_now > prev_waits)
                 {
                     prev_waits = waits_now;
-                    ++stall_streak;
+                    if (!warming_up)
+                        ++stall_streak;
                     calm_streak = 0;
                     if (stall_streak >= 2)
                     {
@@ -345,7 +353,7 @@ namespace tethrlink::core
                 else
                     fps_stall_streak = 0;
                 const bool bitrate_at_floor = cur_kbps <= floor_kbps + 200;
-                if (fps_stall_streak >= 3 && bitrate_at_floor && cur_fps > 45 && fps_drops < 3
+                if (fps_stall_streak >= 3 && !warming_up && bitrate_at_floor && cur_fps > 45 && fps_drops < 3
                     && secs_since_fps_drop >= 6)
                 {
                     const int next_fps = std::max(45, cur_fps - 15);

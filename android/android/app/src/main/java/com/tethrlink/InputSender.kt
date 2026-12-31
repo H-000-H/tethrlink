@@ -632,6 +632,7 @@ internal fun MainActivityV2.showImeKeyboard() {
             as android.view.inputmethod.InputMethodManager
         imeActive = true
         imeForwarded = 0
+        imeEdit.resetImeState()
         imeEdit.setText("")
         // 触摸模式下必须用 requestFocusFromTouch，否则焦点不落在
         // 视图上，IMM 会用 fallback 连接弹键盘（mServedView=null），

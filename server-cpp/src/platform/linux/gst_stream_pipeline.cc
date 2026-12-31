@@ -2508,6 +2508,14 @@ namespace tethrlink::stream
         {
             g_object_set(G_OBJECT(enc), "bitrate", static_cast<guint>(kbps), nullptr);
         }
+        // 动态调码率时同步缩/放 VBV（8 帧预算），避免初始按高码率算出的 VBV
+        // 在降码率后变成过大的突发窗口，或升码率后 VBV 过紧再次出现画面糊一下。
+        if (GParamSpec *vbv = g_object_class_find_property(G_OBJECT_GET_CLASS(enc), "vbv-buffer-size");
+            vbv != nullptr && impl_->opt.fps > 0)
+        {
+            const guint frames = std::max(1, kbps * 8 / std::max(1, impl_->opt.fps));
+            g_object_set(G_OBJECT(enc), "vbv-buffer-size", frames, nullptr);
+        }
         gst_object_unref(enc);
         return true;
     }
