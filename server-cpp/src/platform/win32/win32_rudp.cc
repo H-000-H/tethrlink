@@ -595,7 +595,8 @@ namespace tethrlink::win32
         }
     }
 
-    auto probe_stun_mappings(SOCKET udp_sock, int total_timeout_ms) -> std::vector<StunEndpoint>
+    auto probe_stun_mappings(SOCKET udp_sock, int total_timeout_ms,
+                             std::string *first_target) -> std::vector<StunEndpoint>
     {
         // probe_stun_mappings rewritten marker
         std::vector<StunEndpoint> out;
@@ -682,7 +683,15 @@ namespace tethrlink::win32
                        static_cast<int>(req.size()), 0,
                        reinterpret_cast<const sockaddr *>(&dst), sizeof(dst))
                 == static_cast<int>(req.size()))
+            {
                 ++sent_count;
+                if (first_target && first_target->empty())
+                {
+                    char ipbuf[INET_ADDRSTRLEN]{};
+                    if (inet_ntop(AF_INET, &dst.sin_addr, ipbuf, sizeof(ipbuf)))
+                        *first_target = std::string(ipbuf) + ":" + std::to_string(ntohs(dst.sin_port));
+                }
+            }
         }
         if (dsts.empty())
             return out;

@@ -240,6 +240,8 @@ namespace tethrlink::core
         // 所以退一步：本会话记下"这台链路撑不住 90fps"，下一次连接直接
         // 从更低的上限起步。0 = 没有降过。
         std::atomic<int> adaptive_fps_cap_{0};
+        /** 自适应降帧记录时间（steady_clock ms），120s 后过期，避免一次抖动永久锁低帧率。 */
+        std::atomic<std::int64_t> adaptive_fps_cap_at_ms_{0};
         // 扩展像素格式回退掩码：bit0 = p010 曾 0 帧失败，bit1 = y444 曾 0 帧失败。
         std::atomic<int> blocked_pixfmt_mask_{0};
 

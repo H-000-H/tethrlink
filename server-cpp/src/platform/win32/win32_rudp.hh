@@ -165,7 +165,8 @@ namespace tethrlink::win32
  * 在已绑定的 `udp_sock` 上并行向多个运营商 STUN 探测外网映射（WSAPoll 事件驱动），
  * 返回去重后的全部公网出口（如电信/移动/联通），用于多出口校园网跨出口 P2P 直连。
  */
-    [[nodiscard]] auto probe_stun_mappings(SOCKET udp_sock, int total_timeout_ms = 750)
+    [[nodiscard]] auto probe_stun_mappings(SOCKET udp_sock, int total_timeout_ms = 750,
+                                           std::string *first_target = nullptr)
         -> std::vector<StunEndpoint>;
 
     /** 工具函数：阻塞等待客户端 UDP 打洞包（"TLP2P" + 可选客户端外网坐标），回签名 T_PONG 并等待反向 RUDP 确认。 */

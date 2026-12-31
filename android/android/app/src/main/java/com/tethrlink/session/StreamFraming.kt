@@ -498,6 +498,7 @@ internal suspend fun MainActivityV2.tryAttachUdp(
             logUdp("UDP 收到服务端停止（BYE）")
         },
         enableFastMac = coord.fastMac,
+        serverStunTarget = coord.serverStunTarget,
     )
 
     suspend fun tryBatch(

@@ -104,7 +104,8 @@ namespace tethrlink::net
  * 在同一 UDP socket 上**并行**向全部 `kStunServers` 发送 STUN Binding Request，
  * 用 poll() 收集所有不同公网出口的映射（去重），总耗时 ≤ total_timeout_s（典型 0.6~0.9s）。
  */
-    [[nodiscard]] auto resolve_mappings_multi(int fd, double total_timeout_s = 0.9)
+    [[nodiscard]] auto resolve_mappings_multi(int fd, double total_timeout_s = 0.9,
+                                              std::string *first_target = nullptr)
         -> std::vector<Mapping>;
 
     /**
@@ -137,6 +138,8 @@ namespace tethrlink::net
         std::optional<Mapping> external;
         /** 多出口网络下通过其它运营商 STUN 发现的额外公网映射（通过 caps `ext=ip:port;...` 下发）。 */
         std::vector<Mapping> extra_externals;
+        /** 钉定本 socket NAT 出口的首个 STUN 目标 ip:port；客户端据此发同一目标对齐出口，不需要猜 STUN。 */
+        std::string stun_target;
         std::uint16_t local_port = 0;
         std::vector<Ipv4> local_addrs;
         bool stable = false;

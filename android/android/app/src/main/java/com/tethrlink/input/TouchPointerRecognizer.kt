@@ -125,6 +125,36 @@ class TouchPointerRecognizer(tuning: Tuning = Tuning.forDensity(2.0f)) {
     private var flingVy = 0f
     private var lastFlingTickMs: Long = 0L
 
+    // 一次滚动手势的主轴锁定（0 未定 / 1 纵向 / 2 横向）：
+    // 两指上下滑动时两指中心会有轻微左右漂移，不锁定会被 Windows/Linux 当成横向滚轮指令。
+    private var scrollAxisLock = 0
+    private var scrollAxisAccX = 0f
+    private var scrollAxisAccY = 0f
+
+    private fun resetScrollAxisLock() {
+        scrollAxisLock = 0
+        scrollAxisAccX = 0f
+        scrollAxisAccY = 0f
+    }
+
+    private fun filterScrollAxis(dx: Float, dy: Float): Pair<Float, Float> {
+        scrollAxisAccX += dx
+        scrollAxisAccY += dy
+        if (scrollAxisLock == 0) {
+            val ax = kotlin.math.abs(scrollAxisAccX)
+            val ay = kotlin.math.abs(scrollAxisAccY)
+            if (maxOf(ax, ay) >= 0.006f) {
+                if (ay >= ax * 1.25f) scrollAxisLock = 1
+                else if (ax >= ay * 1.25f) scrollAxisLock = 2
+            }
+        }
+        return when (scrollAxisLock) {
+            1 -> 0f to dy
+            2 -> dx to 0f
+            else -> dx to dy
+        }
+    }
+
     fun updateViewport(wPx: Float, hPx: Float) {
         if (wPx > 1f && hPx > 1f) {
             viewW = wPx
@@ -262,6 +292,7 @@ class TouchPointerRecognizer(tuning: Tuning = Tuning.forDensity(2.0f)) {
                     emitCy = twoFingerAnchorCy
                     velX = 0f
                     velY = 0f
+                    resetScrollAxisLock()
                     lastScrollMoveMs = nowMs - 16L
                     // 滚动前先把指针落到当前双指中心，确保滚轮作用在手指下的目标窗口（如 Chrome），
                     // 而不是上次指针停留的旧窗口。
@@ -272,10 +303,11 @@ class TouchPointerRecognizer(tuning: Tuning = Tuning.forDensity(2.0f)) {
             when (twoFingerMode) {
                 TwoFingerMode.PAN -> {
                     val gain = tuning.scrollGain * twoFingerScrollScale
-                    val sdx = (cx - emitCx) * gain
-                    val sdy = (cy - emitCy) * gain
+                    val rawDx = (cx - emitCx) * gain
+                    val rawDy = (cy - emitCy) * gain
                     emitCx = cx
                     emitCy = cy
+                    val (sdx, sdy) = filterScrollAxis(rawDx, rawDy)
                     trackVelocity(sdx, sdy, nowMs)
                     if (sdx != 0f || sdy != 0f) out.add(Cmd.Scroll(sdx, sdy))
                 }
@@ -322,6 +354,7 @@ class TouchPointerRecognizer(tuning: Tuning = Tuning.forDensity(2.0f)) {
                     s.emitY = s.anchorY
                     velX = 0f
                     velY = 0f
+                    resetScrollAxisLock()
                     lastScrollMoveMs = nowMs - 16L
                     // 滚动前先把指针落到起滑点，避免滚轮误投给之前悬停的别的窗口。
                     out.add(Cmd.Move(s.anchorX, s.anchorY))
@@ -332,10 +365,11 @@ class TouchPointerRecognizer(tuning: Tuning = Tuning.forDensity(2.0f)) {
                 out.add(Cmd.Move(pos.first, pos.second))
             } else if (s.confirmedScroll) {
                 val gain = tuning.scrollGain * singleFingerScrollScale
-                val sdx = (pos.first - s.emitX) * gain
-                val sdy = (pos.second - s.emitY) * gain
+                val rawDx = (pos.first - s.emitX) * gain
+                val rawDy = (pos.second - s.emitY) * gain
                 s.emitX = pos.first
                 s.emitY = pos.second
+                val (sdx, sdy) = filterScrollAxis(rawDx, rawDy)
                 trackVelocity(sdx, sdy, nowMs)
                 if (sdx != 0f || sdy != 0f) out.add(Cmd.Scroll(sdx, sdy))
             }

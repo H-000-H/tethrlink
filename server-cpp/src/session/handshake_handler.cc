@@ -469,13 +469,30 @@ namespace tethrlink::core
         if (!cfg.adapt_fps)
         {
             adaptive_fps_cap_.store(0);
+            adaptive_fps_cap_at_ms_.store(0);
         }
-        else if (const int remembered = adaptive_fps_cap_.load();
-                 remembered > 0 && info.fps > remembered)
+        else
         {
-            log("上次会话因编码阻塞把帧率上限记为 " + std::to_string(remembered) + " fps → 本次按 "
-                + std::to_string(remembered) + " fps（自适应降帧）");
-            info.fps = remembered;
+            const int remembered = adaptive_fps_cap_.load();
+            const auto now_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                std::chrono::steady_clock::now().time_since_epoch()).count();
+            const auto at_ms = adaptive_fps_cap_at_ms_.load();
+            const bool expired = remembered <= 0 || at_ms <= 0 || now_ms - at_ms > 120'000;
+            if (expired)
+            {
+                if (remembered > 0)
+                {
+                    log("自适应降帧记录已过期（120s）→ 本次恢复完整帧率");
+                    adaptive_fps_cap_.store(0);
+                    adaptive_fps_cap_at_ms_.store(0);
+                }
+            }
+            else if (info.fps > remembered)
+            {
+                log("上次会话因编码阻塞把帧率上限记为 " + std::to_string(remembered) + " fps → 本次按 "
+                    + std::to_string(remembered) + " fps（自适应降帧，120s 后自动恢复）");
+                info.fps = remembered;
+            }
         }
 
         if (info.fps > 0 && info.fps != cap_fps)
@@ -525,9 +542,12 @@ namespace tethrlink::core
         // NAT 映射处于热态不过期；局域网/USB 直连跳过，零额外开销。
         if (udp_fd_ >= 0 && udp_coord_.has_value() && detail::peer_is_wide(peer_ip))
         {
-            const auto fresh = net::resolve_mappings_multi(udp_fd_, 0.65);
+            std::string stun_target;
+            const auto fresh = net::resolve_mappings_multi(udp_fd_, 0.65, &stun_target);
             if (!fresh.empty())
             {
+                if (!stun_target.empty())
+                    udp_coord_->stun_target = stun_target;
                 udp_coord_->external = fresh.front();
                 udp_coord_->stable = true;
                 udp_coord_->extra_externals.assign(fresh.begin() + 1, fresh.end());

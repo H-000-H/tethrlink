@@ -1652,6 +1652,10 @@ class MainActivityV2 : AppCompatActivity() {
     internal var twoFingerLastMoveMs = 0L
     internal var twoFingerVelX = 0f
     internal var twoFingerVelY = 0f
+    /** 双指滚动主轴锁定：0 未定 / 1 纵向 / 2 横向，避免上下滑时手指漂移触发左右滚轮。 */
+    internal var twoFingerScrollAxis = 0
+    internal var twoFingerScrollAccX = 0f
+    internal var twoFingerScrollAccY = 0f
     internal var twoFingerFlingVx = 0f
     internal var twoFingerFlingVy = 0f
     internal var twoFingerFlingActive = false

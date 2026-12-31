@@ -290,7 +290,8 @@ namespace tethrlink::net
         return result;
     }
 
-    auto resolve_mappings_multi(int fd, double total_timeout_s) -> std::vector<Mapping>
+    auto resolve_mappings_multi(int fd, double total_timeout_s, std::string *first_target)
+        -> std::vector<Mapping>
     {
         std::vector<Mapping> out;
         if (fd < 0 || total_timeout_s <= 0.0)
@@ -319,6 +320,8 @@ namespace tethrlink::net
                 == static_cast<ssize_t>(req.size()))
             {
                 ++sent_count;
+                if (first_target && first_target->empty())
+                    *first_target = Ipv4{ip->value}.to_string() + ":" + std::to_string(port);
             }
         }
         if (sent_count == 0)
@@ -465,6 +468,12 @@ namespace tethrlink::net
                     caps.push_back(';');
                 caps += extra_externals[i].to_string();
             }
+        }
+        if (!stun_target.empty())
+        {
+            if (!caps.empty())
+                caps.push_back(',');
+            caps += "stun=" + stun_target;
         }
         // 主机平台标识：客户端据此选择单指输入通路（Linux 走触控板模型，Windows 保留原生触控）。
         if (!caps.empty())
@@ -656,9 +665,12 @@ namespace tethrlink::net
             }
             else
             {
-                const auto mappings = resolve_mappings_multi(fd, std::min(duration_s, 1.0));
+                std::string stun_target;
+                const auto mappings =
+                    resolve_mappings_multi(fd, std::min(duration_s, 1.0), &stun_target);
                 if (!mappings.empty())
                 {
+                    coord.stun_target = stun_target;
                     coord.external = mappings.front();
                     coord.stable = true;
                     for (std::size_t i = 1; i < mappings.size(); ++i)

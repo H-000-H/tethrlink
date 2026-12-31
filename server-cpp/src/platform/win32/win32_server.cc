@@ -247,7 +247,8 @@ namespace tethrlink::win32
         [[nodiscard]] auto encode_udp_coord_line(std::uint16_t port,
                                                  const std::vector<std::string> &locals,
                                                  const std::vector<StunEndpoint> &externals,
-                                                 bool native_touch) -> std::string
+                                                 bool native_touch,
+                                                 const std::string &stun_target = {}) -> std::string
         {
             std::string addrs;
             for (std::size_t i = 0; i < locals.size(); ++i)
@@ -279,6 +280,12 @@ namespace tethrlink::win32
                         caps.push_back(';');
                     caps += externals[i].ip + ":" + std::to_string(externals[i].port);
                 }
+            }
+            if (!stun_target.empty())
+            {
+                if (!caps.empty())
+                    caps.push_back(',');
+                caps += "stun=" + stun_target;
             }
             // 主机平台标识：客户端据此保留 Windows 原生触控单指通路。
             if (!caps.empty())
@@ -1227,9 +1234,10 @@ namespace tethrlink::win32
         const auto connect_hash = core::uname_hash();
         reply.append(reinterpret_cast<const char *>(connect_hash.data()), connect_hash.size());
         std::vector<StunEndpoint> udp_externals;
+        std::string udp_stun_target;
         if (udp_sock != INVALID_SOCKET)
         {
-            udp_externals = probe_stun_mappings(udp_sock, 900);
+            udp_externals = probe_stun_mappings(udp_sock, 900, &udp_stun_target);
             if (!udp_externals.empty())
             {
                 std::string desc;
@@ -1248,7 +1256,7 @@ namespace tethrlink::win32
         }
         reply += (udp_sock != INVALID_SOCKET) ?
                      encode_udp_coord_line(cfg.port, enumerate_local_ipv4s(), udp_externals,
-                                           want_input) :
+                                           want_input, udp_stun_target) :
                      std::format("TLPI1|-|0|0|0|0||{}\n", want_input ? "nt=1,os=win" : "os=win");
 
         if (!send_all_tcp(conn, reinterpret_cast<const std::uint8_t *>(reply.data()), reply.size(),

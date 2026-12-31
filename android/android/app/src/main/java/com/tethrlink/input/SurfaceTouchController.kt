@@ -432,6 +432,9 @@ internal fun MainActivityV2.handleSurfaceTouch(event: MotionEvent): Boolean {
                                 twoFingerScrollActive = true
                                 twoFingerVelX = 0f
                                 twoFingerVelY = 0f
+                                twoFingerScrollAxis = 0
+                                twoFingerScrollAccX = 0f
+                                twoFingerScrollAccY = 0f
                                 twoFingerLastMoveMs = android.os.SystemClock.uptimeMillis()
                                 val startX = pBase?.x ?: pCur.x
                                 val startY = pBase?.y ?: pCur.y
@@ -479,10 +482,22 @@ internal fun MainActivityV2.handleSurfaceTouch(event: MotionEvent): Boolean {
                     )
                     if (pCur != null) {
                         val twoGain = 1.2f * twoFingerSensState.value
-                        val sdx = (pCur.x - twoFingerLastCxNorm) * twoGain
-                        val sdy = (pCur.y - twoFingerLastCyNorm) * twoGain
+                        val rawDx = (pCur.x - twoFingerLastCxNorm) * twoGain
+                        val rawDy = (pCur.y - twoFingerLastCyNorm) * twoGain
                         twoFingerLastCxNorm = pCur.x
                         twoFingerLastCyNorm = pCur.y
+                        twoFingerScrollAccX += rawDx
+                        twoFingerScrollAccY += rawDy
+                        if (twoFingerScrollAxis == 0) {
+                            val ax = kotlin.math.abs(twoFingerScrollAccX)
+                            val ay = kotlin.math.abs(twoFingerScrollAccY)
+                            if (maxOf(ax, ay) >= 0.012f) {
+                                if (ay >= ax * 1.25f) twoFingerScrollAxis = 1
+                                else if (ax >= ay * 1.25f) twoFingerScrollAxis = 2
+                            }
+                        }
+                        val sdx = if (twoFingerScrollAxis == 1) 0f else rawDx
+                        val sdy = if (twoFingerScrollAxis == 2) 0f else rawDy
                         val nowMs = android.os.SystemClock.uptimeMillis()
                         val dt = (nowMs - twoFingerLastMoveMs).coerceIn(4L, 80L).toFloat()
                         twoFingerLastMoveMs = nowMs
@@ -1160,12 +1175,14 @@ internal fun MainActivityV2.stopTwoFingerFling() {
 internal fun MainActivityV2.startTwoFingerFlingIfFast() {
     val idleMs = android.os.SystemClock.uptimeMillis() - twoFingerLastMoveMs
     if (idleMs > 90L) return
-    val speed = kotlin.math.hypot(twoFingerVelX, twoFingerVelY)
+    val fvx = if (twoFingerScrollAxis == 1) 0f else twoFingerVelX
+    val fvy = if (twoFingerScrollAxis == 2) 0f else twoFingerVelY
+    val speed = kotlin.math.hypot(fvx, fvy)
     if (speed < 0.00035f) return
     val maxSpeed = 0.009f
     val scale = if (speed > maxSpeed) maxSpeed / speed else 1f
-    twoFingerFlingVx = twoFingerVelX * scale
-    twoFingerFlingVy = twoFingerVelY * scale
+    twoFingerFlingVx = fvx * scale
+    twoFingerFlingVy = fvy * scale
     twoFingerFlingActive = true
     inputHandler.removeCallbacks(twoFingerFlingRunnable)
     inputHandler.postDelayed(twoFingerFlingRunnable, 16L)

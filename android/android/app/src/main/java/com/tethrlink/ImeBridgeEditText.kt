@@ -40,8 +40,10 @@ class ImeBridgeEditText @JvmOverloads constructor(
         super.onCreateInputConnection(outAttrs)
         // 布局里原来是 textVisiblePassword|textNoSuggestions，中文输入法在这个模式下
         // 会被迫切到英文直出。这里改回普通文本，让中文 IME 正常工作在我们的内存预编辑上。
-        outAttrs.inputType = EditorInfo.TYPE_CLASS_TEXT
-        outAttrs.imeOptions = EditorInfo.IME_FLAG_NO_EXTRACT_UI or EditorInfo.IME_FLAG_NO_FULLSCREEN
+        outAttrs.inputType = EditorInfo.TYPE_CLASS_TEXT or
+            EditorInfo.TYPE_TEXT_FLAG_NO_SUGGESTIONS
+        outAttrs.imeOptions = EditorInfo.IME_FLAG_NO_EXTRACT_UI or
+            EditorInfo.IME_FLAG_NO_FULLSCREEN or EditorInfo.IME_ACTION_DONE
         return ImeBridgeConnection(this)
     }
 
@@ -62,16 +64,18 @@ class ImeBridgeEditText @JvmOverloads constructor(
             return true
         }
 
-        override fun setComposingRegion(start: Int, end: Int): Boolean = true
+        override fun setComposingRegion(start: Int, end: Int): Boolean {
+            // 预编辑区域没有可查询的本地文本，保持为空串即可，避免 IME 误以为远端已有未提交文本。
+            composing = ""
+            return true
+        }
 
         override fun finishComposingText(): Boolean {
-            // Android 契约：finishComposingText 表示"当前文本保持原样落定、去掉组字标记"。
-            // 有内存预编辑串时按 commit 发送一次，兼容用 setComposingText+finish 提交的 IME。
-            if (composing.isNotEmpty()) {
-                val tail = composing
-                composing = ""
-                onCommitText?.invoke(tail)
-            }
+            // 只丢弃预编辑串，**绝不把未选定的拼音/预编辑内容发到远端**。
+            // 中文输入法在收起键盘、失焦、取消组字或替换候选前都可能调用 finishComposingText，
+            // 之前这里把 composing 当提交发出去，导致半截拼音进入远端输入框；随后 IME 的
+            // 清理动作又触发 deleteSurroundingText，把已经输入的内容一起删掉。
+            composing = ""
             return true
         }
 

@@ -34,6 +34,8 @@ class PeerCoordinate(
     val fastMac: Boolean = false,
     /** 服务端主机平台（caps `os=linux` / `os=win`）；老服务端未下发时为 null。 */
     val hostOs: String? = null,
+    /** 服务端实际用来钉定其 NAT 出口的首个 STUN 目标（caps `stun=ip:port`）；客户端发同一目标即可对齐出口。 */
+    val serverStunTarget: Pair<String, Int>? = null,
 ) {
     val hasExternal: Boolean get() = !externalIp.isNullOrBlank() && externalPort > 0
 
@@ -87,6 +89,19 @@ class PeerCoordinate(
                             }
                         }
                     }
+                    var stunTarget: Pair<String, Int>? = null
+                    for (item in capItems) {
+                        if (!item.startsWith("stun=")) continue
+                        val tok = item.substring(5).trim()
+                        val colon = tok.lastIndexOf(':')
+                        if (colon <= 0) continue
+                        val h = tok.substring(0, colon).trim()
+                        val p = tok.substring(colon + 1).trim().toIntOrNull() ?: 0
+                        if (h.isNotEmpty() && p in 1..65535) {
+                            stunTarget = h to p
+                            break
+                        }
+                    }
                     PeerCoordinate(
                         externalIp = parts[1].takeIf { it != "-" && it.isNotEmpty() },
                         externalPort = parts[2].toIntOrNull() ?: 0,
@@ -98,6 +113,7 @@ class PeerCoordinate(
                         udpInput = capItems.any { it == "uinput=1" },
                         fastMac = capItems.any { it == "fmac=1" },
                         hostOs = capItems.firstOrNull { it.startsWith("os=") }?.substring(3),
+                        serverStunTarget = stunTarget,
                     )
                 } else {
                     PeerCoordinate(

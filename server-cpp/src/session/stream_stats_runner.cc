@@ -6,6 +6,7 @@
 #include <unistd.h>
 
 #include <algorithm>
+#include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <deque>
@@ -291,9 +292,10 @@ namespace tethrlink::core
             if (adapt_fps_field && floor_kbps > 0 && proc_ptr != nullptr)
             {
                 ++secs_since_fps_drop;
-                const bool congested_at_fps =
-                    st->peak_stall_ms > 120.0
-                    || (udp_active && (latest_cdrop_delta > 0 || latest_crtt > 320));
+                // 仅当 P2P UDP 本身确实拥塞且编码同时阻塞时才降帧；
+                // 其他录屏软件（如 ToDesk）抢占采集/硬编导致的短暂阻塞不能直接锁死帧率。
+                const bool ue_congested = udp_active && (latest_cdrop_delta > 0 || latest_crtt > 320);
+                const bool congested_at_fps = ue_congested && st->peak_stall_ms > 180.0;
                 if (congested_at_fps)
                     ++fps_stall_streak;
                 else
@@ -308,6 +310,9 @@ namespace tethrlink::core
                     fps_stall_streak = 0;
                     secs_since_fps_drop = 0;
                     adaptive_fps_cap_.store(next_fps);
+                    adaptive_fps_cap_at_ms_.store(
+                        std::chrono::duration_cast<std::chrono::milliseconds>(
+                            std::chrono::steady_clock::now().time_since_epoch()).count());
                     log("链路持续拥塞（P95=" + std::to_string(latest_crtt) + "ms，峰值阻塞 "
                         + std::to_string(static_cast<int>(st->peak_stall_ms))
                         + "ms，码率已在底线）→ 帧率上限记为 " + std::to_string(next_fps)

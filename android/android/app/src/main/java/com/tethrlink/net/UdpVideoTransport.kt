@@ -54,6 +54,8 @@ class UdpVideoTransport(
     private val onServerStopped: () -> Unit = {},
     /** 服务端声明支持 `fmac=1` 时启用 SipHash-2-4 快速分片校验（零 JNI）。 */
     private val enableFastMac: Boolean = false,
+    /** 服务端握手下发的 STUN 目标 ip:port（它用来钉定服务端出口的那个目标），客户端照发同一目标即可对齐出口。 */
+    private val serverStunTarget: Pair<String, Int>? = null,
 ) {
 
     companion object {
@@ -225,6 +227,7 @@ class UdpVideoTransport(
     @Volatile private var clientExternalsProbed = false
     @Volatile private var punchedTargets: Set<String> = emptySet()
     @Volatile private var cachedExtendedPoke: ByteArray = POKE
+    private val probedExternals = ArrayList<Pair<ByteArray, Int>>(8)
     private val punchCodec by lazy { Rudp.Codec(macKey, enableFastMac) }
     /** 仅供收包 worker 线程内 punchCodec.openInto 复用的零分配验签结果。 */
     private val inputVerifyPkt = Rudp.Packet()
@@ -391,13 +394,15 @@ class UdpVideoTransport(
         if (targets.size > 1)
             onLog("并行打洞 ${targets.size} 个候选：${targets.joinToString(" / ") { it.toString() }}")
 
-        // 打公网/跨出口端点前，用同一个已绑定的 UDP 通道并行探测一次客户端自身的外网映射，
-        // 附在 "TLP2P" 后发给服务端，解决校园网 AP 隔离下 DNAT-无-SNAT 无法回包的问题。
-        val pokeBytes = if (allowExtendedPoke && !allDirect) {
+        // 打公网/跨出口端点前，先快速找与服务端公网映射同出口的 STUN 目标，
+        // 用真实打洞 socket 首发该目标把 NAT 出口钉在同一出口；**不等 STUN 回包**就立刻发 POKE，
+        // 避免校园网多出口 / DNS 慢时把服务端 2.6s 的 POKE 等待窗耗尽。
+        val useExtended = allowExtendedPoke && !allDirect
+        val pokeBytes = if (useExtended) {
             val serverExtIps = targets.mapNotNull { ep ->
                 ep.address.hostAddress?.takeIf { isPublicRoutableIpv4(it) }
             }.toSet()
-            ensureExtendedPoke(ch, sel, serverExtIps)
+            prepareExitPoke(ch, serverExtIps)
         } else {
             POKE
         }
@@ -406,11 +411,17 @@ class UdpVideoTransport(
         val buf = ByteArray(MAX_DATAGRAM + 64)
         val byteBuf = ByteBuffer.wrap(buf)
         val sink = ArrayList<Rudp.Assembled>(4)
-        val pokeBuf = ByteBuffer.wrap(pokeBytes)
         val targetSocks = targets.map { it to it.toSocketAddress() }
 
         while (System.currentTimeMillis() < deadline) {
             try {
+                // STUN 回包到达后 handleDatagram 会更新 cachedExtendedPoke，后续 POKE 自动携带外网映射。
+                val currentPoke = if (useExtended && cachedExtendedPoke.size > POKE.size) {
+                    cachedExtendedPoke
+                } else {
+                    pokeBytes
+                }
+                val pokeBuf = ByteBuffer.wrap(currentPoke)
                 for ((_, sa) in targetSocks) {
                     pokeBuf.rewind()
                     ch.send(pokeBuf, sa)
@@ -471,6 +482,9 @@ class UdpVideoTransport(
         channel = null
         peer = null
         punchedTargets = emptySet()
+        clientExternalsProbed = false
+        cachedExtendedPoke = POKE
+        probedExternals.clear()
         runCatching { sel?.wakeup() }
         if (t != null && t !== Thread.currentThread()) {
             // 不等它：唤醒 selector 后收包线程立刻退出，join 只会拖慢界面。
@@ -814,6 +828,18 @@ class UdpVideoTransport(
     ) {
         if (len <= 0) return
 
+        // 打洞期间同 socket 发过 STUN 对齐出口：STUN 回包源地址不是对端，必须在 peer 校验前解析，
+        // 记录客户端真实外网映射并升级扩展 POKE。
+        if (len >= 20 && buf[0] == 0.toByte() && buf[1] == 0x01.toByte()
+            && buf[4] == 0x21.toByte() && buf[5] == 0x12.toByte()
+            && buf[6] == 0xA4.toByte() && buf[7] == 0x42.toByte()
+        ) {
+            parseStunResponse(buf, len)?.let { mapped ->
+                rememberExternalMapping(mapped)
+            }
+            return
+        }
+
         // 常规路径只认 peer；在校园网 DNAT-无-SNAT 场景下，入站源地址可能是服务端内网 IP，
         // 而出站 peer 是服务端公网映射 —— 首次验签通过后缓存回包源地址，后续 O(1) 放行（零重复验签）。
         val p = peer
@@ -989,68 +1015,6 @@ class UdpVideoTransport(
     /** 校园网按“目标”为每个本地 UDP 端口固定一个出口 NAT。先并行拿多个临时 socket
      *  探明哪个 STUN 目标能得到与服务端公网映射相同的出口 IP，再让真实打洞 socket
      *  首发同一个目标，避免两端落在不同出口导致跨出口回包不通。 */
-    private fun findStunForExit(
-        targetIps: Set<String>,
-        servers: List<Pair<String, Int>>,
-    ): Pair<String, Int>? {
-        if (targetIps.isEmpty()) return null
-        data class Probe(
-            val server: Pair<String, Int>,
-            val ch: DatagramChannel,
-            val tid: ByteArray,
-        )
-        val probes = ArrayList<Probe>(servers.size)
-        val sel = runCatching { Selector.open() }.getOrNull() ?: return null
-        val rng = java.security.SecureRandom()
-        try {
-            for ((host, port) in servers) {
-                val addr = runCatching { InetAddress.getByName(host) }.getOrNull() ?: continue
-                val ch = runCatching {
-                    DatagramChannel.open().also { dc ->
-                        dc.configureBlocking(false)
-                        dc.socket().bind(InetSocketAddress(0))
-                        dc.register(sel, SelectionKey.OP_READ)
-                    }
-                }.getOrNull() ?: continue
-                val tid = ByteArray(12).also { rng.nextBytes(it) }
-                val req = ByteArray(20)
-                req[0] = 0x00; req[1] = 0x01
-                req[4] = 0x21; req[5] = 0x12; req[6] = 0xA4.toByte(); req[7] = 0x42
-                System.arraycopy(tid, 0, req, 8, 12)
-                runCatching { ch.send(ByteBuffer.wrap(req), InetSocketAddress(addr, port)) }
-                probes.add(Probe(Pair(host, port), ch, tid))
-            }
-            val deadline = System.currentTimeMillis() + 520L
-            val buf = ByteArray(512)
-            val bb = ByteBuffer.wrap(buf)
-            var matched: Pair<String, Int>? = null
-            outer@ while (System.currentTimeMillis() < deadline && matched == null) {
-                val rem = deadline - System.currentTimeMillis()
-                if (rem <= 0) break
-                val ready = runCatching { sel.select(rem) }.getOrDefault(0)
-                if (ready <= 0) break
-                for (key in sel.selectedKeys()) {
-                    val ch = key.channel() as? DatagramChannel ?: continue
-                    while (true) {
-                        bb.clear()
-                        val src = runCatching { ch.receive(bb) }.getOrNull() ?: break
-                        val mapped = parseStunResponse(buf, bb.position()) ?: continue
-                        val ip = mapped.first.joinToString(".") { (it.toInt() and 0xFF).toString() }
-                        if (ip in targetIps) {
-                            matched = probes.firstOrNull { it.ch === ch }?.server
-                            break@outer
-                        }
-                    }
-                }
-                sel.selectedKeys().clear()
-            }
-            return matched
-        } finally {
-            for (p in probes) runCatching { p.ch.close() }
-            runCatching { sel.close() }
-        }
-    }
-
     private fun stunRequest(tid: ByteArray): ByteArray {
         val req = ByteArray(20)
         req[0] = 0x00; req[1] = 0x01
@@ -1059,90 +1023,47 @@ class UdpVideoTransport(
         return req
     }
 
-    private fun ensureExtendedPoke(
-        ch: DatagramChannel,
-        sel: Selector,
-        serverExtIps: Set<String> = emptySet(),
-    ): ByteArray {
+    /**
+     * 对齐出口：服务端在握手 caps 里告知它自己钉定出口用的 STUN 目标（`stun=ip:port`），
+     * 客户端用同一目标首发一次 STUN 把自己的 NAT 出口钉到同一路由出口，然后立刻发 POKE。
+     * 不再在客户端硬编码/猜测 STUN 地址和端口；服务端换 STUN 时客户端自动跟随。
+     * 不等待 STUN 回包：首发即完成钉定，回包在打洞循环里异步收并升级扩展 POKE。
+     */
+    private fun prepareExitPoke(ch: DatagramChannel, serverExtIps: Set<String>): ByteArray {
         if (clientExternalsProbed) return cachedExtendedPoke
-
-        // 节点分散到多个目标网络（覆盖校园网按目标分路由的多个出口），失效节点不再拖满等待：
-        // 收到首个响应后再收集 280ms（覆盖慢出口 ~200ms RTT 差）即返回；探测空结果不缓存，下次重试可自动发现新出口。
-        val allServers = listOf(
-            "stun.cloudflare.com" to 3478,
-            "106.12.251.193" to 3478,        // B 站国内节点（约 50ms）
-            "stun.chat.bilibili.com" to 3478,// 域名跟随 DNS 更新
-            "77.72.169.211" to 3478,
-            "stun.linphone.org" to 3478,
-            "stun.voipzoom.com" to 3478,
-            "46.225.95.169" to 443,
-            "stun.hot-chilli.net" to 3478,
-            "stun.antisip.com" to 3478,
-            "stun.sipnet.net" to 3478,
-            "stun.miwifi.com" to 3478,
-        )
-        // 优先让本 socket 落在与服务端映射相同的校园网出口（同一 NAT 内可回环直通）。
-        val matched = findStunForExit(serverExtIps, allServers)
-        val stunServers = if (matched != null) listOf(matched) else allServers
-        onLog(if (matched != null) "对齐服务端出口，使用 STUN 目标 ${matched.first}:${matched.second}" else "未发现同出口 STUN 目标，继续探测")
-        val rng = java.security.SecureRandom()
-        var sent = 0
-        for ((host, port) in stunServers) {
-            val addr = runCatching { InetAddress.getByName(host) }.getOrNull() ?: continue
-            val req = stunRequest(ByteArray(12).also { rng.nextBytes(it) })
-            runCatching {
-                ch.send(ByteBuffer.wrap(req), InetSocketAddress(addr, port))
-                sent++
-            }
+        val target = serverStunTarget ?: return POKE
+        val addr = runCatching { InetAddress.getByName(target.first) }.getOrNull() ?: return POKE
+        val tid = ByteArray(12).also { java.security.SecureRandom().nextBytes(it) }
+        runCatching {
+            ch.send(ByteBuffer.wrap(stunRequest(tid)), InetSocketAddress(addr, target.second))
         }
-        if (sent == 0) return POKE
+        onLog("对齐服务端出口：首发服务端同款 STUN ${target.first}:${target.second} 后立即打洞")
+        return POKE
+    }
 
-        val found = ArrayList<Pair<ByteArray, Int>>(8)
-        val buf = ByteArray(512)
-        val bb = ByteBuffer.wrap(buf)
-        val deadline = System.currentTimeMillis() + 600L
-        var got = 0
-        var lastRxAt = 0L
-        while (got < sent) {
-            val now = System.currentTimeMillis()
-            val stopAt = if (got > 0 && lastRxAt > 0) minOf(deadline, lastRxAt + 280L) else deadline
-            val rem = stopAt - now
-            if (rem <= 0) break
-            val ready = runCatching { sel.select(rem) }.getOrDefault(0)
-            if (ready <= 0) break
-            sel.selectedKeys().clear()
-            while (true) {
-                bb.clear()
-                val src = runCatching { ch.receive(bb) }.getOrNull() ?: break
-                val len = bb.position()
-                if (len < 20) continue
-                val mapped = parseStunResponse(buf, len) ?: continue
-                got++
-                lastRxAt = System.currentTimeMillis()
-                if (found.none { it.second == mapped.second && it.first.contentEquals(mapped.first) }) {
-                    found.add(mapped)
+    /** 打洞循环收到 STUN 回包时记录真实外网映射，并升级后续 POKE 为带扩展端点的格式。 */
+    private fun rememberExternalMapping(mapped: Pair<ByteArray, Int>) {
+        synchronized(probedExternals) {
+            if (probedExternals.none { it.second == mapped.second && it.first.contentEquals(mapped.first) }) {
+                if (probedExternals.size < 8) probedExternals.add(mapped)
+                val count = probedExternals.size
+                val ext = ByteArray(POKE.size + count * 6)
+                System.arraycopy(POKE, 0, ext, 0, POKE.size)
+                for (i in 0 until count) {
+                    val (ip4, p) = probedExternals[i]
+                    val off = POKE.size + i * 6
+                    System.arraycopy(ip4, 0, ext, off, 4)
+                    ext[off + 4] = ((p ushr 8) and 0xFF).toByte()
+                    ext[off + 5] = (p and 0xFF).toByte()
                 }
+                cachedExtendedPoke = ext
+                clientExternalsProbed = true
+                val desc = probedExternals.joinToString(" / ") { (ip4, p) ->
+                    "${ip4[0].toInt() and 0xFF}.${ip4[1].toInt() and 0xFF}.${ip4[2].toInt() and 0xFF}.${ip4[3].toInt() and 0xFF}:$p"
+                }
+                onLog("客户端 UDP 公网出口：$desc")
             }
         }
-        if (found.isNotEmpty()) {
-            clientExternalsProbed = true
-            val count = minOf(found.size, 8)
-            val ext = ByteArray(POKE.size + count * 6)
-            System.arraycopy(POKE, 0, ext, 0, POKE.size)
-            for (i in 0 until count) {
-                val (ip4, p) = found[i]
-                val off = POKE.size + i * 6
-                System.arraycopy(ip4, 0, ext, off, 4)
-                ext[off + 4] = ((p ushr 8) and 0xFF).toByte()
-                ext[off + 5] = (p and 0xFF).toByte()
-            }
-            cachedExtendedPoke = ext
-            val desc = found.take(count).joinToString(" / ") { (ip4, p) ->
-                "${ip4[0].toInt() and 0xFF}.${ip4[1].toInt() and 0xFF}.${ip4[2].toInt() and 0xFF}.${ip4[3].toInt() and 0xFF}:$p"
-            }
-            onLog("客户端 UDP 公网出口：$desc")
-        }
-        return cachedExtendedPoke
     }
 
     private fun parseStunResponse(buf: ByteArray, len: Int): Pair<ByteArray, Int>? {
