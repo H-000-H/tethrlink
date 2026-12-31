@@ -173,18 +173,18 @@ namespace tethrlink::stream
             const std::string cuda_fmt = use_p010 ? "P010_10LE" : (use_y444 ? "Y444" : "NV12");
             const std::string out_fmt = use_p010 ? "P010_10LE" : src_fmt;
 
-            const std::string fps_caps =
-                " ! video/x-raw,format=" + out_fmt + ",framerate=" + std::to_string(opt.fps) + "/1";
+            // 不能用固定 framerate：去掉合成器后没有元素负责补帧/改帧率，
+            // 强制固定帧率会让可变帧率的 pipewiresrc 协商失败（管线进不了 PLAYING）。
+            // 源端已由 max-framerate 限制上限，编码器按真实采集节奏收帧即可。
+            const std::string fps_caps = " ! video/x-raw,format=" + out_fmt;
             // leaky=downstream：拥塞时丢弃队列里的旧帧、保留最新帧（upstream 会丢新帧保旧帧）。
             const std::string tail_queue =
                 " ! queue max-size-buffers=1 max-size-time=0 max-size-bytes=0"
                 " leaky=downstream";
-            const std::string gl_fps_caps = " ! video/x-raw(memory:GLMemory),format=" + src_fmt
-                                          + ",framerate=" + std::to_string(opt.fps) + "/1";
+            const std::string gl_fps_caps = " ! video/x-raw(memory:GLMemory),format=" + src_fmt;
             const std::string cuda_upload =
                 (use_p010 || use_y444) ? " ! cudaupload ! cudaconvert" : " ! cudaupload";
-            const std::string cuda_fps_caps = " ! video/x-raw(memory:CUDAMemory),format=" + cuda_fmt
-                                            + ",framerate=" + std::to_string(opt.fps) + "/1";
+            const std::string cuda_fps_caps = " ! video/x-raw(memory:CUDAMemory),format=" + cuda_fmt;
             const std::string gl_dl_convert = (out_fmt != src_fmt) ? " ! videoconvert" : "";
 
             // 单路采集不需要合成器：挂 glvideomixer/compositor 会被固定 framerate
