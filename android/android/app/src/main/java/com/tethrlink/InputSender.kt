@@ -613,31 +613,55 @@ internal fun MainActivityV2.pumpInputWrites(out: java.io.OutputStream) {
         }
     }
 
-    /** 开/关平板原生键盘（悬浮 ⌨ 与菜单按钮共用）。 */
-internal fun MainActivityV2.toggleIme() {
+    /** 软键盘当前是否真的显示（imeActive 只是用户意图；息屏/锁屏后系统会把手势隐藏的键盘收掉）。 */
+internal fun MainActivityV2.isImeVisibleNow(): Boolean {
+        val rect = android.graphics.Rect()
+        imeEdit.getWindowVisibleDisplayFrame(rect)
+        val root = imeEdit.rootView
+        val rootH = (root?.height ?: 0).takeIf { it > 0 } ?: resources.displayMetrics.heightPixels
+        return imeEdit.hasFocus() && (rootH - rect.bottom) > (rootH * 0.15).toInt()
+    }
+
+    /** 显示并聚焦平板软键盘（恢复 imeActive 状态）。 */
+internal fun MainActivityV2.showImeKeyboard() {
         val imm = getSystemService(android.content.Context.INPUT_METHOD_SERVICE)
             as android.view.inputmethod.InputMethodManager
-        android.util.Log.i("TethrLink", "ime toggle: active=$imeActive")
-        if (imeActive) {
-            imeActive = false
-            imeEdit.clearFocus()
-            imm.hideSoftInputFromWindow(imeEdit.windowToken, 0)
+        imeActive = true
+        imeForwarded = 0
+        imeEdit.setText("")
+        // 触摸模式下必须用 requestFocusFromTouch，否则焦点不落在
+        // 视图上，IMM 会用 fallback 连接弹键盘（mServedView=null），
+        // 输入法打的字根本到不了我们的 TextWatcher
+        imeEdit.isFocusableInTouchMode = true
+        imeEdit.requestFocusFromTouch()
+        val show = {
+            val shown = imm.showSoftInput(imeEdit, 0)
+            android.util.Log.i("TethrLink",
+                "ime show: shown=$shown focus=${imeEdit.hasFocus()} winToken=${imeEdit.windowToken != null}")
+            shown
+        }
+        imeEdit.postDelayed({ if (!show()) imeEdit.postDelayed({ show() }, 400) }, 150)
+    }
+
+    /** 收起平板软键盘并清除 imeActive 状态。 */
+internal fun MainActivityV2.hideImeKeyboard() {
+        val imm = getSystemService(android.content.Context.INPUT_METHOD_SERVICE)
+            as android.view.inputmethod.InputMethodManager
+        imeActive = false
+        imeEdit.clearFocus()
+        imm.hideSoftInputFromWindow(imeEdit.windowToken, 0)
+    }
+
+    /** 开/关平板原生键盘（悬浮 ⌨ 与菜单按钮共用）。 */
+internal fun MainActivityV2.toggleIme() {
+        android.util.Log.i("TethrLink",
+            "ime toggle: active=$imeActive visible=${isImeVisibleNow()}")
+        // 以**实际可见性**为准：息屏/锁屏后 imeActive 可能仍为 true 但系统已隐藏键盘，
+        // 此时点 ⌨ 应该重新弹出键盘，而不是逻辑上再"关闭"一次。
+        if (imeActive && isImeVisibleNow()) {
+            hideImeKeyboard()
         } else {
-            imeActive = true
-            imeForwarded = 0
-            imeEdit.setText("")
-            // 触摸模式下必须用 requestFocusFromTouch，否则焦点不落在
-            // 视图上，IMM 会用 fallback 连接弹键盘（mServedView=null），
-            // 输入法打的字根本到不了我们的 TextWatcher
-            imeEdit.isFocusableInTouchMode = true
-            imeEdit.requestFocusFromTouch()
-            val show = {
-                val shown = imm.showSoftInput(imeEdit, 0)
-                android.util.Log.i("TethrLink",
-                    "ime show: shown=$shown focus=${imeEdit.hasFocus()} winToken=${imeEdit.windowToken != null}")
-                shown
-            }
-            imeEdit.postDelayed({ if (!show()) imeEdit.postDelayed({ show() }, 400) }, 150)
+            showImeKeyboard()
         }
     }
 

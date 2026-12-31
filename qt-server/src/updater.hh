@@ -45,8 +45,10 @@ namespace tl
     private:
         void finish(bool ok, const QString &message);
         void handleReleaseJson(class QNetworkReply *reply);
-        void downloadSums(const QUrl &url, const QString &assetName, const QUrl &assetUrl,
-                          const QString &tempDir);
+        /** API 403（匿名限流）/失败时的兜底：走 GitHub Releases 页面跳转取最新 tag。 */
+        void checkLatestPage();
+        void beginAssetDownload(const QString &assetName, const QString &assetUrl,
+                                const QString &sumsUrl, const QString &latest);
         void downloadAsset(const QUrl &assetUrl, const QString &tempDir,
                            const QString &assetName, const QString &expectedSha,
                            const QString &version);
@@ -60,6 +62,8 @@ namespace tl
         bool install_ = false;
         bool restart_ = false;
         bool finishedOnce_ = false;
+        bool defaultApi_ = false;
+        bool webFallbackTried_ = false;
         Result result_;
     };
 

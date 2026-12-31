@@ -43,6 +43,7 @@ namespace tl
         void appendExternalLog(const QString &line) { appendLog(line); }
         void setUpdaterBusy(bool busy);
         void setUpdateStatus(const QString &text);
+        void refreshAutostartUi();
 
     signals:
         void checkUpdateRequested();
@@ -120,6 +121,11 @@ namespace tl
         // 软件更新 UI
         ui::ActionRow *updateRow_ = nullptr;
         QPushButton *updateBtn_ = nullptr;
+
+        // 开机自启动（锁屏可运行）
+        ui::ActionRow *autostartRow_ = nullptr;
+        ui::Switch *autostartSwitch_ = nullptr;
+        bool autostartUpdating_ = false;
 
         ui::StatTile *dFps_ = nullptr;
         ui::StatTile *dDrop_ = nullptr;

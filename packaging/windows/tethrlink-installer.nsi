@@ -10,6 +10,8 @@
   !define ICONFILE "qt-server\packaging\tethrlink-server.ico"
 !endif
 
+!include "LogicLib.nsh"
+
 Unicode true
 OutFile "${OUTFILE}"
 Icon "${ICONFILE}"
@@ -20,5 +22,10 @@ SilentInstall silent
 Section "Install"
   SetOutPath "$INSTDIR"
   File /r "${BUNDLEDIR}\*.*"
-  Exec '"$INSTDIR\tethrlink-server.exe"'
+  ; 安装开机自启动（优先注册系统服务：开机运行，锁屏/登录界面可输入密码）。
+  ; 退出码 0 表示服务已启动；其余情况（如取消 UAC/降级 Run 键）立即启动一次。
+  ExecWait '"$INSTDIR\tethrlink-server.exe" --install-autostart' $0
+  ${If} $0 != 0
+    Exec '"$INSTDIR\tethrlink-server.exe"'
+  ${EndIf}
 SectionEnd

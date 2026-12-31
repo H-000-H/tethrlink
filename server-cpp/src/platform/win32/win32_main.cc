@@ -15,6 +15,7 @@
 #include <string>
 #include <string_view>
 
+#include "platform/win32/win32_autostart.hh"
 #include "platform/win32/win32_control.hh"
 #include "platform/win32/win32_server.hh"
 
@@ -45,6 +46,9 @@ namespace
         std::println("  --codec=h264|h265    首选编码器（默认 h264）");
         std::println("  --psk=SECRET         共享密钥（至少 16 字节，亦可设 TETHRLINK_PSK）");
         std::println("  --no-udp             关闭 UDP 直推，强制走 TCP");
+        std::println("  --install-autostart  安装开机自启动（系统服务，锁屏/登录界面可运行并输入密码）");
+        std::println("  --uninstall-autostart 卸载开机自启动");
+        std::println("  --autostart-status   查看开机自启动状态");
     }
 
 }  // namespace
@@ -54,6 +58,24 @@ int main(int argc, char **argv)
     SetConsoleOutputCP(CP_UTF8);
     (void)std::setvbuf(stdout, nullptr, _IONBF, 0);
     (void)std::setvbuf(stderr, nullptr, _IONBF, 0);
+
+    if (argc >= 2)
+    {
+        const std::string_view a1(argv[1]);
+        if (a1 == "--service")
+            return tethrlink::win32::service_run();
+        if (a1 == "--install-autostart")
+            return tethrlink::win32::autostart_install();
+        if (a1 == "--uninstall-autostart")
+            return tethrlink::win32::autostart_uninstall();
+        if (a1 == "--autostart-status")
+            return tethrlink::win32::autostart_status();
+        if (a1 == "--autostart-install-elevated")
+            return tethrlink::win32::autostart_install_elevated(false);
+        if (a1 == "--autostart-uninstall-elevated")
+            return tethrlink::win32::autostart_install_elevated(true);
+    }
+
     // 启用 Per-Monitor-V2 DPI 感知：确保 DXGI 坐标、SendInput、InjectTouchInput 全按物理像素对齐
     (void)SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
     // 将 Windows 系统时钟粒度收紧到 1ms（Sunshine/OBS 标配）
@@ -79,6 +101,10 @@ int main(int argc, char **argv)
         if (arg == "--no-udp")
         {
             cfg.enable_udp = false;
+        }
+        else if (arg == "--autostart" || arg == "--service-child")
+        {
+            // 由开机自启动 / 系统服务拉起时附带，无额外语义。
         }
         else if (arg.starts_with("--port="))
         {

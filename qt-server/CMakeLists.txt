@@ -96,6 +96,8 @@ add_executable(tethrlink-server ${TL_GUI_FLAG}
     src/ui/server_widgets.hh
     src/updater.cc
     src/updater.hh
+    src/autostart.cc
+    src/autostart.hh
     ${TL_ICON_RESOURCES}
 )
 

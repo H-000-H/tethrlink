@@ -3,6 +3,7 @@ package com.tethrlink
 import com.tethrlink.connect.applySettingsToUi
 import com.tethrlink.connect.startDiscoveryListener
 import com.tethrlink.settings.addrFor
+import com.tethrlink.settings.prefs
 import com.tethrlink.settings.saveAddrFor
 import com.tethrlink.settings.saveBitrate
 import com.tethrlink.settings.saveFps
@@ -11,6 +12,7 @@ import com.tethrlink.settings.saveMode
 import com.tethrlink.settings.saveResolution
 import com.tethrlink.settings.saveScale
 import com.tethrlink.settings.savedMode
+import com.tethrlink.ui.isTailscaleAddress
 import java.net.InetSocketAddress
 import java.net.Socket
 import kotlinx.coroutines.Dispatchers
@@ -109,8 +111,53 @@ import kotlinx.coroutines.withContext
             val longSide = maxOf(dm.widthPixels, dm.heightPixels)
 
             // ── 推荐规则：以**实测吞吐**为主，RTT/抖动只做修正 ──────────
-            // 带宽换算成码率留 30% 余量（编码有波动，链路也会被别人抢）。
-            val eff = if (thrMbps > 0) thrMbps else 0.0
+            // 但 Tailscale / VPN 组网地址只承载握手和控制连接，实际视频走
+            // P2P UDP 直连；拿组网中继的 TCP 测速当上限会把好链路误判成
+            // 弱网（例如中继 1~3Mbps → 推荐 30fps/720p/2Mbps）。此时按
+            // 最近一次真实 P2P 会话的 RTT/码率，或 P2P 直连档位下限评估。
+            val overlayTarget = targetMode == "tail" ||
+                runCatching { isTailscaleAddress(host) || isLocalVpnOverlayPeer(host) }
+                    .getOrDefault(false)
+            var eff = if (thrMbps > 0) thrMbps else 0.0
+            var rttForFps = rttMs
+            var p2pNote: String? = null
+            if (overlayTarget) {
+                val lastAt = prefs().getLong("p2p_last_at", 0L)
+                val lastRtt = prefs().getInt("p2p_last_rtt", -1)
+                val lastFps = prefs().getInt("p2p_last_fps", 0)
+                val lastKbps = prefs().getInt("p2p_last_kbps", 0)
+                val fresh = lastAt > 0 &&
+                    System.currentTimeMillis() - lastAt <= 24L * 3600L * 1000L &&
+                    lastRtt > 0
+                val p2pFloor = if (fresh && lastKbps > 0) {
+                    maxOf(lastKbps / 1000.0 * 1.5, 15.0)
+                } else {
+                    25.0
+                }
+                eff = maxOf(eff, p2pFloor)
+                rttForFps = if (fresh) {
+                    val tcp = rttMs.takeIf { it > 0 } ?: lastRtt.toLong()
+                    minOf(tcp, lastRtt.toLong())
+                } else if (rttMs > 0) {
+                    minOf(rttMs, 45L)
+                } else {
+                    45L
+                }
+                val enN = englishState.value
+                p2pNote = if (fresh) {
+                    if (enN) "P2P video link (last session): RTT ${lastRtt}ms" +
+                        (if (lastKbps > 0) ", ${lastKbps / 1000} Mbps" else "") +
+                        (if (lastFps > 0) ", ${lastFps} fps" else "") +
+                        ". Overlay TCP test is relay-limited and not used as the video cap."
+                    else "P2P 视频链路（最近一次会话实测）：RTT ${lastRtt}ms" +
+                        (if (lastKbps > 0) "、${lastKbps / 1000}Mbps" else "") +
+                        (if (lastFps > 0) "、${lastFps}fps" else "") +
+                        "；组网 TCP 测速经中继受限，不作为视频上限。"
+                } else {
+                    if (enN) "Overlay address is used for handshake/control only; video runs over P2P UDP. Recommending with the P2P direct profile (≥25 Mbps / low RTT)."
+                    else "组网地址只用于握手/控制，视频走 P2P UDP 直连；按 P2P 直连档位（≥25Mbps / 低延迟）评估。"
+                }
+            }
             val bitrate = when {
                 eff <= 0    -> 3000
                 // 下限 500k 而不是 1000k：弱网实测 0.3Mbps 时，
@@ -120,7 +167,7 @@ import kotlinx.coroutines.withContext
             // 帧率同时受**带宽**和**延迟**约束：
             // 带宽够但 RTT 高（典型 Tailscale / 弱信号）时，120fps 只会让
             // 每帧都更晚到、抖动更明显 —— 降到 60 反而更顺。
-            val highFpsOk = rttMs <= 0 || rttMs <= 60
+            val highFpsOk = rttForFps <= 0 || rttForFps <= 60
             // 可选档位只有 30/60/90/120/144 —— 推荐值必须落在这些档上，
             // 否则"推荐 50fps"这种值用户根本选不了。
             // 取「不超过实际刷新率的最大档」；都不满足时退到 30。
@@ -147,12 +194,16 @@ import kotlinx.coroutines.withContext
             val en = englishState.value
             val summary = buildString {
                 if (en) {
-                    append("Throughput: ")
+                    append(if (overlayTarget) "TCP throughput (overlay): " else "Throughput: ")
                     append(if (thrMbps > 0) String.format(java.util.Locale.US, "%.1f Mbps", thrMbps) else "not reachable (conservative)")
                     append('\n')
                     append("RTT: ").append(if (rttMs <= 0) "n/a" else "${rttMs} ms")
                     if (rttMs > 0 && jitterMs > 0) append(" (jitter ").append(jitterMs).append(" ms)")
                     append('\n')
+                    if (overlayTarget) {
+                        append(String.format(java.util.Locale.US, "P2P video estimate: %.1f Mbps / %d ms\n", eff, rttForFps))
+                    }
+                    p2pNote?.let { append(it).append('\n') }
                     append("Panel: ").append(dm.widthPixels).append("×").append(dm.heightPixels)
                     append(" · ").append(panelHz.toInt()).append(" Hz\n\n")
                     append("Recommended\n")
@@ -169,12 +220,16 @@ import kotlinx.coroutines.withContext
                     append("View mode: Extend\nScaling: FIT")
                     append("\n\nNote: some vendors cap the panel refresh rate, so the achieved fps may be lower than recommended.")
                 } else {
-                    append("实测吞吐：")
+                    append(if (overlayTarget) "实测吞吐（组网 TCP）：" else "实测吞吐：")
                     append(if (thrMbps > 0) String.format(java.util.Locale.US, "%.1f Mbps", thrMbps) else "测不到（走保守值）")
                     append('\n')
                     append("链路 RTT：").append(if (rttMs <= 0) "测不到" else "${rttMs} ms")
                     if (rttMs > 0 && jitterMs > 0) append("（抖动 ").append(jitterMs).append(" ms）")
                     append('\n')
+                    if (overlayTarget) {
+                        append(String.format(java.util.Locale.US, "P2P 视频评估：%.1f Mbps / %d ms\n", eff, rttForFps))
+                    }
+                    p2pNote?.let { append(it).append('\n') }
                     append("平板面板：").append(dm.widthPixels).append("×").append(dm.heightPixels)
                     append(" · ").append(panelHz.toInt()).append(" Hz\n\n")
                     append("推荐配置\n")

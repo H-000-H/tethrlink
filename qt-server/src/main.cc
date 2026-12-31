@@ -1,5 +1,6 @@
 #include "mainwindow.hh"
 #include "ui/server_theme.hh"
+#include "autostart.hh"
 #include "updater.hh"
 
 #include <QApplication>
@@ -53,8 +54,41 @@ int main(int argc, char **argv)
                                   QStringLiteral("检查并自动安装新版本（可与 --check-update 同用）"));
     QCommandLineOption noUpdate(QStringLiteral("no-auto-update"),
                                 QStringLiteral("本次启动不自动检查更新"));
-    parser.addOptions({shot, secs, page, noBackend, autoStart, checkUpdate, selfUpdate, noUpdate});
+    QCommandLineOption enableAutostart(QStringLiteral("enable-autostart"),
+                                       QStringLiteral("开启开机自启动（锁屏可运行）后退出"));
+    QCommandLineOption disableAutostart(QStringLiteral("disable-autostart"),
+                                        QStringLiteral("关闭开机自启动后退出"));
+    QCommandLineOption statusAutostart(QStringLiteral("autostart-status"),
+                                       QStringLiteral("查看开机自启动状态后退出"));
+    QCommandLineOption launchedByAutostart(QStringLiteral("autostart"),
+                                           QStringLiteral("由开机自启动拉起（正常启动服务端）"));
+    parser.addOptions({shot, secs, page, noBackend, autoStart, checkUpdate, selfUpdate, noUpdate,
+                       enableAutostart, disableAutostart, statusAutostart,
+                       launchedByAutostart});
     parser.process(app);
+
+    if (parser.isSet(enableAutostart) || parser.isSet(disableAutostart)
+        || parser.isSet(statusAutostart))
+    {
+        const bool wantEnable = parser.isSet(enableAutostart);
+        const bool wantDisable = parser.isSet(disableAutostart);
+        if (parser.isSet(statusAutostart) && !wantEnable && !wantDisable)
+        {
+            std::printf("autostart: %s\n",
+                        tl::autostart::statusText().toLocal8Bit().constData());
+            return 0;
+        }
+        QString err;
+        const bool ok = wantEnable ? tl::autostart::enable(&err) : tl::autostart::disable(&err);
+        if (!ok)
+        {
+            std::fprintf(stderr, "%s\n", err.toLocal8Bit().constData());
+            return 1;
+        }
+        std::printf("autostart: %s\n",
+                    tl::autostart::statusText().toLocal8Bit().constData());
+        return 0;
+    }
 
     if (parser.isSet(noBackend))
         qputenv("TETHRLINK_UI_PREVIEW", "1");
@@ -65,13 +99,17 @@ int main(int argc, char **argv)
     {
         // 命令行检查/升级模式不创建主窗口，避免启动后端与界面带来的收尾问题。
         QObject::connect(&updater, &tl::Updater::logLine, &app, [](const QString &line) {
-            qInfo("[updater] %s", qPrintable(line));
+            std::fprintf(stderr, "[updater] %s\n", line.toLocal8Bit().constData());
+            std::fflush(stderr);
         });
         QEventLoop loop;
         QObject::connect(&updater, &tl::Updater::finished, &loop, &QEventLoop::quit);
         updater.check(parser.isSet(selfUpdate), false);
         loop.exec();
-        return updater.lastResult().ok ? 0 : 1;
+        const auto &res = updater.lastResult();
+        std::printf("%s\n", res.message.toLocal8Bit().constData());
+        std::fflush(stdout);
+        return res.ok ? 0 : 1;
     }
 
     tl::ServerWindow w;

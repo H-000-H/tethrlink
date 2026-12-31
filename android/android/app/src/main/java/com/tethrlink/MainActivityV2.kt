@@ -840,6 +840,8 @@ class MainActivityV2 : AppCompatActivity() {
     internal var inputSuspended = false
     private var isActivityResumed = false
     private var screenOffReceiver: BroadcastReceiver? = null
+    /** 息屏/锁屏前软键盘是开着的：解锁回来后自动恢复键盘，方便直接输入电脑锁屏密码。 */
+    private var imeRestorePending: Boolean = false
 
     // ── Back press: reveal/dismiss the streaming overlay ─────────────────────
     // The surface has no tap-to-reveal click listener (see onCreate): a tap
@@ -1465,12 +1467,24 @@ class MainActivityV2 : AppCompatActivity() {
         // land. ACTION_SCREEN_OFF is a protected system broadcast, so
         // RECEIVER_NOT_EXPORTED is the correct (and required, on API 33+) flag.
         screenOffReceiver = object : BroadcastReceiver() {
-            override fun onReceive(context: Context, intent: Intent) = suspendInput()
+            override fun onReceive(context: Context, intent: Intent) {
+                when (intent.action) {
+                    Intent.ACTION_SCREEN_OFF -> suspendInput()
+                    Intent.ACTION_USER_PRESENT -> {
+                        // 平板唤醒并解锁后：恢复输入通道，并在之前开着软键盘时自动弹回键盘
+                        resumeInputIfInFront()
+                        maybeRestoreImeAfterWake()
+                    }
+                }
+            }
         }
         ContextCompat.registerReceiver(
             this,
             screenOffReceiver,
-            IntentFilter(Intent.ACTION_SCREEN_OFF),
+            IntentFilter().apply {
+                addAction(Intent.ACTION_SCREEN_OFF)
+                addAction(Intent.ACTION_USER_PRESENT)
+            },
             ContextCompat.RECEIVER_NOT_EXPORTED,
         )
 
@@ -1734,6 +1748,7 @@ class MainActivityV2 : AppCompatActivity() {
         // pending, and restarting the state loop there would cancel it.
         if (!streaming) startStateLoop()
         resumeInputIfInFront()
+        maybeRestoreImeAfterWake()
         syncPointerVisibility()
         rebindDecoderSurface("onResume")
     }
@@ -2135,6 +2150,11 @@ class MainActivityV2 : AppCompatActivity() {
      * no-op when nothing is held.
      */
     private fun suspendInput() {
+        // 系统在息屏/锁屏时会强制收起软键盘；记下用户之前是否开着，解锁返回后恢复。
+        if (imeActive && ::imeEdit.isInitialized) {
+            imeRestorePending = true
+            hideImeKeyboard()
+        }
         inputSuspended = true
         inputHandler.removeCallbacks(longPressPoll)
         inputHandler.removeCallbacks(flingRunnable)
@@ -2156,6 +2176,19 @@ class MainActivityV2 : AppCompatActivity() {
         if (isActivityResumed && !isInMultiWindowModeCompat() && !isScreenLocked()) {
             inputSuspended = false
         }
+    }
+
+    /** 平板唤醒并解除锁屏后恢复软键盘（仅在息屏/锁屏前软键盘是开启状态时）。 */
+    private fun maybeRestoreImeAfterWake() {
+        if (!imeRestorePending) return
+        if (!isActivityResumed || isScreenLocked()) return
+        imeRestorePending = false
+        if (!::imeEdit.isInitialized) return
+        imeEdit.postDelayed({
+            if (isActivityResumed && !isScreenLocked() && !isImeVisibleNow()) {
+                showImeKeyboard()
+            }
+        }, 300)
     }
 
 
@@ -2285,6 +2318,15 @@ class MainActivityV2 : AppCompatActivity() {
                 android.util.Log.i("TethrLinkRtt",
                     "RTT UDP last=${t.lastRttMs} avg=${r.avg} p50=${r.p50} " +
                     "p95=${r.p95} max=${r.max} n=${r.n} fps=$fps input=$lat")
+                // 记录最近一次真实 P2P 视频链路的质量，供测速推荐参考：
+                // 组网地址只承载握手/控制，视频走 P2P UDP 直连，TCP 测速的
+                // 中继吞吐不能代表 P2P 链路能力。
+                prefs().edit()
+                    .putLong("p2p_last_at", System.currentTimeMillis())
+                    .putInt("p2p_last_rtt", r.p50)
+                    .putInt("p2p_last_fps", appFps)
+                    .putInt("p2p_last_kbps", lastLinkStats?.kbps ?: 0)
+                    .apply()
                 // 滞回切换中继微平滑：P95 >= 80ms 自动摊平突发成簇帧，P95 < 50ms 恢复 0ms 直出。
                 if (dec != null) {
                     if (r.p95 >= 80) dec.adaptiveJitterSmooth = true

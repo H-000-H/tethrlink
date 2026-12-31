@@ -193,15 +193,19 @@ namespace tl
         install_ = installIfNewer;
         restart_ = restartAfter;
         finishedOnce_ = false;
+        webFallbackTried_ = false;
         result_ = Result{};
 
         const QString prev = consumePreviousUpdateResult();
         if (!prev.isEmpty())
             emitLog(QStringLiteral("[更新] 上次自升级校验结果：") + prev);
 
+        const QString defaultApi =
+            QStringLiteral("https://api.github.com/repos/H-000-H/tethrlink/releases/latest");
         QString api = qEnvironmentVariable("TETHRLINK_UPDATE_API");
+        defaultApi_ = api.isEmpty() || api == defaultApi;
         if (api.isEmpty())
-            api = QStringLiteral("https://api.github.com/repos/H-000-H/tethrlink/releases/latest");
+            api = defaultApi;
         QNetworkRequest req{QUrl(api)};
         req.setHeader(QNetworkRequest::UserAgentHeader,
                       QStringLiteral("TethrLink-Server-Updater/") + currentVersion());
@@ -219,7 +223,25 @@ namespace tl
         reply->deleteLater();
         if (reply->error() != QNetworkReply::NoError)
         {
-            finish(false, QStringLiteral("检查更新失败：") + reply->errorString());
+            const int status =
+                reply->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt();
+            const QString rawBody = QString::fromUtf8(reply->readAll()).trimmed();
+            QString err = QStringLiteral("检查更新失败：") + reply->errorString();
+            if (status > 0)
+                err += QStringLiteral("（HTTP %1）").arg(status);
+            if (rawBody.contains(QStringLiteral("rate limit"), Qt::CaseInsensitive))
+                err += QStringLiteral(" — GitHub API 匿名访问限流");
+            // GitHub API 匿名限流 / 共享出口被 403 时，改走 Releases 页面跳转，
+            // 不依赖 API 配额（release 资产名是版本可推导的）。
+            if (!webFallbackTried_ &&
+                (defaultApi_ || !qEnvironmentVariable("TETHRLINK_UPDATE_WEB").isEmpty()))
+            {
+                webFallbackTried_ = true;
+                emitLog(QStringLiteral("[更新] ") + err + QStringLiteral("，改用 Releases 页面检查…"));
+                checkLatestPage();
+                return;
+            }
+            finish(false, err);
             return;
         }
         const QByteArray body = reply->readAll();
@@ -296,6 +318,12 @@ namespace tl
             return;
         }
 
+        beginAssetDownload(assetName, assetUrl, sumsUrl, latest);
+    }
+
+    void Updater::beginAssetDownload(const QString &assetName, const QString &assetUrl,
+                                     const QString &sumsUrl, const QString &latest)
+    {
         const QString tempDir = QDir::tempPath()
                               + QStringLiteral("/tethrlink-update-")
                               + QString::number(QCoreApplication::applicationPid());
@@ -342,7 +370,60 @@ namespace tl
                 });
     }
 
-    void Updater::downloadSums(const QUrl &, const QString &, const QUrl &, const QString &) {}
+    void Updater::checkLatestPage()
+    {
+        const QString webEnv = qEnvironmentVariable("TETHRLINK_UPDATE_WEB");
+        const QString webUrl = webEnv.isEmpty()
+            ? QStringLiteral("https://github.com/H-000-H/tethrlink/releases/latest")
+            : webEnv;
+        QNetworkRequest req{QUrl(webUrl)};
+        req.setHeader(QNetworkRequest::UserAgentHeader,
+                      QStringLiteral("TethrLink-Server-Updater/") + currentVersion());
+        req.setAttribute(QNetworkRequest::RedirectPolicyAttribute,
+                         QNetworkRequest::NoLessSafeRedirectPolicy);
+        req.setTransferTimeout(15000);
+        auto *reply = nam_.get(req);
+        connect(reply, &QNetworkReply::finished, this, [this, reply] {
+            reply->deleteLater();
+            if (reply->error() != QNetworkReply::NoError)
+            {
+                finish(false, QStringLiteral("检查更新失败（API 与 Releases 页面均不可用）：")
+                                 + reply->errorString());
+                return;
+            }
+            const QString finalUrl = reply->url().toString();
+            static const QRegularExpression reTag(QStringLiteral("/tag/v?([0-9][0-9.]*)"));
+            const auto m = reTag.match(finalUrl);
+            const QString latest = m.hasMatch() ? normalizeVersion(m.captured(1)) : QString();
+            if (latest.isEmpty())
+            {
+                finish(false, QStringLiteral("检查更新失败：无法从 Releases 页面解析版本号"));
+                return;
+            }
+            if (!isNewerVersion(latest, currentVersion()))
+            {
+                finish(true, QStringLiteral("已是最新版本 v") + currentVersion());
+                return;
+            }
+            result_.updateAvailable = true;
+            emitLog(QStringLiteral("[更新] 发现新版本 v%1（当前 v%2）").arg(latest, currentVersion()));
+            if (!install_)
+            {
+                finish(true, QStringLiteral("发现新版本 v") + latest + QStringLiteral("（仅检查，未安装）"));
+                return;
+            }
+            // release 资产名由版本号稳定推导，不依赖 API 列表。
+#ifdef Q_OS_WIN
+            const QString assetName = QStringLiteral("tethrlink-%1-windows-x64.exe").arg(latest);
+#else
+            const QString assetName = QStringLiteral("tethrlink-%1-linux-x64.tar.gz").arg(latest);
+#endif
+            const QString base = QStringLiteral("https://github.com/H-000-H/tethrlink/releases/download/v")
+                               + latest + QLatin1Char('/');
+            beginAssetDownload(assetName, base + assetName, base + QStringLiteral("SHA256SUMS"),
+                               latest);
+        });
+    }
 
     void Updater::downloadAsset(const QUrl &assetUrl, const QString &tempDir,
                                 const QString &assetName, const QString &expectedSha,

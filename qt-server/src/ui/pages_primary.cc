@@ -1,5 +1,6 @@
 #include "mainwindow.hh"
 
+#include "autostart.hh"
 #include "core/control.hh"
 #include "ui/page_helpers.hh"
 #include "ui/server_theme.hh"
@@ -138,6 +139,32 @@ namespace tl
         upd->addRow(updateRow_);
         v->addWidget(upd);
         connect(updateBtn_, &QPushButton::clicked, this, [this] { emit checkUpdateRequested(); });
+
+        // ── 开机自启动（登录后自动启动；锁屏期间保持运行并能输入锁屏密码）──────
+        auto *autoGrp = new ui::Group(
+            QStringLiteral("开机自启动"),
+            QStringLiteral("登录桌面后自动启动服务端；锁屏时服务不退出，可远程输入锁屏密码解锁。"));
+        autostartSwitch_ = new ui::Switch(autoGrp);
+        autostartSwitch_->setChecked(autostart::isEnabled());
+        autostartRow_ = new ui::ActionRow(
+            QStringLiteral("开机自启动（锁屏可运行）"),
+            autostart::statusText(),
+            autostartSwitch_);
+        autoGrp->addRow(autostartRow_);
+        v->addWidget(autoGrp);
+        connect(autostartSwitch_, &QAbstractButton::toggled, this, [this](bool on) {
+            if (autostartUpdating_)
+                return;
+            QString err;
+            const bool ok = on ? autostart::enable(&err) : autostart::disable(&err);
+            autostartUpdating_ = true;
+            autostartSwitch_->setChecked(ok ? on : autostart::isEnabled());
+            autostartUpdating_ = false;
+            if (!ok && autostartRow_)
+                autostartRow_->setSubtitle(QStringLiteral("设置失败：") + err);
+            else
+                refreshAutostartUi();
+        });
         v->addStretch(1);
 
         stack_->addWidget(ui_detail::scrollWrap(content));
@@ -155,6 +182,17 @@ namespace tl
     {
         if (updateRow_ && !text.isEmpty())
             updateRow_->setSubtitle(text);
+    }
+
+    void ServerWindow::refreshAutostartUi()
+    {
+        if (!autostartRow_ || !autostartSwitch_)
+            return;
+        const bool on = autostart::isEnabled();
+        autostartUpdating_ = true;
+        autostartSwitch_->setChecked(on);
+        autostartUpdating_ = false;
+        autostartRow_->setSubtitle(autostart::statusText());
     }
 
     void ServerWindow::buildVideoPage()

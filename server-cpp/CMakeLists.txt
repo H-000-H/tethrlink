@@ -96,6 +96,7 @@ if(WIN32)
         src/platform/win32/win32_discovery.cc
         src/platform/win32/win32_server.cc
         src/platform/win32/win32_control.cc
+        src/platform/win32/win32_autostart.cc
         src/platform/win32/win32_main.cc
     )
     target_include_directories(tethrlink-server PRIVATE src)
@@ -118,6 +119,9 @@ if(WIN32)
         bcrypt
         user32
         advapi32
+        wtsapi32
+        userenv
+        shell32
         avrt
         winmm
         iphlpapi
