@@ -3,6 +3,7 @@
 #include <arpa/inet.h>
 #include <fcntl.h>
 #include <gst/app/gstappsink.h>
+#include <gst/app/gstappsrc.h>
 #include <gst/gst.h>
 #include <gst/video/video.h>
 #include <netinet/in.h>
@@ -21,6 +22,7 @@
 #include <array>
 #include <atomic>
 #include <cerrno>
+#include <chrono>
 #include <condition_variable>
 #include <cstdio>
 #include <cstdlib>
@@ -138,7 +140,7 @@ namespace tethrlink::stream
                 return false;
             }
             const std::string enc = opt.encoder.empty() ? "x264enc" : opt.encoder;
-            return enc.find("nv") != std::string::npos;
+            return enc.find("nv") != std::string::npos && enc.find("jpeg") == std::string::npos;
         }
 
         [[nodiscard]] auto mixer_tag(const PipelineOptions &opt) -> const char *
@@ -268,6 +270,75 @@ namespace tethrlink::stream
                                + hevc_profile :
                            " ! h264parse config-interval=-1" + h264_caps)
                  + " ! appsink name=sink emit-signals=true max-buffers=1 drop=false sync=false";
+        }
+
+        /**
+         * CUDA 路线拆成「采集」+「补帧编码」两条管线：
+         * 采集 appsink 只收 pipewiresrc 的真实帧；独立节拍线程按 opt.fps 固定节拍把
+         * 最新帧（没有新帧时复制上一帧，零拷贝共享 GstMemory）推进 appsrc。
+         * 这样输出节奏与 Windows 的 next_frame_due 采集循环一致，源端 75~90fps 抖动
+         * 不会再原样变成客户端的一顿一顿；静止超过窗口后停止补帧，恢复原有保活。
+         */
+        [[nodiscard]] auto build_cuda_capture_desc(const PipelineOptions &opt) -> std::string
+        {
+            const std::string src_caps =
+                opt.mirror ? " ! video/x-raw,max-framerate=" + std::to_string(opt.fps) + "/1" :
+                             " ! video/x-raw,width=" + std::to_string(opt.width)
+                                 + ",height=" + std::to_string(opt.height)
+                                 + ",max-framerate=" + std::to_string(opt.fps) + "/1";
+            const std::string scaler =
+                opt.mirror ? " ! videoscale add-borders=true"
+                             " ! video/x-raw,width="
+                                 + std::to_string(opt.width)
+                                 + ",height=" + std::to_string(opt.height) :
+                             "";
+            return std::string("pipewiresrc path=") + std::to_string(opt.node_id)
+                 + " always-copy=true " + src_caps + " ! identity name=srcprobe" + scaler
+                 + " ! appsink name=srcsink max-buffers=1 drop=true sync=false emit-signals=true";
+        }
+
+        [[nodiscard]] auto build_cuda_encode_desc(const PipelineOptions &opt) -> std::string
+        {
+            std::string enc = opt.encoder.empty() ? "nvh264enc" : opt.encoder;
+            const bool hevc =
+                enc.find("265") != std::string::npos || enc.find("hevc") != std::string::npos;
+            const bool av1 = !hevc && enc.find("av1") != std::string::npos;
+            if (!av1 && enc.find("key-int-max") == std::string::npos
+                && enc.find("gop-size") == std::string::npos)
+            {
+                enc += " key-int-max=" + std::to_string(opt.fps);
+            }
+            const bool use_p010 = (opt.pixfmt == "p010") && (hevc || av1);
+            const bool use_y444 = (opt.pixfmt == "y444") && !av1;
+            const std::string cuda_fmt = use_p010 ? "P010_10LE" : (use_y444 ? "Y444" : "NV12");
+            const std::string tail_queue =
+                " ! queue max-size-buffers=1 max-size-time=0 max-size-bytes=0"
+                " leaky=downstream";
+            const std::string body =
+                "appsrc name=framesrc is-live=true format=time max-buffers=2 max-bytes=0"
+                " max-time=0 leaky-type=1 ! cudaupload ! cudaconvert"
+                " ! video/x-raw(memory:CUDAMemory),format="
+                + cuda_fmt + tail_queue;
+            if (av1)
+            {
+                return body + " ! " + enc
+                     + " ! av1parse"
+                       " ! appsink name=sink emit-signals=true max-buffers=1 drop=false sync=false";
+            }
+            if (hevc)
+            {
+                const std::string profile =
+                    use_p010 ? "main-10" : (use_y444 ? "main-444" : "main");
+                return body + " ! " + enc
+                     + " ! h265parse config-interval=-1"
+                       " ! video/x-h265,stream-format=byte-stream,alignment=au,profile="
+                     + profile
+                     + " ! appsink name=sink emit-signals=true max-buffers=1 drop=false sync=false";
+            }
+            return body + " ! " + enc
+                 + " ! h264parse config-interval=-1"
+                   " ! video/x-h264,stream-format=byte-stream,alignment=au,profile=high"
+                   " ! appsink name=sink emit-signals=true max-buffers=1 drop=false sync=false";
         }
 
         [[nodiscard]] auto av1_has_seq_header(const std::uint8_t *data, std::size_t size) -> bool
@@ -675,6 +746,10 @@ namespace tethrlink::stream
             }
 
             void set_on_peer_gone(std::function<void()> cb) { on_peer_gone_ = std::move(cb); }
+
+            // 上游已经按固定帧率节拍出帧（CUDA 补帧节拍器）时，发送端不再二次等待，
+            // 否则两层 8.33ms 节拍会叠加半帧~一帧延迟。
+            void set_input_paced(bool paced) { input_paced_.store(paced, std::memory_order_relaxed); }
 
             void start()
             {
@@ -1211,7 +1286,8 @@ namespace tethrlink::stream
                 // 固定帧率节拍：上游出帧抖动（PipeWire/GPU 同步毛刺）时把成簇帧摊匀，
                 // 避免客户端收到 2~3 帧突发后接 30~46ms 空档。
                 auto pace_video = [&]() noexcept {
-                    if (period_us <= 0)
+                    if (period_us <= 0
+                        || input_paced_.load(std::memory_order_relaxed))
                         return;
                     gint64 now = g_get_monotonic_time();
                     if (next_due_us == 0 || now - next_due_us > period_us * 6)
@@ -1316,6 +1392,7 @@ namespace tethrlink::stream
             LockFreeIdxQueue<kSlotCount> ready_ring_{false};
             alignas(64) std::atomic<std::uint64_t> notify_seq_{0};
             alignas(64) std::atomic<std::uint32_t> pending_ctrl_{0};
+            std::atomic<bool> input_paced_{false};
 
             std::atomic<std::uint64_t> waits_{0};
             std::atomic<std::uint64_t> wait_us_{0};
@@ -1359,6 +1436,13 @@ namespace tethrlink::stream
         int wd_wake_fd = -1;
         std::thread watchdog_thread;
         std::thread runner_thread;
+
+        // CUDA 补帧节拍器：采集 appsink 回调放入最新帧，pacer_thread 按固定帧率推进 appsrc。
+        std::mutex raw_mu;
+        GstSample *latest_raw_sample = nullptr;
+        std::mutex pacer_mu;
+        std::condition_variable pacer_cv;
+        std::thread pacer_thread;
 
         // 启动握手：runner_thread 完成 gst_parse_launch + set_state(PLAYING) 后通知 start()
         std::mutex init_mu;
@@ -1483,6 +1567,140 @@ namespace tethrlink::stream
             auto *self = static_cast<Impl *>(user_data);
             self->src_frames.fetch_add(1, std::memory_order_relaxed);
             return GST_PAD_PROBE_OK;
+        }
+
+        static auto on_capture_sample(GstAppSink *sink, gpointer user_data) -> GstFlowReturn
+        {
+            auto *self = static_cast<Impl *>(user_data);
+            if (self->stopping.load(std::memory_order_acquire)
+                || self->peer_gone.load(std::memory_order_acquire))
+            {
+                return GST_FLOW_EOS;
+            }
+            GstSample *sample = gst_app_sink_pull_sample(sink);
+            if (sample == nullptr)
+                return GST_FLOW_OK;
+            {
+                std::lock_guard<std::mutex> lock(self->raw_mu);
+                if (self->latest_raw_sample != nullptr)
+                    gst_sample_unref(self->latest_raw_sample);
+                self->latest_raw_sample = sample;
+            }
+            return GST_FLOW_OK;
+        }
+
+        void pacer_loop(GstElement *appsrc) noexcept
+        {
+            (void)::prctl(PR_SET_TIMERSLACK, 1UL, 0UL, 0UL, 0UL);
+            core::tune_realtime_thread(-10, true);
+            using Clock = std::chrono::steady_clock;
+            const int fps = std::max(1, opt.fps);
+            const auto period = std::chrono::microseconds(1'000'000 / fps);
+            const std::uint64_t dur_ns = static_cast<std::uint64_t>(1'000'000'000LL / fps);
+            auto next_due = Clock::now() + period;
+            GstBuffer *last_buf = nullptr;
+            gint64 last_new_us = 0;
+            std::uint64_t pts_ns = 0;
+            bool caps_set = false;
+            // 静止超过该窗口后停止补重复帧，交给原有 keepalive（2s 一次轻量保活）。
+            constexpr gint64 kDuplicateWindowUs = 250 * 1000;
+
+            while (!stopping.load(std::memory_order_acquire)
+                   && !peer_gone.load(std::memory_order_acquire))
+            {
+                {
+                    std::unique_lock<std::mutex> lock(pacer_mu);
+                    pacer_cv.wait_until(lock, next_due, [this] {
+                        return stopping.load(std::memory_order_acquire)
+                            || peer_gone.load(std::memory_order_acquire);
+                    });
+                }
+                if (stopping.load(std::memory_order_acquire)
+                    || peer_gone.load(std::memory_order_acquire))
+                {
+                    break;
+                }
+                const auto now_clk = Clock::now();
+                next_due += period;
+                if (next_due < now_clk)
+                    next_due = now_clk + period;  // 卡顿恢复后不追补成簇帧
+
+                const gint64 now_us = g_get_monotonic_time();
+                GstSample *sample = nullptr;
+                {
+                    std::lock_guard<std::mutex> lock(raw_mu);
+                    sample = latest_raw_sample;
+                    latest_raw_sample = nullptr;
+                }
+
+                GstBuffer *src_buf = nullptr;
+                if (sample != nullptr)
+                {
+                    GstBuffer *b = gst_sample_get_buffer(sample);
+                    if (b != nullptr)
+                    {
+                        if (last_buf != nullptr)
+                            gst_buffer_unref(last_buf);
+                        last_buf = gst_buffer_ref(b);
+                        last_new_us = now_us;
+                    }
+                    if (!caps_set)
+                    {
+                        GstCaps *caps = gst_sample_get_caps(sample);
+                        if (caps != nullptr && gst_caps_get_size(caps) > 0)
+                        {
+                            const GstStructure *st = gst_caps_get_structure(caps, 0);
+                            const gchar *fmt =
+                                st != nullptr ? gst_structure_get_string(st, "format") : nullptr;
+                            gchar *caps_str =
+                                g_strdup_printf("video/x-raw,format=%s,width=%d,height=%d,"
+                                                "framerate=%d/1",
+                                                fmt != nullptr ? fmt : "BGRx", opt.width,
+                                                opt.height, opt.fps);
+                            GstCaps *fixed = gst_caps_from_string(caps_str);
+                            g_free(caps_str);
+                            if (fixed != nullptr)
+                            {
+                                gst_app_src_set_caps(GST_APP_SRC(appsrc), fixed);
+                                gst_caps_unref(fixed);
+                                caps_set = true;
+                            }
+                        }
+                    }
+                    gst_sample_unref(sample);
+                }
+                if (src_buf == nullptr)
+                {
+                    if (last_buf == nullptr || now_us - last_new_us > kDuplicateWindowUs)
+                        continue;
+                    src_buf = last_buf;
+                }
+
+                GstBuffer *out = gst_buffer_copy(src_buf);
+                if (out == nullptr)
+                    continue;
+                GST_BUFFER_PTS(out) = pts_ns;
+                GST_BUFFER_DURATION(out) = dur_ns;
+                pts_ns += dur_ns;
+                const GstFlowReturn fr = gst_app_src_push_buffer(GST_APP_SRC(appsrc), out);
+                if (fr != GST_FLOW_OK && fr != GST_FLOW_FLUSHING)
+                {
+                    events.push_log(std::format("补帧推送失败: flow={}", static_cast<int>(fr)));
+                    peer_gone.store(true, std::memory_order_release);
+                    quit_loop();
+                    break;
+                }
+            }
+            if (last_buf != nullptr)
+                gst_buffer_unref(last_buf);
+            {
+                std::lock_guard<std::mutex> lock(raw_mu);
+                if (latest_raw_sample != nullptr)
+                {
+                    gst_sample_unref(latest_raw_sample);
+                    latest_raw_sample = nullptr;
+                }
+            }
         }
 
         static auto on_sample(GstAppSink *sink, gpointer user_data) -> GstFlowReturn
@@ -1709,17 +1927,55 @@ namespace tethrlink::stream
             g_main_context_push_thread_default(ctx);
             GMainLoop *loop = g_main_loop_new(ctx, FALSE);
 
-            const std::string pipeline_str = build_pipeline_desc(opt);
+            const bool paced_cuda = should_use_cuda(opt);
             events.push_log(
                 std::string("合成路径 = ")
                 + (!opt.compositor ?
                        "无（不合成）" :
                        (opt.cpu_compositor ?
                             "CPU videoconvert" :
-                            (should_use_cuda(opt) ?
-                                 "CUDA cudaupload->cudaconvert" :
+                            (paced_cuda ?
+                                 "CUDA cudaupload->cudaconvert + 固定帧率补帧节拍" :
                                  (gl_mixer_available() ? "GPU glcolorconvert" :
                                                          "CPU videoconvert（GL 元素不可用）")))));
+
+            GstHandle<GstElement> capture_pipe;
+            GstHandle<GstElement> srcsink;
+            GstHandle<GstBus> cap_bus;
+            if (paced_cuda)
+            {
+                const std::string cap_str = build_cuda_capture_desc(opt);
+                events.push_log("pipeline(capture) = " + cap_str);
+                GError *cap_err = nullptr;
+                capture_pipe.reset(gst_parse_launch(cap_str.c_str(), &cap_err));
+                if (!capture_pipe)
+                {
+                    const std::string msg = std::string("GStreamer 采集管线构建失败: ")
+                                          + (cap_err != nullptr ? cap_err->message : "unknown");
+                    g_clear_error(&cap_err);
+                    g_main_loop_unref(loop);
+                    g_main_context_pop_thread_default(ctx);
+                    g_main_context_unref(ctx);
+                    events.close();
+                    notify_init(msg);
+                    return;
+                }
+                srcsink.reset(gst_bin_get_by_name(GST_BIN(capture_pipe.get()), "srcsink"));
+                if (!srcsink)
+                {
+                    (void)gst_element_set_state(capture_pipe.get(), GST_STATE_NULL);
+                    capture_pipe.reset();
+                    g_main_loop_unref(loop);
+                    g_main_context_pop_thread_default(ctx);
+                    g_main_context_unref(ctx);
+                    events.close();
+                    notify_init("找不到名为 srcsink 的采集 appsink");
+                    return;
+                }
+            }
+
+            const std::string pipeline_str =
+                paced_cuda ? build_cuda_encode_desc(opt) : build_pipeline_desc(opt);
             events.push_log("pipeline = " + pipeline_str);
 
             GError *error = nullptr;
@@ -1729,6 +1985,14 @@ namespace tethrlink::stream
                 const std::string msg = std::string("GStreamer 管线构建失败: ")
                                       + (error != nullptr ? error->message : "unknown");
                 g_clear_error(&error);
+                if (srcsink)
+                    g_object_set(srcsink.get(), "emit-signals", FALSE, nullptr);
+                srcsink.reset();
+                if (capture_pipe)
+                {
+                    (void)gst_element_set_state(capture_pipe.get(), GST_STATE_NULL);
+                    capture_pipe.reset();
+                }
                 g_main_loop_unref(loop);
                 g_main_context_pop_thread_default(ctx);
                 g_main_context_unref(ctx);
@@ -1740,6 +2004,16 @@ namespace tethrlink::stream
             GstHandle<GstElement> sink{gst_bin_get_by_name(GST_BIN(pipeline.get()), "sink")};
             if (!sink)
             {
+                if (srcsink)
+                    g_object_set(srcsink.get(), "emit-signals", FALSE, nullptr);
+                srcsink.reset();
+                if (capture_pipe)
+                {
+                    (void)gst_element_set_state(capture_pipe.get(), GST_STATE_NULL);
+                    capture_pipe.reset();
+                }
+                if (pipeline)
+                    (void)gst_element_set_state(pipeline.get(), GST_STATE_NULL);
                 g_main_loop_unref(loop);
                 g_main_context_pop_thread_default(ctx);
                 g_main_context_unref(ctx);
@@ -1750,8 +2024,9 @@ namespace tethrlink::stream
 
             bool has_srcprobe = false;
             {
+                GstElement *probe_owner = paced_cuda ? capture_pipe.get() : pipeline.get();
                 GstHandle<GstElement> conv{
-                    gst_bin_get_by_name(GST_BIN(pipeline.get()), "srcprobe")};
+                    gst_bin_get_by_name(GST_BIN(probe_owner), "srcprobe")};
                 if (conv)
                 {
                     GstPad *pad = gst_element_get_static_pad(conv.get(), "sink");
@@ -1828,10 +2103,37 @@ namespace tethrlink::stream
                 main_loop = loop;
             }
 
+            GstHandle<GstElement> appsrc;
+            if (paced_cuda)
+            {
+                appsrc.reset(gst_bin_get_by_name(GST_BIN(pipeline.get()), "framesrc"));
+                if (!appsrc)
+                {
+                    (void)gst_element_set_state(pipeline.get(), GST_STATE_NULL);
+                    if (srcsink)
+                        g_object_set(srcsink.get(), "emit-signals", FALSE, nullptr);
+                    srcsink.reset();
+                    if (capture_pipe)
+                    {
+                        (void)gst_element_set_state(capture_pipe.get(), GST_STATE_NULL);
+                        capture_pipe.reset();
+                    }
+                    sink.reset();
+                    pipeline.reset();
+                    g_main_loop_unref(loop);
+                    g_main_context_pop_thread_default(ctx);
+                    g_main_context_unref(ctx);
+                    events.close();
+                    notify_init("找不到名为 framesrc 的 appsrc");
+                    return;
+                }
+            }
+
             sender.set_on_peer_gone([this] {
                 peer_gone.store(true, std::memory_order_release);
                 quit_loop();
             });
+            sender.set_input_paced(paced_cuda);
             sender.start();
 
             g_object_set(sink.get(), "emit-signals", TRUE, nullptr);
@@ -1841,12 +2143,66 @@ namespace tethrlink::stream
             GstHandle<GstBus> bus{gst_element_get_bus(pipeline.get())};
             gst_bus_set_sync_handler(bus.get(), on_bus_sync, this, nullptr);
 
+            gulong cap_sig_id = 0;
+            if (paced_cuda)
+            {
+                cap_bus.reset(gst_element_get_bus(capture_pipe.get()));
+                gst_bus_set_sync_handler(cap_bus.get(), on_bus_sync, this, nullptr);
+                g_object_set(srcsink.get(), "emit-signals", TRUE, nullptr);
+                cap_sig_id = g_signal_connect(srcsink.get(), "new-sample",
+                                             G_CALLBACK(on_capture_sample), this);
+                if (gst_element_set_state(capture_pipe.get(), GST_STATE_PLAYING)
+                    == GST_STATE_CHANGE_FAILURE)
+                {
+                    g_object_set(srcsink.get(), "emit-signals", FALSE, nullptr);
+                    gst_bus_set_sync_handler(cap_bus.get(), nullptr, nullptr, nullptr);
+                    g_signal_handler_disconnect(sink.get(), sig_id);
+                    g_object_set(sink.get(), "emit-signals", FALSE, nullptr);
+                    gst_bus_set_sync_handler(bus.get(), nullptr, nullptr, nullptr);
+                    {
+                        std::lock_guard<std::mutex> lock(ctrl_mu);
+                        encoder = nullptr;
+                    }
+                    sender.stop();
+                    {
+                        std::lock_guard<std::mutex> lock(loop_mu);
+                        main_loop = nullptr;
+                        main_ctx = nullptr;
+                    }
+                    (void)gst_element_set_state(pipeline.get(), GST_STATE_NULL);
+                    (void)gst_element_set_state(capture_pipe.get(), GST_STATE_NULL);
+                    appsrc.reset();
+                    sink.reset();
+                    bus.reset();
+                    srcsink.reset();
+                    cap_bus.reset();
+                    pipeline.reset();
+                    capture_pipe.reset();
+                    g_main_loop_unref(loop);
+                    g_main_context_pop_thread_default(ctx);
+                    g_main_context_unref(ctx);
+                    events.close();
+                    notify_init("GStreamer 采集管线无法进入 PLAYING 状态");
+                    return;
+                }
+            }
+
             if (gst_element_set_state(pipeline.get(), GST_STATE_PLAYING)
                 == GST_STATE_CHANGE_FAILURE)
             {
                 g_signal_handler_disconnect(sink.get(), sig_id);
                 g_object_set(sink.get(), "emit-signals", FALSE, nullptr);
                 gst_bus_set_sync_handler(bus.get(), nullptr, nullptr, nullptr);
+                if (paced_cuda)
+                {
+                    g_signal_handler_disconnect(srcsink.get(), cap_sig_id);
+                    g_object_set(srcsink.get(), "emit-signals", FALSE, nullptr);
+                    gst_bus_set_sync_handler(cap_bus.get(), nullptr, nullptr, nullptr);
+                    (void)gst_element_set_state(capture_pipe.get(), GST_STATE_NULL);
+                    srcsink.reset();
+                    cap_bus.reset();
+                    capture_pipe.reset();
+                }
                 {
                     std::lock_guard<std::mutex> lock(ctrl_mu);
                     encoder = nullptr;
@@ -1858,12 +2214,18 @@ namespace tethrlink::stream
                     main_ctx = nullptr;
                 }
                 (void)gst_element_set_state(pipeline.get(), GST_STATE_NULL);
+                appsrc.reset();
                 g_main_loop_unref(loop);
                 g_main_context_pop_thread_default(ctx);
                 g_main_context_unref(ctx);
                 events.close();
                 notify_init("GStreamer 管线无法进入 PLAYING 状态");
                 return;
+            }
+
+            if (paced_cuda)
+            {
+                pacer_thread = std::thread([this, src = appsrc.get()] { pacer_loop(src); });
             }
 
             GSource *ka_src = g_timeout_source_new(500);
@@ -1898,7 +2260,17 @@ namespace tethrlink::stream
             stopping.store(true, std::memory_order_release);
             running.store(false, std::memory_order_release);
 
+            // 0) 停补帧节拍线程：先唤醒，再等它退出（它会 unref 自持的缓存帧）。
+            pacer_cv.notify_all();
+            if (pacer_thread.joinable())
+                pacer_thread.join();
+
             // 1) 先断掉 appsink 信号与控制引用，阻止新帧/新控制指令进入管线
+            if (paced_cuda && srcsink && cap_sig_id != 0)
+            {
+                g_signal_handler_disconnect(srcsink.get(), cap_sig_id);
+                g_object_set(srcsink.get(), "emit-signals", FALSE, nullptr);
+            }
             g_signal_handler_disconnect(sink.get(), sig_id);
             g_object_set(sink.get(), "emit-signals", FALSE, nullptr);
             {
@@ -1922,8 +2294,17 @@ namespace tethrlink::stream
             g_source_destroy(st_src);
             g_source_unref(st_src);
             gst_bus_set_sync_handler(bus.get(), nullptr, nullptr, nullptr);
+            if (paced_cuda && cap_bus)
+            {
+                gst_bus_set_sync_handler(cap_bus.get(), nullptr, nullptr, nullptr);
+                (void)gst_element_set_state(capture_pipe.get(), GST_STATE_NULL);
+                srcsink.reset();
+                cap_bus.reset();
+                capture_pipe.reset();
+            }
 
             (void)gst_element_set_state(pipeline.get(), GST_STATE_NULL);
+            appsrc.reset();
             sink.reset();
             bus.reset();
             pipeline.reset();
@@ -1942,6 +2323,7 @@ namespace tethrlink::stream
         void stop() noexcept
         {
             stopping.store(true, std::memory_order_release);
+            pacer_cv.notify_all();
             if (wd_wake_fd >= 0)
             {
                 const std::uint64_t one = 1;
