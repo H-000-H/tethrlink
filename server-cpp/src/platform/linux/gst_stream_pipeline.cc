@@ -86,8 +86,7 @@ namespace tethrlink::stream
         [[nodiscard]] auto gl_mixer_available() -> bool
         {
             static const bool ready = [] {
-                for (const char *name :
-                     {"glvideomixer", "glupload", "gldownload", "glcolorconvert"})
+                for (const char *name : {"glupload", "gldownload", "glcolorconvert"})
                 {
                     if (!gst_has_element(name))
                         return false;
@@ -143,10 +142,10 @@ namespace tethrlink::stream
             if (opt.cpu_compositor)
                 return ", compositor(cpu, 手动指定)";
             if (!gl_mixer_available())
-                return ", compositor(cpu, glvideomixer 不可用)";
+                return ", convert(cpu, GL 元素不可用)";
             if (should_use_gl_to_cuda(opt))
-                return ", compositor(gpu->cuda)";
-            return ", compositor(gpu)";
+                return ", convert(gpu->cuda)";
+            return ", convert(gpu)";
         }
 
         [[nodiscard]] auto build_pipeline_desc(const PipelineOptions &opt) -> std::string
@@ -188,23 +187,21 @@ namespace tethrlink::stream
                                             + ",framerate=" + std::to_string(opt.fps) + "/1";
             const std::string gl_dl_convert = (out_fmt != src_fmt) ? " ! videoconvert" : "";
 
+            // 单路采集不需要合成器：挂 glvideomixer/compositor 会被固定 framerate
+            // 强行补帧到目标帧率（源帧只有 50~80 fps 时也按 120 fps 重复输出），
+            // 重复帧照样吃编码算力、CBR 码率与网络带宽，还把真实帧节奏拖乱。
             const std::string steady =
                 !opt.compositor ?
                     "" :
                     (use_gl ?
                          (use_gl_cuda ?
+                              " ! glupload ! glcolorconvert" + gl_fps_caps + cuda_upload
+                                  + cuda_fps_caps + tail_queue :
                               " ! glupload ! glcolorconvert"
-                              " ! glvideomixer background=black latency=0 force-live=true"
-                              " ! glcolorconvert"
-                                  + gl_fps_caps + cuda_upload + cuda_fps_caps + tail_queue :
-                              " ! glupload ! glcolorconvert"
-                              " ! glvideomixer background=black latency=0 force-live=true"
-                              " ! glcolorconvert"
                               " ! video/x-raw(memory:GLMemory),format="
                                   + src_fmt + " ! gldownload" + gl_dl_convert + fps_caps
                                   + tail_queue) :
-                         ((out_fmt != src_fmt ? " ! videoconvert" : "")
-                          + std::string(" ! compositor background=black") + fps_caps + tail_queue));
+                         ((out_fmt != src_fmt ? " ! videoconvert" : "") + fps_caps + tail_queue));
 
             const std::string src_caps =
                 opt.mirror ? " ! video/x-raw,max-framerate=" + std::to_string(opt.fps) + "/1" :
@@ -1712,11 +1709,11 @@ namespace tethrlink::stream
                 + (!opt.compositor ?
                        "无（不合成）" :
                        (opt.cpu_compositor ?
-                            "CPU compositor" :
+                            "CPU videoconvert" :
                             (gl_mixer_available() ?
-                                 (should_use_gl_to_cuda(opt) ? "GPU glvideomixer->CUDA" :
-                                                               "GPU glvideomixer") :
-                                 "CPU compositor（glvideomixer 不可用）"))));
+                                 (should_use_gl_to_cuda(opt) ? "GPU glcolorconvert->CUDA" :
+                                                               "GPU glcolorconvert") :
+                                 "CPU videoconvert（GL 元素不可用）"))));
             events.push_log("pipeline = " + pipeline_str);
 
             GError *error = nullptr;
@@ -1761,7 +1758,7 @@ namespace tethrlink::stream
                     }
                 }
             }
-            wait_first_src = has_srcprobe && opt.compositor;
+            wait_first_src = has_srcprobe;
 
             // 查找管线内的编码器元素（供热更码率/画质与 force-key-unit 使用）
             {

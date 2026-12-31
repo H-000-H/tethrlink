@@ -644,9 +644,9 @@ internal fun MainActivityV2.handleSurfaceTouch(event: MotionEvent): Boolean {
                         event.x, event.y, viewW, viewH,
                         streamWidthPx, streamHeightPx, streamLetterboxed)
                     if (p0 != null) {
-                        // Windows 服务端原生触控（InjectTouchInput）支持完善，保持原生物理轻点；
-                        // Linux 及其他服务端走触控板模型（鼠标左键），避免 Electron/Chromium 吞原生触摸。
-                        if (mode == "touch" || (hostNativeTouch && !hostIsLinux && mode != "mouse")) {
+                        // 服务端声明原生触控（Windows InjectTouchInput / Linux libei EIS）时
+                        // 保持原生物理轻点；否则回退触控板模型（鼠标左键）。
+                        if (mode == "touch" || (hostNativeTouch && mode != "mouse")) {
                             dispatchTouchBatch(listOf(
                                 TouchWireEvent(InputCodec.TOUCH_DOWN, 0, p0.x, p0.y),
                                 TouchWireEvent(InputCodec.TOUCH_UP, 0, p0.x, p0.y)))
@@ -673,12 +673,11 @@ internal fun MainActivityV2.handleSurfaceTouch(event: MotionEvent): Boolean {
     if (mode == "mouse") return true
     // 「仅触控」保持原生触控通路（不向桌面发送鼠标事件）。
     if (mode == "touch") return handleNativeTouch(event, viewW, viewH)
-    // Windows 服务端原生 InjectTouchInput 触控支持完善，保持原原生单指路径不动。
-    if (!hostIsLinux && hostNativeTouch) return handleNativeTouch(event, viewW, viewH)
-    // 默认 both 模式单指走 TouchPointerRecognizer（桌面触控板语义）：
-    // 轻点 = 鼠标左键、单指滑动 = 滚轮跟手滚动（带惯性）、按住/轻点后拖动 = 左键拖拽、长按 = 右键。
-    // 不再用原生单指触控：Electron/Chromium 在 touch-action:none 区域（Trae/Monaco 面板）会忽略原生轻点与滑动，
-    // 且残留原生触点会让单指点击/上滑永久失效；鼠标/滚轮事件在所有应用里都稳定生效。
+    // 服务端声明原生触控（Windows InjectTouchInput / Linux libei EIS）时，
+    // 默认 both 模式单指也走原生触控，手指与内容 1:1 跟手（与 Windows 一致）；
+    // 按住/轻点后拖动由 Tap-and-Drag 自动升级为鼠标左键拖拽，兼容 Electron/XWayland 窗口拖动。
+    if (hostNativeTouch) return handleNativeTouch(event, viewW, viewH)
+    // 服务端不支持原生触控时退回触控板模型（单指滚轮滚动、轻点左键）。
     return handlePointerModelTouch(event, viewW, viewH)
 }
 

@@ -238,8 +238,8 @@ namespace tethrlink::probe
             return false;
         if (fmt == PixelFormat::Y444 && encoder_element == "nvav1enc")
             return false;  // nvav1enc 仅暴露 Main profile（4:2:0），无 4:4:4 profile
-        if (!element_available("glvideomixer") || !element_available("cudaupload")
-            || !element_available("cudaconvert"))
+        if (!element_available("glupload") || !element_available("glcolorconvert")
+            || !element_available("cudaupload") || !element_available("cudaconvert"))
         {
             return false;
         }
@@ -262,8 +262,6 @@ namespace tethrlink::probe
                                    "videotestsrc", "num-buffers=1",
                                    "!", "video/x-raw,width=320,height=240,framerate=60/1,format=BGRx",
                                    "!", "glupload",
-                                   "!", "glcolorconvert",
-                                   "!", "glvideomixer",
                                    "!", "glcolorconvert",
                                    "!", "video/x-raw(memory:GLMemory),format=" + gl_fmt
                                             + ",width=320,height=240,framerate=60/1",
