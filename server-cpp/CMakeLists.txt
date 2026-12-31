@@ -297,6 +297,21 @@ add_library(tlcore_session STATIC
 )
 target_link_libraries(tlcore_session PUBLIC tlcore ${TETHRLINK_PLATFORM_LIBS})
 
+# 会话控制调度：优先用 Boost.Asio awaitable 真实协程（co_spawn/co_await/co_return），
+# 未安装 Boost>=1.80 的平台回退到标准库 std::jthread 串行队列（接口一致）。
+find_package(Boost 1.80 QUIET CONFIG)
+if(Boost_FOUND)
+    if(TARGET Boost::headers)
+        target_link_libraries(tlcore_session PUBLIC Boost::headers)
+    else()
+        target_include_directories(tlcore_session SYSTEM PUBLIC ${Boost_INCLUDE_DIRS})
+    endif()
+    target_compile_definitions(tlcore_session PUBLIC TETHRLINK_HAVE_BOOST_ASIO=1)
+    message(STATUS "会话控制调度：Boost.Asio awaitable 协程（Boost ${Boost_VERSION}）")
+else()
+    message(STATUS "会话控制调度：标准库 SerialWorker（未找到 Boost >= 1.80）")
+endif()
+
 # 把 tlstream / desktop-bridge 的产物路径注入进来：
 # `stream_process.cc` 里那句 "TETHRLINK_TLSTREAM_BIN" 只在安装后才对，
 # 开发时用构建树里的同一批二进制。
@@ -451,6 +466,12 @@ add_executable(serial_worker_test tests/serial_worker_test.cc)
 target_link_libraries(serial_worker_test PRIVATE tlcore)
 target_compile_options(serial_worker_test PRIVATE -Wall -Wextra -Wpedantic)
 add_test(NAME serial_worker_test COMMAND serial_worker_test)
+
+# 会话控制协程调度器：非阻塞投递/FIFO/异常隔离/flush
+add_executable(session_control_test tests/session_control_test.cc)
+target_link_libraries(session_control_test PRIVATE tlcore_session)
+target_compile_options(session_control_test PRIVATE -Wall -Wextra -Wpedantic)
+add_test(NAME session_control_test COMMAND session_control_test)
 
 # ── 手工验证工具 ────────────────────────────────────────────────────────────
 # 不进 ctest：它需要活的 GNOME/Wayland 会话和已构建的 desktop-bridge。

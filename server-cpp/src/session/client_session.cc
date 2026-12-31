@@ -19,7 +19,7 @@ extern char **environ;
 #include "app/stream_process.hh"
 #include "core/capture_encoder.hh"
 #include "core/constants.hh"
-#include "core/serial_worker.hh"
+#include "core/session_control.hh"
 #include "core/display_detect.hh"
 #include "core/encoder.hh"
 #include "core/encoder_probe.hh"
@@ -47,8 +47,9 @@ namespace tethrlink::core
         crypto::SessionKeys keys{};
         auto bridge_owner = std::unique_ptr<bridge::DesktopBridge>();
         platform::SleepInhibitor sleep_inhibitor;
-        // 会话级标准库串行工作队列：把声音路由/隐私屏/电源等阻塞副作用从输入线程挪走。
-        SerialWorker control_exec("tl-session-control");
+        // 会话级控制协程调度器（Boost.Asio awaitable/co_spawn，缺 Boost 时回退标准库队列）：
+        // 把声音路由/隐私屏/电源等阻塞副作用从输入线程挪走，输入线程只投递立即返回。
+        SessionControl control_exec("tl-session-control");
 
         struct Guard
         {
@@ -60,7 +61,7 @@ namespace tethrlink::core
             std::atomic<bool> *stats_stop;
             std::thread *stats_thread;
             std::unique_ptr<net::RudpTunnel> *tunnel_slot;
-            SerialWorker *control_exec;
+            SessionControl *control_exec;
             ~Guard()
             {
                 // 先注销 UDP 带内输入回调（阻塞等在途注入返回），再拆除桌面桥，防止悬空引用。
@@ -383,8 +384,8 @@ namespace tethrlink::core
         }
         bspec.setup_timeout_ms = 10000;
 
-        // 控制类回调全部投递到串行后台队列：输入线程只做 post 入队，不阻塞，
-        // 工作线程按 FIFO 依次执行，保证隐私/音效/电源操作顺序不被打乱。
+        // 控制类回调全部投递到串行协程调度器：输入线程只做 co_spawn 投递，不阻塞，
+        // 工作线程按 FIFO 依次恢复协程执行，保证隐私/音效/电源操作顺序不被打乱。
         bspec.on_audio_route = [this, &control_exec](int mode) {
             control_exec.post([this, mode] {
                 const bool ok = audio_router_.apply(mode);
