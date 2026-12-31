@@ -1228,7 +1228,7 @@ namespace tethrlink::stream
                 return true;
             }
 
-            [[nodiscard]] auto flush_video_slot(std::size_t idx) noexcept -> bool
+            [[nodiscard]] auto flush_video_slot(std::size_t idx, bool presealed = false) noexcept -> bool
             {
                 if (peer_gone_.load(std::memory_order_acquire))
                 {
@@ -1236,7 +1236,7 @@ namespace tethrlink::stream
                     return false;
                 }
                 Slot &s = slots_[idx];
-                const bool sealed = seal_slot_inplace(s);
+                const bool sealed = presealed || seal_slot_inplace(s);
                 bool ok = false;
                 if (sealed)
                 {
@@ -1292,17 +1292,32 @@ namespace tethrlink::stream
                     gint64 now = g_get_monotonic_time();
                     if (next_due_us == 0 || now - next_due_us > period_us * 6)
                         next_due_us = now;
-                    while (now < next_due_us)
+                    // 用绝对时钟精确睡到目标时刻，避免 g_usleep 分段粒度带来的抖动。
+                    if (now < next_due_us
+                        && stop_.load(std::memory_order_acquire) == false
+                        && peer_gone_.load(std::memory_order_acquire) == false)
                     {
-                        if (stop_.load(std::memory_order_acquire)
-                            || peer_gone_.load(std::memory_order_acquire))
-                            return;
-                        g_usleep(static_cast<gulong>(std::min<gint64>(next_due_us - now, 1000)));
+                        struct timespec ts{};
+                        ts.tv_sec = static_cast<time_t>(next_due_us / 1'000'000);
+                        ts.tv_nsec = static_cast<long>((next_due_us % 1'000'000) * 1000);
+                        while (::clock_nanosleep(CLOCK_MONOTONIC, TIMER_ABSTIME, &ts, nullptr) == EINTR)
+                        {
+                        }
                         now = g_get_monotonic_time();
                     }
+                    if (stop_.load(std::memory_order_acquire)
+                        || peer_gone_.load(std::memory_order_acquire))
+                        return;
                     next_due_us += period_us;
                     if (next_due_us < now - period_us)
                         next_due_us = now + period_us;
+                };
+                // 先在节拍等待前完成帧加密/认证，把 CPU 开销挪出“到点即发”的关键路径；
+                // 到点后只剩 RUDP 分片与 sendmmsg。
+                auto send_ready_slot = [&](std::size_t idx) noexcept -> bool {
+                    const bool sealed = seal_slot_inplace(slots_[idx]);
+                    pace_video();
+                    return flush_video_slot(idx, sealed);
                 };
                 for (;;)
                 {
@@ -1337,8 +1352,7 @@ namespace tethrlink::stream
                     std::size_t idx = kSlotCount;
                     if (ready_ring_.try_pop(idx))
                     {
-                        pace_video();
-                        if (!flush_video_slot(idx))
+                        if (!send_ready_slot(idx))
                             return;
                         continue;
                     }
@@ -1354,8 +1368,7 @@ namespace tethrlink::stream
                     }
                     if (ready_ring_.try_pop(idx))
                     {
-                        pace_video();
-                        if (!flush_video_slot(idx))
+                        if (!send_ready_slot(idx))
                             return;
                         continue;
                     }

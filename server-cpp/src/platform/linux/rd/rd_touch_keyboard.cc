@@ -549,6 +549,18 @@ namespace tethrlink::rd
             {0x08, 125},  // Meta
         }};
         const auto send = [this](std::uint32_t kc, bool down) {
+            // 有 EIS 键盘设备时直接走 libei Unix socket（非阻塞），避免每次按键/修饰键
+            // 同步 D-Bus invoke（往返几百微秒到毫秒）占住输入锁并拖慢组合键和触控。
+            if (ei_eis_mode_.load(std::memory_order_relaxed) && ei_kbd_ != nullptr)
+            {
+                std::lock_guard<std::mutex> lk(ei_mu_);
+                if (ei_kbd_emulating_)
+                {
+                    ei_device_keyboard_key(ei_kbd_, kc, down);
+                    ei_device_frame(ei_kbd_, ei_now_us());
+                    return true;
+                }
+            }
             return invoke("NotifyKeyboardKeycode", g_variant_new("(ub)", kc, down ? TRUE : FALSE));
         };
 
@@ -639,9 +651,11 @@ namespace tethrlink::rd
         if (!detail::is_keysym_injectable(cp))
             return false;
         const std::uint32_t keysym = detail::keysym_for_codepoint(cp);
-        const bool down = invoke("NotifyKeyboardKeysym", g_variant_new("(ub)", keysym, TRUE));
-        (void)invoke("NotifyKeyboardKeysym", g_variant_new("(ub)", keysym, FALSE));
-        return down;
+        // 文本/输入法字符：down/up 异步排队到同一 D-Bus 连接，GLib 保证顺序；
+        // 不再逐字符阻塞等两次同步返回，避免连续打字/长文本粘贴卡住输入线程。
+        notify_async("NotifyKeyboardKeysym", g_variant_new("(ub)", keysym, TRUE));
+        notify_async("NotifyKeyboardKeysym", g_variant_new("(ub)", keysym, FALSE));
+        return true;
     }
 
     void Session::set_clipboard_paste_hooks(std::function<bool(std::string_view)> writer,

@@ -4,6 +4,7 @@
 #include <atomic>
 #include <condition_variable>
 #include <cstdint>
+#include <deque>
 #include <functional>
 #include <memory>
 #include <mutex>
@@ -135,8 +136,20 @@ namespace tethrlink::net
 
         void recv_loop();
         void heartbeat_loop();
+        void nack_loop();
         void wake_waiters() noexcept;
         [[nodiscard]] auto handle_nack(const RudpPacket &pkt) -> Result<void>;
+        [[nodiscard]] auto process_nack(std::uint32_t base, const NackRequest &req) -> Result<void>;
+
+        struct NackJob
+        {
+            std::uint32_t base = 0;
+            NackRequest req;
+        };
+        std::mutex nack_mu_;
+        std::condition_variable nack_cv_;
+        std::deque<NackJob> nack_jobs_;
+        std::thread nack_thread_;
 
         /** UDP 失效 → 切到 TCP 直写。幂等；第一条先发 subtype=3 控制帧。 */
         void trigger_fallback() noexcept;

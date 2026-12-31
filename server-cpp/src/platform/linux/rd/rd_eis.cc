@@ -225,8 +225,9 @@ namespace tethrlink::rd
                     const bool has_btn = ei_seat_has_capability(ei_seat_, EI_DEVICE_CAP_BUTTON);
                     const bool has_scr = ei_seat_has_capability(ei_seat_, EI_DEVICE_CAP_SCROLL);
                     const bool has_tch = ei_seat_has_capability(ei_seat_, EI_DEVICE_CAP_TOUCH);
-                    tethrlink::println_stderr( "INFO  libei seat 能力：abs={} btn={} scroll={} touch={}",
-                                 has_abs, has_btn, has_scr, has_tch);
+                    const bool has_kbd = ei_seat_has_capability(ei_seat_, EI_DEVICE_CAP_KEYBOARD);
+                    tethrlink::println_stderr( "INFO  libei seat 能力：abs={} btn={} scroll={} touch={} kbd={}",
+                                 has_abs, has_btn, has_scr, has_tch, has_kbd);
                     // 默认开启 libei 原生多点触控（直连 Mutter EIS Unix socket，零 dbus-daemon
                     // 中转并支持原子 ei_device_frame，对齐 Windows InjectTouchInput 流畅度）；
                     // 仅显式设 TETHRLINK_EI_TOUCH=0 时回退 D-Bus。
@@ -234,17 +235,29 @@ namespace tethrlink::rd
                     const bool want_ei_touch =
                         (ei_touch_env == nullptr || std::string_view(ei_touch_env) != "0")
                         && has_tch;
-                    if (want_ei_touch)
+                    if (!has_kbd)
+                    {
+                        if (want_ei_touch)
+                            ei_seat_bind_capabilities(ei_seat_, EI_DEVICE_CAP_POINTER_ABSOLUTE,
+                                                      EI_DEVICE_CAP_BUTTON, EI_DEVICE_CAP_TOUCH,
+                                                      EI_DEVICE_CAP_SCROLL, nullptr);
+                        else
+                            ei_seat_bind_capabilities(ei_seat_, EI_DEVICE_CAP_POINTER_ABSOLUTE,
+                                                      EI_DEVICE_CAP_BUTTON, EI_DEVICE_CAP_SCROLL,
+                                                      nullptr);
+                    }
+                    else if (want_ei_touch)
                     {
                         ei_seat_bind_capabilities(ei_seat_, EI_DEVICE_CAP_POINTER_ABSOLUTE,
                                                   EI_DEVICE_CAP_BUTTON, EI_DEVICE_CAP_TOUCH,
-                                                  EI_DEVICE_CAP_SCROLL, nullptr);
+                                                  EI_DEVICE_CAP_SCROLL, EI_DEVICE_CAP_KEYBOARD,
+                                                  nullptr);
                     }
                     else
                     {
                         ei_seat_bind_capabilities(ei_seat_, EI_DEVICE_CAP_POINTER_ABSOLUTE,
                                                   EI_DEVICE_CAP_BUTTON, EI_DEVICE_CAP_SCROLL,
-                                                  nullptr);
+                                                  EI_DEVICE_CAP_KEYBOARD, nullptr);
                     }
                 }
                 break;
@@ -282,6 +295,15 @@ namespace tethrlink::rd
                             "INFO  libei touch 设备已添加（region={}，等待 RESUMED 后才注入触控）",
                             ei_touch_regions_.size());
                     }
+                    if (ei_device_has_capability(dev, EI_DEVICE_CAP_KEYBOARD))
+                    {
+                        if (ei_kbd_ != nullptr)
+                            ei_device_unref(ei_kbd_);
+                        ei_kbd_ = ei_device_ref(dev);
+                        ei_kbd_emulating_ = false;
+                        tethrlink::println_stderr(
+                            "INFO  libei 键盘设备已添加（键盘/组合键改走 EIS 异步注入）");
+                    }
                 }
                 break;
             case EI_EVENT_DEVICE_PAUSED:
@@ -296,6 +318,8 @@ namespace tethrlink::rd
                         ei_touch_emulating_ = false;
                         tethrlink::println_stderr( "WARN  libei touch 设备被合成器暂停");
                     }
+                    if (dev == ei_kbd_)
+                        ei_kbd_emulating_ = false;
                 }
                 break;
             case EI_EVENT_DEVICE_RESUMED:
@@ -304,8 +328,11 @@ namespace tethrlink::rd
                     const bool is_abs = (dev == ei_abs_);
                     const bool is_scroll = (dev == ei_scroll_);
                     const bool is_touch = (dev == ei_touch_);
-                    if (is_abs || is_scroll || is_touch)
+                    const bool is_kbd = (dev == ei_kbd_);
+                    if (is_abs || is_scroll || is_touch || is_kbd)
                         ei_device_start_emulating(dev, ++ei_seq_);
+                    if (is_kbd)
+                        ei_kbd_emulating_ = true;
                     if (is_abs)
                     {
                         ei_abs_emulating_ = true;
@@ -353,6 +380,14 @@ namespace tethrlink::rd
                         refresh_cached_regions_locked();
                         tethrlink::println_stderr(
                             "WARN  libei touch 设备被移除（后续触控将回退 D-Bus，直到重新 RESUMED）");
+                    }
+                    if (dev == ei_kbd_)
+                    {
+                        ei_device_unref(ei_kbd_);
+                        ei_kbd_ = nullptr;
+                        ei_kbd_emulating_ = false;
+                        tethrlink::println_stderr(
+                            "WARN  libei 键盘设备被移除（键盘回退同步 D-Bus）");
                     }
                 }
                 break;
@@ -473,6 +508,7 @@ namespace tethrlink::rd
             ei_eis_mode_ = true;
             ei_has_pos_ = false;
             ei_abs_emulating_ = false;
+            ei_kbd_emulating_ = false;
             ei_touch_emulating_ = false;
             ei_pump_once();
         }
@@ -594,6 +630,11 @@ namespace tethrlink::rd
                 ei_device_unref(ei_touch_);
                 ei_touch_ = nullptr;
             }
+            if (ei_kbd_ != nullptr)
+            {
+                ei_device_unref(ei_kbd_);
+                ei_kbd_ = nullptr;
+            }
             if (ei_scroll_ != nullptr)
             {
                 ei_device_unref(ei_scroll_);
@@ -617,6 +658,7 @@ namespace tethrlink::rd
             ei_eis_mode_ = false;
             ei_has_pos_ = false;
             ei_abs_emulating_ = false;
+            ei_kbd_emulating_ = false;
             ei_touch_emulating_ = false;
             ei_touch_paused_ = false;
         }

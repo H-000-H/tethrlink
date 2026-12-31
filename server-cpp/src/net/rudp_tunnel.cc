@@ -270,6 +270,7 @@ namespace tethrlink::net
             return;
         recv_thread_ = std::thread([this] { recv_loop(); });
         hb_thread_ = std::thread([this] { heartbeat_loop(); });
+        nack_thread_ = std::thread([this] { nack_loop(); });
     }
 
     void RudpTunnel::stop(bool notify)
@@ -278,6 +279,11 @@ namespace tethrlink::net
         std::lock_guard<std::mutex> join_lock(stop_mu_);
         stop_.store(true, std::memory_order_release);
         wake_waiters();
+        {
+            std::lock_guard<std::mutex> lk(nack_mu_);
+            nack_jobs_.clear();
+        }
+        nack_cv_.notify_all();
         if (notify && udp_fd_ >= 0 && !fallback_.load(std::memory_order_acquire))
         {
             // 尽力发一条 BYE（失败无所谓 —— 对端会靠心跳超时发现）。
@@ -293,6 +299,8 @@ namespace tethrlink::net
             recv_thread_.join();
         if (hb_thread_.joinable())
             hb_thread_.join();
+        if (nack_thread_.joinable())
+            nack_thread_.join();
     }
 
     void
@@ -467,26 +475,41 @@ namespace tethrlink::net
 
     auto RudpTunnel::handle_nack(const RudpPacket &pkt) -> Result<void>
     {
-        const auto req = parse_nack(pkt.body);
+        auto req = parse_nack(pkt.body);
         if (!req.has_value())
             return pse::err(malformed("NACK 载荷不完整"));
         nacks_.fetch_add(1, std::memory_order_relaxed);
         if (req->indices.empty())
             return pse::ok();
+        // 补发可能包含几十上百个分片的 sendmmsg，全部挪到独立线程：
+        // recv_loop 只做解析/入队，继续第一时间处理输入、PING 与后续 ACK/NACK。
+        {
+            std::lock_guard<std::mutex> lk(nack_mu_);
+            if (nack_jobs_.size() >= 64)
+                nack_jobs_.pop_front();
+            nack_jobs_.push_back(NackJob{pkt.header.base, std::move(*req)});
+        }
+        nack_cv_.notify_one();
+        return pse::ok();
+    }
 
+    auto RudpTunnel::process_nack(std::uint32_t base, const NackRequest &req) -> Result<void>
+    {
         // 无锁 Wait-Free 补发：通过 Seqlock 读取快照，不与主发路径互斥。
         const auto sa = to_sockaddr(peer_);
         std::array<struct iovec, kSendBatch> iov{};
         std::array<struct mmsghdr, kSendBatch> msgs{};
 
         std::size_t i = 0;
-        while (i < req->indices.size())
+        while (i < req.indices.size())
         {
+            if (stop_.load(std::memory_order_acquire))
+                return pse::ok();
             std::size_t batch = 0;
-            while (i < req->indices.size() && batch < kSendBatch)
+            while (i < req.indices.size() && batch < kSendBatch)
             {
-                const std::uint16_t idx = req->indices[i++];
-                const auto seq = (pkt.header.base + idx) & 0xFFFFFFFF;
+                const std::uint16_t idx = req.indices[i++];
+                const auto seq = (base + idx) & 0xFFFFFFFF;
                 const auto &slot = ring_[seq % kSendRing];
 
                 const std::uint64_t v1 = slot.stamp.load(std::memory_order_acquire);
@@ -495,7 +518,7 @@ namespace tethrlink::net
                 const std::uint32_t s_frame = slot.frame;
                 const std::uint16_t s_index = slot.index;
                 const std::uint16_t s_len = slot.packet_len;
-                if (s_frame != req->want_frame || s_index != idx || s_len == 0
+                if (s_frame != req.want_frame || s_index != idx || s_len == 0
                     || s_len > kRudpMaxDatagram)
                 {
                     continue;
@@ -534,6 +557,26 @@ namespace tethrlink::net
             }
         }
         return pse::ok();
+    }
+
+    void RudpTunnel::nack_loop()
+    {
+        core::tune_realtime_thread(-8, true);
+        for (;;)
+        {
+            NackJob job;
+            {
+                std::unique_lock<std::mutex> lk(nack_mu_);
+                nack_cv_.wait(lk, [this] {
+                    return stop_.load(std::memory_order_acquire) || !nack_jobs_.empty();
+                });
+                if (stop_.load(std::memory_order_acquire))
+                    return;
+                job = std::move(nack_jobs_.front());
+                nack_jobs_.pop_front();
+            }
+            (void)process_nack(job.base, job.req);
+        }
     }
 
     void RudpTunnel::recv_loop()

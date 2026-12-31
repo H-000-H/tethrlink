@@ -339,6 +339,8 @@ namespace tethrlink::rd
         ei_device *ei_abs_ = nullptr;
         ei_device *ei_scroll_ = nullptr;
         ei_device *ei_touch_ = nullptr;
+        // libei 键盘设备：可用时键盘/组合键走 EIS 异步写（替代每次按键同步 D-Bus invoke）。
+        ei_device *ei_kbd_ = nullptr;
         std::unordered_map<std::string, EisRegionRect> ei_regions_;
         std::unordered_map<std::string, EisRegionRect> ei_touch_regions_;
         // 预解析缓存的活跃区域：仅在 region/mapping 变更时更新一次，250Hz 指针/触控热路径零哈希查找。
@@ -356,6 +358,7 @@ namespace tethrlink::rd
         bool ei_touch_paused_ = false;
         bool ei_touch_emulating_ = false;
         bool ei_abs_emulating_ = false;
+        bool ei_kbd_emulating_ = false;
         bool ei_scroll_active_ = false;
         std::uint16_t ei_touch_frame_slots_mask_ = 0;
         std::uint64_t ei_last_frame_us_ = 0;
