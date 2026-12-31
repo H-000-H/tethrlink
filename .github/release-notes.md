@@ -28,8 +28,9 @@
   - Fixed IME composition/deletion glitches, adaptive FPS downgrade expiry, and P2P STUN exit-target negotiation (server-driven).
 - **Linux capture performance**
   - Fixed GPU colour-conversion path causing stutter/judder when moving any application window.
-  - Video capture now defaults to the PipeWire zero-copy (DMA-BUF) path (`always-copy=false`); set `TETHRLINK_ZERO_COPY=0` to force copy mode. If downstream negotiation rejects DMA-BUF, it automatically falls back to copy mode instead of failing to start.
-  - Fixed P2P video freezes / stutter caused by redundant frame duplication: the single-source Linux pipeline no longer inserts `glvideomixer` / `compositor` with a pinned output framerate, which used to repeat the last captured frame to fill 120 fps even when the real source produced ~50–80 fps (wasting encoder/GPU time and CBR bandwidth and distorting real frame cadence). The GPU colour-conversion path (`glupload ! glcolorconvert ! gldownload` → `vah264enc`) is kept, but only real captured frames are encoded and sent.
+  - Video capture now defaults to the PipeWire zero-copy (DMA-BUF) path (`always-copy=false`) for the VA-API / CPU conversion paths; set `TETHRLINK_ZERO_COPY=0` to force copy mode. If downstream negotiation rejects DMA-BUF, it automatically falls back to copy mode instead of failing to start.
+  - Fixed P2P video freezes / stutter caused by redundant frame duplication: the single-source Linux pipeline no longer inserts `glvideomixer` / `compositor` with a pinned output framerate, which used to repeat the last captured frame to fill 120 fps even when the real source produced ~50–80 fps (wasting encoder/GPU time and CBR bandwidth and distorting real frame cadence). Only real captured frames are encoded and sent.
+  - On NVIDIA hybrid-graphics hosts, H.264 / H.265 / AV1 hardware encoding now uses NVENC and uploads PipeWire frames from system memory straight into CUDA (`cudaupload ! cudaconvert`) for colour conversion and encoding on the NVIDIA GPU, instead of converting RGB→NV12 with `glcolorconvert` on the integrated GPU (~55 fps at 1080p120 while contending with the desktop compositor). Motion-heavy scenes such as scrolling and window resizing now run at a steady 120 fps instead of dipping to ~50–65 fps with stalls; VA-API (`vah264enc` + GL conversion) remains the fallback when NVENC is unavailable.
 - **Linux touch now follows the finger in default "Mouse + Touch" mode**
   - On Linux hosts the default "Mouse + Touch" mode previously routed single-finger touch into the touchpad/scroll model (tap = click, drag = scroll wheel), so the finger did not track 1:1 and touches appeared to stick. It now uses native multi-touch over libei/EIS (the server already advertises native touch), matching Windows behaviour; hold / tap-then-drag still upgrades to a mouse left-button drag for Electron/XWayland compatibility. Servers without native touch keep the touchpad fallback.
 - **Connecting while the GNOME session is locked**
@@ -108,8 +109,9 @@ External dependencies: GStreamer / PipeWire, libei, OpenSSL 3, libxcb + xcb-xfix
   - 修复输入法组字/删除异常、自适应降帧过期问题，P2P STUN 出口目标改为服务端下发。
 - **Linux 采集性能**
   - 修复 GPU 转色路径导致的移动任意应用窗口时窗口卡顿/掉帧问题。
-  - 视频采集默认走 PipeWire 零拷贝（DMA-BUF）路线（`always-copy=false`），可用 `TETHRLINK_ZERO_COPY=0` 强制关闭；若下游协商不支持 DMA-BUF 会自动回退到拷贝模式，避免默认零拷贝导致管线启动失败。
-  - 修复 P2P 画面偶发卡住/顿挫：单路采集管线移除了多余的 `glvideomixer` / `compositor` 合成节点及固定输出帧率约束——此前它会拿最后一帧按 120 fps 重复补帧（真实源帧只有约 50~80 fps），白白消耗编码/GPU 算力与 CBR 码率带宽，还把真实帧节奏拖乱。保留 GPU 转色链路（`glupload ! glcolorconvert ! gldownload` → `vah264enc`），只编码并发送真实采集帧。
+  - 视频采集在 VA-API / CPU 转色路径下默认走 PipeWire 零拷贝（DMA-BUF）路线（`always-copy=false`），可用 `TETHRLINK_ZERO_COPY=0` 强制关闭；若下游协商不支持 DMA-BUF 会自动回退到拷贝模式，避免默认零拷贝导致管线启动失败。
+  - 修复 P2P 画面偶发卡住/顿挫：单路采集管线移除了多余的 `glvideomixer` / `compositor` 合成节点及固定输出帧率约束——此前它会拿最后一帧按 120 fps 重复补帧（真实源帧只有约 50~80 fps），白白消耗编码/GPU 算力与 CBR 码率带宽，还把真实帧节奏拖乱。现在只编码并发送真实采集帧。
+  - NVIDIA 混合显卡主机上的 H.264 / H.265 / AV1 硬件编码改为使用 NVENC：PipeWire 帧从系统内存直接上传 CUDA（`cudaupload ! cudaconvert`），转色和编码都在 NVIDIA 独显上完成，不再走核显 `glcolorconvert` 的 RGB→NV12（1080p120 只有约 55 fps，还会和桌面合成器抢核显）。滑动页面、缩放窗口这类高动态场景从 50~65 fps 抖动提升到稳定 120 fps；没有 NVENC 时回退 VA-API（`vah264enc` + GL 转色）。
 - **Linux 默认「鼠标 + 触碰」模式下触摸恢复跟手**
   - 此前 Linux 主机在默认「鼠标 + 触碰」模式下把单指触摸特判成触控板/滚轮模型（轻点=左键、拖动=滚轮），手指不能 1:1 跟随，表现为触摸不跟手、像粘在屏幕上。现在只要服务端声明原生触控（Linux 通过 libei/EIS）就走原生多点触控，与 Windows 行为一致；按住 / 轻点后拖动仍会自动升级为鼠标左键拖拽以兼容 Electron / XWayland；不支持原生触控的服务端保持触控板回退。
 - **GNOME 锁屏后仍可连接**

@@ -124,10 +124,16 @@ namespace tethrlink::stream
             std::uint8_t notice_mask = 0;
         };
 
-        [[nodiscard]] auto should_use_gl_to_cuda(const PipelineOptions &opt) -> bool
+        /**
+         * NVIDIA 编码走系统内存 → CUDA 直传：pipewiresrc always-copy=true 输出
+         * 系统内存 BGRx，cudaupload 上传到 CUDAMemory，cudaconvert 在独显上转 NV12，
+         * 直接喂给 nvh264enc。不要经过 glupload/glcolorconvert：那一步在核显上把
+         * RGB→NV12 转色只有 ~55 fps（1080p120），还会和桌面合成器抢核显。
+         */
+        [[nodiscard]] auto should_use_cuda(const PipelineOptions &opt) -> bool
         {
-            if (!opt.compositor || opt.cpu_compositor || !gl_mixer_available()
-                || !cudaupload_available())
+            if (!opt.compositor || opt.cpu_compositor || !cudaupload_available()
+                || !cudaconvert_available())
             {
                 return false;
             }
@@ -141,10 +147,10 @@ namespace tethrlink::stream
                 return "";
             if (opt.cpu_compositor)
                 return ", compositor(cpu, 手动指定)";
+            if (should_use_cuda(opt))
+                return ", convert(cuda)";
             if (!gl_mixer_available())
                 return ", convert(cpu, GL 元素不可用)";
-            if (should_use_gl_to_cuda(opt))
-                return ", convert(gpu->cuda)";
             return ", convert(gpu)";
         }
 
@@ -163,12 +169,13 @@ namespace tethrlink::stream
                 enc += " key-int-max=" + std::to_string(opt.fps);
             }
 
-            const bool use_gl = opt.compositor && !opt.cpu_compositor && gl_mixer_available();
-            const bool use_gl_cuda = should_use_gl_to_cuda(opt);
+            const bool use_cuda = should_use_cuda(opt);
+            const bool use_gl =
+                opt.compositor && !opt.cpu_compositor && !use_cuda && gl_mixer_available();
             const bool use_p010 = (opt.pixfmt == "p010") && (hevc || av1) && !jpeg
-                               && (!use_gl_cuda || cudaconvert_available());
+                               && (!use_cuda || cudaconvert_available());
             const bool use_y444 = (opt.pixfmt == "y444") && !av1 && !jpeg
-                               && (!use_gl_cuda || cudaconvert_available());
+                               && (!use_cuda || cudaconvert_available());
             const std::string src_fmt = use_y444 ? "Y444" : "NV12";
             const std::string cuda_fmt = use_p010 ? "P010_10LE" : (use_y444 ? "Y444" : "NV12");
             const std::string out_fmt = use_p010 ? "P010_10LE" : src_fmt;
@@ -182,8 +189,6 @@ namespace tethrlink::stream
                 " ! queue max-size-buffers=1 max-size-time=0 max-size-bytes=0"
                 " leaky=downstream";
             const std::string gl_fps_caps = " ! video/x-raw(memory:GLMemory),format=" + src_fmt;
-            const std::string cuda_upload =
-                (use_p010 || use_y444) ? " ! cudaupload ! cudaconvert" : " ! cudaupload";
             const std::string cuda_fps_caps = " ! video/x-raw(memory:CUDAMemory),format=" + cuda_fmt;
             const std::string gl_dl_convert = (out_fmt != src_fmt) ? " ! videoconvert" : "";
 
@@ -193,15 +198,15 @@ namespace tethrlink::stream
             const std::string steady =
                 !opt.compositor ?
                     "" :
-                    (use_gl ?
-                         (use_gl_cuda ?
-                              " ! glupload ! glcolorconvert" + gl_fps_caps + cuda_upload
-                                  + cuda_fps_caps + tail_queue :
+                    (use_cuda ?
+                         " ! cudaupload ! cudaconvert" + cuda_fps_caps + tail_queue :
+                         (use_gl ?
                               " ! glupload ! glcolorconvert"
                               " ! video/x-raw(memory:GLMemory),format="
                                   + src_fmt + " ! gldownload" + gl_dl_convert + fps_caps
-                                  + tail_queue) :
-                         ((out_fmt != src_fmt ? " ! videoconvert" : "") + fps_caps + tail_queue));
+                                  + tail_queue :
+                              ((out_fmt != src_fmt ? " ! videoconvert" : "") + fps_caps
+                               + tail_queue)));
 
             const std::string src_caps =
                 opt.mirror ? " ! video/x-raw,max-framerate=" + std::to_string(opt.fps) + "/1" :
@@ -209,22 +214,23 @@ namespace tethrlink::stream
                                  + ",height=" + std::to_string(opt.height)
                                  + ",max-framerate=" + std::to_string(opt.fps) + "/1";
 
-            // GL 合成路径把 RGB→NV12 转色交给 GPU 的 glcolorconvert 完成：
-            // 原先在 CPU 上 videoconvert 吞吐只有 ~85 fps（1080p120），导致源帧只有 70~90 fps、
-            // 帧间隔 10~14 ms 抖动，120 Hz 屏上拖动窗口/光标明显一顿一顿。
-            // 背景转换只保留尺寸约束，转色与缩放禁止在 GL 前强制 NV12。
-            const std::string scaler_format = use_gl ? "" : ",format=" + src_fmt;
-            const std::string scaler = opt.mirror ? " ! videoscale add-borders=true"
-                                                    " ! video/x-raw,width="
-                                                        + std::to_string(opt.width)
-                                                        + ",height=" + std::to_string(opt.height)
-                                                        + scaler_format :
-                                                    (use_gl ? "" : " ! video/x-raw,format=" + src_fmt);
+            // GL/CUDA 路径自己负责转色，前面只保留尺寸约束，禁止在 GPU 上传前强制 NV12。
+            const bool gpu_upload = use_gl || use_cuda;
+            const std::string scaler_format = gpu_upload ? "" : ",format=" + src_fmt;
+            const std::string scaler =
+                opt.mirror ? " ! videoscale add-borders=true"
+                             " ! video/x-raw,width="
+                                 + std::to_string(opt.width)
+                                 + ",height=" + std::to_string(opt.height) + scaler_format :
+                             (gpu_upload ? "" : " ! video/x-raw,format=" + src_fmt);
 
+            // CUDA 直传必须让 pipewiresrc 输出系统内存（cudaupload 不接受 DMA-BUF）；
+            // 其余路径仍按 opt.zero_copy 走 DMA-BUF。
+            const bool use_dmabuf = opt.zero_copy && !use_cuda;
             const std::string head = std::string("pipewiresrc path=") + std::to_string(opt.node_id)
-                                   + (opt.zero_copy ? " always-copy=false " : " always-copy=true ")
+                                   + (use_dmabuf ? " always-copy=false " : " always-copy=true ")
                                    + src_caps + " ! identity name=srcprobe"
-                                   + (use_gl ? "" : " ! videoconvert") + scaler + steady;
+                                   + (gpu_upload ? "" : " ! videoconvert") + scaler + steady;
 
             if (jpeg)
             {
@@ -1710,10 +1716,10 @@ namespace tethrlink::stream
                        "无（不合成）" :
                        (opt.cpu_compositor ?
                             "CPU videoconvert" :
-                            (gl_mixer_available() ?
-                                 (should_use_gl_to_cuda(opt) ? "GPU glcolorconvert->CUDA" :
-                                                               "GPU glcolorconvert") :
-                                 "CPU videoconvert（GL 元素不可用）"))));
+                            (should_use_cuda(opt) ?
+                                 "CUDA cudaupload->cudaconvert" :
+                                 (gl_mixer_available() ? "GPU glcolorconvert" :
+                                                         "CPU videoconvert（GL 元素不可用）")))));
             events.push_log("pipeline = " + pipeline_str);
 
             GError *error = nullptr;

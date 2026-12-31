@@ -238,8 +238,7 @@ namespace tethrlink::probe
             return false;
         if (fmt == PixelFormat::Y444 && encoder_element == "nvav1enc")
             return false;  // nvav1enc 仅暴露 Main profile（4:2:0），无 4:4:4 profile
-        if (!element_available("glupload") || !element_available("glcolorconvert")
-            || !element_available("cudaupload") || !element_available("cudaconvert"))
+        if (!element_available("cudaupload") || !element_available("cudaconvert"))
         {
             return false;
         }
@@ -254,17 +253,13 @@ namespace tethrlink::probe
                 return it->second;
         }
 
-        const std::string gl_fmt = (fmt == PixelFormat::Y444) ? "Y444" : "NV12";
         const std::string cu_fmt = (fmt == PixelFormat::Y444) ? "Y444" : "P010_10LE";
 
-        // 用 1 帧无 force-live 的真实硬件管线做一次性实跑探测：能完整过完 GPU 转换+编码才算通过。
+        // 用 1 帧无 force-live 的真实硬件管线做一次性实跑探测：
+        // 与线上一致走 系统内存 → cudaupload → cudaconvert → 编码器。
         const bool ok = run_quiet({"gst-launch-1.0", "-q",
                                    "videotestsrc", "num-buffers=1",
                                    "!", "video/x-raw,width=320,height=240,framerate=60/1,format=BGRx",
-                                   "!", "glupload",
-                                   "!", "glcolorconvert",
-                                   "!", "video/x-raw(memory:GLMemory),format=" + gl_fmt
-                                            + ",width=320,height=240,framerate=60/1",
                                    "!", "cudaupload",
                                    "!", "cudaconvert",
                                    "!", "video/x-raw(memory:CUDAMemory),format=" + cu_fmt
