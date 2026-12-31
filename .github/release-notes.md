@@ -35,6 +35,8 @@
   - Fixed "cannot connect after locking Windows": the installer previously invoked `tethrlink-server.exe --install-autostart` (the Qt UI does not recognize that option) and the Windows UI autostart switch wrote a Linux `.desktop` file, so the `TethrLinkServer` SYSTEM service was never actually installed and nothing served the Winlogon secure desktop. The installer now installs/starts the service through `tethrlink-core.exe --install-autostart`, and the UI autostart switch delegates to the core service commands.
   - Added a secure-desktop capture path: when DXGI Desktop Duplication is denied or repeatedly lost on the lock/login (Winlogon) desktop, the Winlogon-desktop service child falls back to GDI BitBlt capture with cursor compositing and CPU BGRA→NV12 conversion (same approach as mature remote-desktop projects). Also fixed cold-boot PSK lookup from `settings.json`; the service now kills the user-session backend to free the port when locking and spawns its Winlogon instance, then yields back after unlock (the UI backend auto-restarts and retries binding while the port is briefly occupied).
   - Fixed the Windows upgrade "This program might not have installed correctly" (noinstall) prompt and incomplete in-place upgrades: the NSIS installer now requests administrator elevation, writes proper "Apps & features" uninstall registration and generates `Uninstall.exe`, embeds the release `VERSION` in installer VERSIONINFO / `DisplayVersion`, stops the old service and terminates `tethrlink-core.exe` / `tethrlink-server.exe` before overwriting files, re-installs/starts the service, and relaunches the UI unelevated; CI passes `/DVERSION` to `makensis`.
+- **Android update check hardened (on par with the desktop server updater)**
+  - Falls back to parsing the GitHub `releases/latest` redirect when the GitHub API is rate-limited/unreachable, normalizes versions like the desktop updater, derives `tethrlink-<ver>-android.apk` / `SHA256SUMS` URLs when asset metadata is unavailable, shows release notes in the update dialog, guards against concurrent checks/downloads, and automatically resumes installation after returning from the "install unknown apps" permission page.
 
 ### Highlights
 
@@ -110,6 +112,8 @@ External dependencies: GStreamer / PipeWire, libei, OpenSSL 3, libxcb + xcb-xfix
   - 修复 Windows 锁屏后连不上：此前安装器调用的是 `tethrlink-server.exe --install-autostart`（Qt 界面并不识别该参数），而界面里的开机自启动开关在 Windows 上写的是 Linux `.desktop` 文件，导致 `TethrLinkServer` SYSTEM 服务实际从未安装，锁屏/登录的 Winlogon 安全桌面无人提供投屏。现在安装器改用 `tethrlink-core.exe --install-autostart` 安装并启动服务，Windows 界面自启动开关也改为转发 core 的服务命令。
   - 新增安全桌面采集回退：锁屏/登录（Winlogon）桌面上 DXGI Desktop Duplication 被拒绝或持续 `ACCESS_LOST` 时，服务在 Winlogon 桌面的子进程自动回退 GDI BitBlt 采集（合成光标 + CPU BGRA→NV12 转换，参考 RustDesk 等成熟远控做法）；同时修复冷启动时从 `settings.json` 兜底读取 PSK 的缺陷；锁屏时服务会结束用户会话后端释放端口并在 Winlogon 桌面拉起实例，解锁后让出端口（界面后端自动重启，端口短暂被占用时退避重试）。
   - 修复 Windows 升级被提示“可能未正确安装（noinstall）”以及覆盖升级不完整：NSIS 安装器现在请求管理员权限、写入完整“应用和功能”卸载注册表并生成 `Uninstall.exe`、把发布版本号写入安装器 VERSIONINFO 与 `DisplayVersion`；覆盖安装前先停止旧服务并结束 `tethrlink-core.exe` / `tethrlink-server.exe` 再写文件，随后重新安装启动服务并以普通用户权限重新启动界面；CI 通过 `/DVERSION` 传入版本号。
+- **安卓更新检测增强（对齐桌面服务端 Updater）**
+  - GitHub API 限流/不可用时自动回退解析 `releases/latest` 页面跳转的版本号；版本号规范化与桌面端一致；资产元数据缺失时按版本号推导 `tethrlink-<ver>-android.apk` 与 `SHA256SUMS` 下载地址；更新弹窗展示更新说明；防止重复检查/重复下载；授权“安装未知应用”后返回应用自动继续安装。
 
 ### 主要特性
 

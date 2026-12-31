@@ -15,41 +15,139 @@ import java.io.File
 import java.net.HttpURLConnection
 import java.net.URL
 import java.security.MessageDigest
+import java.util.concurrent.atomic.AtomicBoolean
 
 /**
- * 客户端自升级：检查 GitHub 最新 release → 比较版本 → 下载 APK 与 SHA256SUMS →
- * 校验 SHA256 → 调起系统安装器。全程在后台线程执行网络/文件操作。
+ * 客户端自升级（与桌面服务端 Updater 同等级别的健壮性）：
+ * GitHub API 最新 release → 失败/匿名限流时回退 Releases 页面跳转解析版本 →
+ * 版本号规范化比较 → 选择/按版本推导 APK 与 SHA256SUMS 资产 →
+ * 后台下载 → SHA256 校验 → 调起系统安装器（授权未知来源后返回自动继续安装）。
  */
 object UpdateManager {
     private const val TAG = "TethrLinkUpdate"
     const val API = "https://api.github.com/repos/H-000-H/tethrlink/releases/latest"
+    const val RELEASES_LATEST = "https://github.com/H-000-H/tethrlink/releases/latest"
+    private const val DOWNLOAD_BASE = "https://github.com/H-000-H/tethrlink/releases/download"
 
-    private fun httpGet(url: String, timeoutMs: Int = 15000): HttpURLConnection {
-        val conn = URL(url).openConnection() as HttpURLConnection
-        conn.connectTimeout = timeoutMs
-        conn.readTimeout = timeoutMs
-        conn.setRequestProperty("User-Agent", "TethrLink-Android/${BuildConfig.VERSION_NAME}")
-        conn.setRequestProperty("Accept", "application/vnd.github+json")
-        return conn
-    }
+    private val checking = AtomicBoolean(false)
+    private val downloading = AtomicBoolean(false)
 
-    private fun fetchText(url: String): String {
-        val conn = httpGet(url)
-        try {
-            val code = conn.responseCode
-            if (code !in 200..299) error("HTTP $code")
-            return conn.inputStream.bufferedReader().use { it.readText() }
-        } finally {
-            conn.disconnect()
+    @Volatile
+    private var pendingInstallApk: File? = null
+
+    private data class HttpResult(
+        val code: Int,
+        val body: String,
+        val finalUrl: String,
+    )
+
+    private data class UpdateTarget(
+        val version: String,
+        val apkName: String,
+        val apkUrl: String,
+        val sumsUrl: String,
+        val notes: String,
+    )
+
+    /** 发起 GET 并手动跟随重定向，保留最终 URL（GitHub Releases 页面靠最终 URL 解析版本）。 */
+    private fun httpGet(
+        url: String,
+        timeoutMs: Int = 15000,
+        maxRedirects: Int = 5,
+    ): HttpResult {
+        var current = URL(url)
+        for (hop in 0..maxRedirects) {
+            val conn = current.openConnection() as HttpURLConnection
+            conn.connectTimeout = timeoutMs
+            conn.readTimeout = timeoutMs
+            conn.instanceFollowRedirects = false
+            conn.setRequestProperty("User-Agent", "TethrLink-Android/${BuildConfig.VERSION_NAME}")
+            conn.setRequestProperty(
+                "Accept",
+                "application/vnd.github+json, text/html;q=0.9, */*;q=0.8",
+            )
+            conn.setRequestProperty("Cache-Control", "no-cache")
+            try {
+                val code = conn.responseCode
+                if (code in 300..399) {
+                    val location = conn.getHeaderField("Location")
+                    if (location.isNullOrBlank())
+                        error("HTTP $code 重定向缺少 Location")
+                    if (hop >= maxRedirects)
+                        error("重定向次数过多")
+                    current = URL(current, location)
+                    continue
+                }
+                val stream = if (code in 200..299) conn.inputStream else conn.errorStream
+                val body = stream?.bufferedReader(Charsets.UTF_8)?.use { it.readText() } ?: ""
+                return HttpResult(code, body, current.toString())
+            } finally {
+                conn.disconnect()
+            }
         }
+        error("重定向次数过多")
     }
+
+    private fun fetchText(url: String, timeoutMs: Int = 15000): String {
+        val r = httpGet(url, timeoutMs)
+        if (r.code !in 200..299)
+            error("HTTP ${r.code}")
+        return r.body
+    }
+
+    private fun downloadToFile(url: String, dest: File, timeoutMs: Int = 120000) {
+        var current = URL(url)
+        for (hop in 0..5) {
+            val conn = current.openConnection() as HttpURLConnection
+            conn.connectTimeout = 15000
+            conn.readTimeout = timeoutMs
+            conn.instanceFollowRedirects = false
+            conn.setRequestProperty("User-Agent", "TethrLink-Android/${BuildConfig.VERSION_NAME}")
+            conn.setRequestProperty("Cache-Control", "no-cache")
+            try {
+                val code = conn.responseCode
+                if (code in 300..399) {
+                    val location = conn.getHeaderField("Location")
+                    if (location.isNullOrBlank())
+                        error("HTTP $code 重定向缺少 Location")
+                    if (hop >= 5)
+                        error("重定向次数过多")
+                    current = URL(current, location)
+                    continue
+                }
+                if (code !in 200..299)
+                    error("下载失败 HTTP $code")
+                conn.inputStream.use { input ->
+                    dest.outputStream().use { output -> input.copyTo(output) }
+                }
+                if (dest.length() <= 0L)
+                    error("下载内容为空")
+                return
+            } finally {
+                conn.disconnect()
+            }
+        }
+        error("重定向次数过多")
+    }
+
+    /** 版本号规范化：去掉前导 v/V 与 -pre/+build 后缀，与桌面端 Updater 一致。 */
+    fun normalizeVersion(v: String): String {
+        var s = v.trim()
+        if (s.startsWith("v", ignoreCase = true))
+            s = s.substring(1)
+        val cut = s.indexOfFirst { it == '-' || it == '+' || it == ' ' }
+        if (cut > 0)
+            s = s.substring(0, cut)
+        return s.trim()
+    }
+
+    private fun versionParts(v: String): List<Int> =
+        normalizeVersion(v).split('.').map { it.toIntOrNull() ?: 0 }
 
     /** semver 比较：a > b 返回正数，相等 0，小于负数。 */
     fun compareVersion(a: String, b: String): Int {
-        fun parts(v: String) = v.trim().removePrefix("v").substringBefore('-')
-            .split('.').map { it.toIntOrNull() ?: 0 }
-        val pa = parts(a)
-        val pb = parts(b)
+        val pa = versionParts(a)
+        val pb = versionParts(b)
         for (i in 0 until maxOf(pa.size, pb.size)) {
             val x = pa.getOrElse(i) { 0 }
             val y = pb.getOrElse(i) { 0 }
@@ -58,57 +156,116 @@ object UpdateManager {
         return 0
     }
 
+    /** GitHub API 匿名限流/被墙/报错时，从 Releases 页面 /releases/latest 跳转的 /tag/vX.Y.Z 解析版本。 */
+    private fun fetchLatestFromWeb(): String {
+        val r = httpGet(RELEASES_LATEST, 15000, 5)
+        if (r.code !in 200..299)
+            error("Releases 页面 HTTP ${r.code}")
+        val m = Regex("/tag/v?([0-9][0-9.]*)").find(r.finalUrl)
+        val latest = normalizeVersion(m?.groupValues?.getOrNull(1).orEmpty())
+        if (latest.isEmpty())
+            error("无法从 Releases 页面解析版本号（${r.finalUrl}）")
+        return latest
+    }
+
+    /** 从 API 资产列表选择 Android APK 与 SHA256SUMS；缺失时按版本号稳定推导下载地址。 */
+    private fun resolveTarget(json: JSONObject?, version: String): UpdateTarget {
+        var apkName: String? = null
+        var apkUrl: String? = null
+        var sumsUrl: String? = null
+        val expectedName = "tethrlink-$version-android.apk"
+        val assets = json?.optJSONArray("assets")
+        if (assets != null) {
+            for (i in 0 until assets.length()) {
+                val item = assets.optJSONObject(i) ?: continue
+                val name = item.optString("name")
+                val url = item.optString("browser_download_url")
+                if (name == "SHA256SUMS" && url.isNotBlank())
+                    sumsUrl = url
+                val isApk = name == expectedName
+                    || (name.endsWith("-android.apk",
+                        ignoreCase = true) && name.contains("android", ignoreCase = true))
+                    || (name.contains("android", ignoreCase = true)
+                        && name.endsWith(".apk", ignoreCase = true))
+                if (isApk && url.isNotBlank()) {
+                    if (apkName == null || name == expectedName) {
+                        apkName = name
+                        apkUrl = url
+                    }
+                }
+            }
+        }
+        val base = "$DOWNLOAD_BASE/v$version/"
+        val finalApkName = apkName ?: expectedName
+        val finalApkUrl = apkUrl ?: (base + expectedName)
+        val finalSumsUrl = sumsUrl ?: (base + "SHA256SUMS")
+        val notes = json?.optString("body").orEmpty().trim()
+        return UpdateTarget(version, finalApkName, finalApkUrl, finalSumsUrl, notes)
+    }
+
+    private fun toastOnUi(activity: Activity, text: String, duration: Int = Toast.LENGTH_SHORT) {
+        activity.runOnUiThread {
+            if (activity.isFinishing || activity.isDestroyed) return@runOnUiThread
+            Toast.makeText(activity, text, duration).show()
+        }
+    }
+
     fun checkAndPrompt(context: android.content.Context, manual: Boolean = false) {
         val activity = context as? Activity ?: return
+        if (!checking.compareAndSet(false, true)) {
+            if (manual) toastOnUi(activity, "正在检查更新…")
+            return
+        }
         if (manual) {
-            Toast.makeText(activity, "正在检查更新…", Toast.LENGTH_SHORT).show()
+            toastOnUi(activity, "正在检查更新…")
         }
         Thread {
             try {
-                val json = JSONObject(fetchText(API))
-                val tag = json.optString("tag_name").trim()
-                if (tag.isEmpty()) return@Thread
-                val current = BuildConfig.VERSION_NAME
-                if (compareVersion(tag, current) <= 0) {
-                    Log.i(TAG, "已是最新版本 $current（最新 $tag）")
-                    if (manual) {
-                        activity.runOnUiThread {
-                            Toast.makeText(activity, "已是最新版本 v$current", Toast.LENGTH_SHORT).show()
-                        }
+                val current = normalizeVersion(BuildConfig.VERSION_NAME)
+                var latest = ""
+                var releaseJson: JSONObject? = null
+                try {
+                    val r = httpGet(API, 15000)
+                    if (r.code !in 200..299) {
+                        val rateHint = if (r.code == 403 || r.code == 429)
+                            "（GitHub API 匿名访问限流）" else ""
+                        error("HTTP ${r.code}$rateHint")
                     }
+                    val json = JSONObject(r.body)
+                    val tag = json.optString("tag_name").trim()
+                    latest = normalizeVersion(tag)
+                    if (latest.isEmpty())
+                        error("缺少 tag_name")
+                    releaseJson = json
+                } catch (e: Exception) {
+                    Log.w(TAG, "GitHub API 检查失败：${e.message}，改用 Releases 页面检查")
+                    latest = fetchLatestFromWeb()
+                    releaseJson = null
+                }
+
+                if (compareVersion(latest, current) <= 0) {
+                    Log.i(TAG, "已是最新版本 $current（最新 $latest）")
+                    if (manual) toastOnUi(activity, "已是最新版本 v$current")
                     return@Thread
                 }
-                val assets = json.optJSONArray("assets") ?: return@Thread
-                var apkUrl: String? = null
-                var apkName: String? = null
-                var sumsUrl: String? = null
-                for (i in 0 until assets.length()) {
-                    val item = assets.getJSONObject(i)
-                    val name = item.optString("name")
-                    val url = item.optString("browser_download_url")
-                    if (name == "SHA256SUMS") sumsUrl = url
-                    if (name.endsWith("-android.apk") || (name.contains("android") && name.endsWith(".apk"))) {
-                        apkUrl = url
-                        apkName = name
-                    }
-                }
-                if (apkUrl == null || apkName == null || sumsUrl == null) {
-                    Log.w(TAG, "release $tag 缺少 APK 或 SHA256SUMS")
-                    if (manual) {
-                        activity.runOnUiThread {
-                            Toast.makeText(activity, "最新版本缺少可安装的 APK", Toast.LENGTH_LONG).show()
-                        }
-                    }
-                    return@Thread
-                }
-                val version = tag.removePrefix("v")
+                val target = resolveTarget(releaseJson, latest)
+                Log.i(TAG, "发现新版本 v$latest（当前 v$current），APK=${target.apkName}")
                 activity.runOnUiThread {
                     if (activity.isFinishing || activity.isDestroyed) return@runOnUiThread
+                    val notes = target.notes
+                    val message = buildString {
+                        append("当前版本 v$current → 最新版本 v$latest")
+                        if (notes.isNotEmpty()) {
+                            append("\n\n更新说明：\n")
+                            append(if (notes.length > 1200) notes.substring(0, 1200) + "…" else notes)
+                        }
+                        append("\n\n是否下载并安装？")
+                    }
                     AlertDialog.Builder(activity)
-                        .setTitle("发现新版本 $tag")
-                        .setMessage("当前版本 $current，是否下载并安装？")
+                        .setTitle("发现新版本 v$latest")
+                        .setMessage(message)
                         .setPositiveButton("立即更新") { _, _ ->
-                            downloadVerifyInstall(activity, version, apkName, apkUrl, sumsUrl)
+                            downloadVerifyInstall(activity, target)
                         }
                         .setNegativeButton("稍后", null)
                         .show()
@@ -116,49 +273,40 @@ object UpdateManager {
             } catch (e: Exception) {
                 Log.w(TAG, "检查更新失败: ${e.message}")
                 if (manual) {
-                    activity.runOnUiThread {
-                        Toast.makeText(activity, "检查更新失败：${e.message}", Toast.LENGTH_LONG).show()
-                    }
+                    toastOnUi(activity, "检查更新失败：${e.message}", Toast.LENGTH_LONG)
                 }
+            } finally {
+                checking.set(false)
             }
         }.start()
     }
 
-    private fun downloadVerifyInstall(
-        activity: Activity,
-        version: String,
-        apkName: String,
-        apkUrl: String,
-        sumsUrl: String,
-    ) {
-        Toast.makeText(activity, "正在下载更新…", Toast.LENGTH_SHORT).show()
+    private fun downloadVerifyInstall(activity: Activity, target: UpdateTarget) {
+        if (!downloading.compareAndSet(false, true)) {
+            toastOnUi(activity, "正在下载更新，请稍候…")
+            return
+        }
+        toastOnUi(activity, "正在下载更新…")
         Thread {
             try {
-                val sums = fetchText(sumsUrl)
+                val sums = fetchText(target.sumsUrl)
                 val expected = sums.lineSequence()
                     .map { it.trim().split(Regex("\\s+")) }
-                    .firstOrNull { it.size >= 2 && it.last() == apkName }
+                    .firstOrNull { it.size >= 2 && it.last().removePrefix("*") == target.apkName }
                     ?.first()?.lowercase()
-                    ?: error("SHA256SUMS 中找不到 $apkName")
+                    ?: error("SHA256SUMS 中找不到 ${target.apkName}")
+                if (expected.length != 64 || !expected.all { it in '0'..'9' || it in 'a'..'f' })
+                    error("SHA256SUMS 中的校验值格式无效")
 
                 val dir = File(
                     activity.externalCacheDir ?: activity.cacheDir,
                     "updates",
                 ).apply { mkdirs() }
-                val apkFile = File(dir, "tethrlink-$version.apk")
-                val tmpFile = File(dir, "tethrlink-$version.apk.part")
+                val apkFile = File(dir, "tethrlink-${target.version}.apk")
+                val tmpFile = File(dir, "tethrlink-${target.version}.apk.part")
                 tmpFile.delete()
 
-                val conn = httpGet(apkUrl, 60000)
-                try {
-                    val code = conn.responseCode
-                    if (code !in 200..299) error("下载失败 HTTP $code")
-                    conn.inputStream.use { input ->
-                        tmpFile.outputStream().use { output -> input.copyTo(output) }
-                    }
-                } finally {
-                    conn.disconnect()
-                }
+                downloadToFile(target.apkUrl, tmpFile)
 
                 val digest = MessageDigest.getInstance("SHA-256")
                 tmpFile.inputStream().use { input ->
@@ -173,14 +321,12 @@ object UpdateManager {
                 if (actual != expected) {
                     tmpFile.delete()
                     Log.e(TAG, "SHA256 校验失败: 期望 $expected，实际 $actual")
-                    activity.runOnUiThread {
-                        Toast.makeText(activity, "更新包校验失败，已丢弃", Toast.LENGTH_LONG).show()
-                    }
+                    toastOnUi(activity, "更新包校验失败，已丢弃", Toast.LENGTH_LONG)
                     return@Thread
                 }
                 if (apkFile.exists()) apkFile.delete()
                 if (!tmpFile.renameTo(apkFile)) error("保存更新包失败")
-                Log.i(TAG, "更新包校验通过：$apkName（$actual）")
+                Log.i(TAG, "更新包校验通过：${target.apkName}（$actual）")
 
                 activity.runOnUiThread {
                     if (activity.isFinishing || activity.isDestroyed) return@runOnUiThread
@@ -188,9 +334,9 @@ object UpdateManager {
                 }
             } catch (e: Exception) {
                 Log.w(TAG, "下载更新失败: ${e.message}")
-                activity.runOnUiThread {
-                    Toast.makeText(activity, "更新失败：${e.message}", Toast.LENGTH_LONG).show()
-                }
+                toastOnUi(activity, "更新失败：${e.message}", Toast.LENGTH_LONG)
+            } finally {
+                downloading.set(false)
             }
         }.start()
     }
@@ -199,7 +345,8 @@ object UpdateManager {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O
             && !activity.packageManager.canRequestPackageInstalls()
         ) {
-            Toast.makeText(activity, "请允许本应用安装未知应用后重试", Toast.LENGTH_LONG).show()
+            pendingInstallApk = apkFile
+            toastOnUi(activity, "请允许本应用安装未知应用，返回后自动继续安装", Toast.LENGTH_LONG)
             val intent = Intent(
                 Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
                 Uri.parse("package:${activity.packageName}"),
@@ -207,6 +354,7 @@ object UpdateManager {
             activity.startActivity(intent)
             return
         }
+        pendingInstallApk = null
         val uri = FileProvider.getUriForFile(
             activity,
             "${activity.packageName}.fileprovider",
@@ -216,6 +364,22 @@ object UpdateManager {
             setDataAndType(uri, "application/vnd.android.package-archive")
             addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_ACTIVITY_NEW_TASK)
         }
-        activity.startActivity(intent)
+        try {
+            activity.startActivity(intent)
+        } catch (e: Exception) {
+            Log.w(TAG, "调起安装器失败: ${e.message}")
+            toastOnUi(activity, "无法调起系统安装器：${e.message}", Toast.LENGTH_LONG)
+        }
+    }
+
+    /** 从“允许安装未知应用”设置页返回时自动继续安装已下载并校验通过的 APK。 */
+    fun resumePendingInstall(activity: Activity) {
+        val apk = pendingInstallApk ?: return
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O
+            && !activity.packageManager.canRequestPackageInstalls()
+        ) return
+        activity.window.decorView.post {
+            pendingInstallApk?.let { installApk(activity, it) }
+        }
     }
 }

@@ -1788,6 +1788,7 @@ class MainActivityV2 : AppCompatActivity() {
         maybeRestoreImeAfterWake()
         syncPointerVisibility()
         rebindDecoderSurface("onResume")
+        com.tethrlink.update.UpdateManager.resumePendingInstall(this)
     }
 
     /**
