@@ -1443,7 +1443,6 @@ namespace tethrlink::stream
         std::mutex pacer_mu;
         std::condition_variable pacer_cv;
         std::thread pacer_thread;
-        std::atomic<int> pace_fps{0};  // 实际补帧节拍帧率（可由链路拥塞在线下调）
 
         // 启动握手：runner_thread 完成 gst_parse_launch + set_state(PLAYING) 后通知 start()
         std::mutex init_mu;
@@ -1464,7 +1463,6 @@ namespace tethrlink::stream
             : opt(std::move(o)),
               sender(keys, tunnel, tcp_dup, events, opt.fps)
         {
-            pace_fps.store(std::max(1, opt.fps), std::memory_order_relaxed);
             jpeg = opt.encoder.find("jpeg") != std::string::npos;
             hevc = !jpeg
                 && (opt.encoder.find("265") != std::string::npos
@@ -1596,14 +1594,17 @@ namespace tethrlink::stream
             (void)::prctl(PR_SET_TIMERSLACK, 1UL, 0UL, 0UL, 0UL);
             core::tune_realtime_thread(-10, true);
             using Clock = std::chrono::steady_clock;
-            const int max_fps = std::max(1, opt.fps);
-            auto next_due = Clock::now() + std::chrono::microseconds(1'000'000 / max_fps);
+            const int fps = std::max(1, opt.fps);
+            const auto period = std::chrono::microseconds(1'000'000 / fps);
+            const std::uint64_t dur_ns = static_cast<std::uint64_t>(1'000'000'000LL / fps);
+            auto next_due = Clock::now() + period;
             GstBuffer *last_buf = nullptr;
-            gint64 last_new_us = 0;
             std::uint64_t pts_ns = 0;
             bool caps_set = false;
-            // 静止超过该窗口后停止补重复帧，交给原有 keepalive（2s 一次轻量保活）。
-            constexpr gint64 kDuplicateWindowUs = 250 * 1000;
+            // 与 Sunshine 的采集/编码循环一致：没有新采集帧时持续重复上一帧，
+            // 保持恒定帧节奏。静止后若停发（此前 250ms 截断），客户端会收到
+            // 数百 ms~数秒的收帧空档并触发保活 IDR/丢帧补关键帧，恢复运动时
+            // 表现为明显卡顿与割裂；重复帧在静态画面下码率极低，没必要停。
 
             while (!stopping.load(std::memory_order_acquire)
                    && !peer_gone.load(std::memory_order_acquire))
@@ -1620,16 +1621,11 @@ namespace tethrlink::stream
                 {
                     break;
                 }
-                const int fps_now = std::max(1, pace_fps.load(std::memory_order_relaxed));
-                const auto period = std::chrono::microseconds(1'000'000 / fps_now);
-                const std::uint64_t dur_ns =
-                    static_cast<std::uint64_t>(1'000'000'000LL / fps_now);
                 const auto now_clk = Clock::now();
                 next_due += period;
                 if (next_due < now_clk)
                     next_due = now_clk + period;  // 卡顿恢复后不追补成簇帧
 
-                const gint64 now_us = g_get_monotonic_time();
                 GstSample *sample = nullptr;
                 {
                     std::lock_guard<std::mutex> lock(raw_mu);
@@ -1646,7 +1642,7 @@ namespace tethrlink::stream
                         if (last_buf != nullptr)
                             gst_buffer_unref(last_buf);
                         last_buf = gst_buffer_ref(b);
-                        last_new_us = now_us;
+                        src_buf = last_buf;
                     }
                     if (!caps_set)
                     {
@@ -1675,7 +1671,7 @@ namespace tethrlink::stream
                 }
                 if (src_buf == nullptr)
                 {
-                    if (last_buf == nullptr || now_us - last_new_us > kDuplicateWindowUs)
+                    if (last_buf == nullptr)
                         continue;
                     src_buf = last_buf;
                 }
@@ -2517,15 +2513,6 @@ namespace tethrlink::stream
             return false;
         g_object_set(G_OBJECT(enc), "quality", static_cast<guint>(quality), nullptr);
         gst_object_unref(enc);
-        return true;
-    }
-
-    auto GstStreamPipeline::set_pace_fps(int fps) -> bool
-    {
-        if (!impl_ || fps <= 0 || fps > 240)
-            return false;
-        impl_->pace_fps.store(fps, std::memory_order_relaxed);
-        impl_->pacer_cv.notify_all();
         return true;
     }
 

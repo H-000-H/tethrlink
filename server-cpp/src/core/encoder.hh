@@ -37,6 +37,8 @@ namespace tethrlink::enc
         // 低延迟模式：关 B 帧、用实时预设。这条链路的延迟敏感度高，
         // 一个 B 帧的额外重排延迟在 60fps 下就是 16ms 起步。
         bool low_latency = true;
+        // 输出帧率：NVENC 的 VBV 缓冲按 bitrate/fps（一帧预算）配置，需要它来算。
+        int fps = 60;
     };
 
     /** 一个已经解析完成、可以直接放进管线的编码器选择。 */

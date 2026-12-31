@@ -134,16 +134,6 @@ namespace tethrlink::stream
 #endif
     }
 
-    auto StreamProcess::set_pace_fps(int fps) -> bool
-    {
-#ifndef _WIN32
-        return pipeline_ != nullptr && pipeline_->set_pace_fps(fps);
-#else
-        (void)fps;
-        return false;
-#endif
-    }
-
     auto StreamProcess::request_keyframe() -> bool
     {
 #ifndef _WIN32

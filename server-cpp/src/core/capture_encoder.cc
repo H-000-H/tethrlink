@@ -577,7 +577,8 @@ namespace tethrlink::capture
                         // 原样重放缓存的属性会让管线跑在旧码率上，而日志报的是
                         // 新算出来的数，两边不一致。
                         const enc::EncoderConfig rebuilt_cfg{config.bitrate_kbps, config.gop_length,
-                                                             rc_mode, config.low_latency};
+                                                             rc_mode, config.low_latency,
+                                                             config.fps};
                         if (auto rebuilt = enc::build_spec(*element, rebuilt_cfg, avail);
                             rebuilt.has_value())
                         {

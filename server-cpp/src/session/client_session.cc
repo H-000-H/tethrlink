@@ -148,6 +148,7 @@ namespace tethrlink::core
             .gop_length = is_wide ? (fps * 4) : (fps * 2),
             .rate_control = std::string(enc::rc::kCbr),
             .low_latency = true,
+            .fps = fps,
         };
 
         proto::CodecPref use_codec = info.effective_codec;
@@ -175,9 +176,10 @@ namespace tethrlink::core
                     add("aq-strength", "15");
                     add("rc-lookahead", "0");
                     add("nonref-p", "true");
-                    // 0.5s VBV 缓冲（kbits），与 Windows MFT 的 BufferSize=bitrate*62 对齐，
-                    // 避免 CBR 单帧突发把背景压糊或产生码率尖峰。
-                    add("vbv-buffer-size", std::to_string(std::max(1, kbps / 2)));
+                    // VBV 取 1 帧预算（与 Sunshine NVENC 的 bitrate/framerate 一致），
+                    // 避免关键帧/场景切换突发到 20~24Mbps 打满 Wi-Fi/跨网链路。
+                    add("vbv-buffer-size",
+                        std::to_string(std::max(1, kbps / std::max(1, fps))));
                 }
                 else
                 {

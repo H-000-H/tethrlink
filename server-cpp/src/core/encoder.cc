@@ -75,8 +75,11 @@ namespace tethrlink::enc
                 set(s, "rc-lookahead", "0");
                 // 非参考 P 帧：丢一个片不影响后续帧解码（RUDP 丢包恢复更快）
                 set(s, "nonref-p", "true");
-                // 0.5s VBV 缓冲（kbits），与 Windows MFT 对齐，避免 CBR 单帧突发。
-                set(s, "vbv-buffer-size", std::to_string(std::max(1, cfg.bitrate_kbps / 2)));
+                // VBV 取 1 帧预算（Sunshine NVENC 同款：bitrate/framerate），
+                // 而不是 0.5 秒。0.5s 缓冲下强制关键帧/场景切换可瞬间冲到 20~24Mbps，
+                // 在 Wi-Fi/跨网链路直接打爆队列并触发丢帧→再请求关键帧的恶性循环。
+                set(s, "vbv-buffer-size",
+                    std::to_string(std::max(1, cfg.bitrate_kbps / std::max(1, cfg.fps))));
             }
             set(s, "rc-mode", rc_nick("nvh264enc", cfg.rate_control));
             if (cfg.rate_control == rc::kCqp)

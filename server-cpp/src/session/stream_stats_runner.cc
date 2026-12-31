@@ -60,7 +60,9 @@ namespace tethrlink::core
                 return true;
             }
             const int eff_floor = effective_floor_kbps();
-            const int next = std::max(eff_floor, cur_kbps * 85 / 100);
+            // 一次降 25%：CBR 码率就是总码率，链路饱和后 15% 的小步降级要拖 3~5 秒，
+            // 期间拥塞/关键帧请求已经把放大窗口的交互体验拖垮；快速降到可承载区间更稳。
+            const int next = std::max(eff_floor, cur_kbps * 75 / 100);
             if (next >= cur_kbps || !proc_ptr->set_bitrate(next))
                 return false;
             cur_kbps = next;
@@ -79,7 +81,7 @@ namespace tethrlink::core
                 what = "JPEG 画质升到 " + std::to_string(next);
                 return true;
             }
-            const int next = std::min(start_kbps, cur_kbps * 112 / 100);
+            const int next = std::min(start_kbps, cur_kbps * 108 / 100);
             if (next <= cur_kbps || !proc_ptr->set_bitrate(next))
                 return false;
             cur_kbps = next;
@@ -89,37 +91,11 @@ namespace tethrlink::core
             return true;
         };
 
-        // 运行中补帧节拍帧率：链路抖动/丢帧时临时下调（同帧码率预算下总码率与包率近似按比例下降），
-        // 平稳后再逐步恢复，避免高帧率高码率把 Wi-Fi/跨网链路打满导致延迟与画面割裂。
-        int cur_pace_fps = max_fps_field;
-        const int pace_floor = std::min(max_fps_field, 60);
-        const auto pace_down = [&](std::string &what) -> bool {
-            if (is_jpeg || max_fps_field <= 60 || cur_pace_fps <= pace_floor)
-                return false;
-            const int next = std::max(pace_floor, cur_pace_fps - 30);
-            if (next >= cur_pace_fps || !proc_ptr->set_pace_fps(next))
-                return false;
-            cur_pace_fps = next;
-            what = "补帧节拍降到 " + std::to_string(next) + " fps";
-            return true;
-        };
-        const auto pace_up = [&](std::string &what) -> bool {
-            if (is_jpeg || max_fps_field <= 60 || cur_pace_fps >= max_fps_field)
-                return false;
-            const int next = std::min(max_fps_field, cur_pace_fps + 30);
-            if (next <= cur_pace_fps || !proc_ptr->set_pace_fps(next))
-                return false;
-            cur_pace_fps = next;
-            what = "补帧节拍升到 " + std::to_string(next) + " fps";
-            return true;
-        };
-
         int peer_stall_secs = 0;
         unsigned long long prev_waits = 0;
         int stall_streak = 0;
         int calm_streak = 0;
-        int pace_calm_streak = 0;
-        int pace_jitter_streak = 0;
+        int jitter_streak = 0;
         int queue_backed_streak = 0;
         std::uint64_t prev_nacks = 0;
         int nack_streak = 0;
@@ -248,40 +224,23 @@ namespace tethrlink::core
                             && crtt > std::max(85, baseline_rtt * 2);
                         latest_jitter_bad = jitter_bad;
                         if (jitter_bad)
-                            ++pace_jitter_streak;
+                            ++jitter_streak;
                         else
-                            pace_jitter_streak = 0;
-                        if (cdrop_delta > 2 || (crtt > 0 && crtt > rtt_limit))
+                            jitter_streak = 0;
+                        const bool hard_cong = cdrop_delta > 2 || (crtt > 0 && crtt > rtt_limit);
+                        if (hard_cong || jitter_streak >= 2)
                         {
                             calm_streak = 0;
-                            pace_calm_streak = 0;
                             std::string what;
+                            // 相对抖动持续 2 秒也算拥塞：窗口放大等大动态场景下，
+                            // 等 P95 超过 180ms 或已经丢帧再降码率已经太晚。
                             if (degrade(what))
                             {
-                                calm_streak = 0;
-                                log("客户端链路反馈拥塞（丢帧=" + std::to_string(cdrop_delta)
+                                jitter_streak = 0;
+                                log("客户端链路" + std::string(hard_cong ? "反馈拥塞" : "持续抖动")
+                                    + "（丢帧=" + std::to_string(cdrop_delta)
                                     + ", P95=" + std::to_string(crtt) + "ms, 基线="
                                     + std::to_string(baseline_rtt) + "ms）→ " + what);
-                            }
-                            std::string pw;
-                            if (pace_down(pw))
-                            {
-                                pace_jitter_streak = 0;
-                                log("客户端链路反馈拥塞（丢帧=" + std::to_string(cdrop_delta)
-                                    + ", P95=" + std::to_string(crtt) + "ms, 基线="
-                                    + std::to_string(baseline_rtt) + "ms）→ " + pw);
-                            }
-                        }
-                        else if (pace_jitter_streak >= 2)
-                        {
-                            pace_jitter_streak = 0;
-                            pace_calm_streak = 0;
-                            std::string pw;
-                            if (pace_down(pw))
-                            {
-                                log("客户端链路相对抖动（P95=" + std::to_string(crtt)
-                                    + "ms, 基线=" + std::to_string(baseline_rtt) + "ms）→ "
-                                    + pw);
                             }
                         }
                     }
@@ -312,14 +271,12 @@ namespace tethrlink::core
                 {
                     prev_waits = waits_now;
                     calm_streak = 0;
-                    pace_calm_streak = 0;
                 }
                 else if (waits_now > prev_waits)
                 {
                     prev_waits = waits_now;
                     ++stall_streak;
                     calm_streak = 0;
-                    pace_calm_streak = 0;
                     if (stall_streak >= 2)
                     {
                         stall_streak = 0;
@@ -330,30 +287,23 @@ namespace tethrlink::core
                 }
                 else if (link_unhealthy)
                 {
-                    // 高延迟（超过基线相对阈值）或持续丢帧时禁止回升码率/节拍帧率。
+                    // 高延迟（超过基线相对阈值/持续相对抖动）或丢帧时禁止回升码率。
                     prev_waits = waits_now;
                     calm_streak = 0;
-                    pace_calm_streak = 0;
                 }
                 else
                 {
                     prev_waits = waits_now;
                     ++calm_streak;
-                    ++pace_calm_streak;
-                    if (calm_streak >= 4
+                    // 10 秒平稳才慢回升 8%：4 秒就 +12% 会在临界链路反复冲顶、周期性
+                    // 拥塞并触发关键帧，用户看到的就是一放大就卡。
+                    if (calm_streak >= 10
                         && (is_jpeg ? cur_quality < start_quality : cur_kbps < start_kbps))
                     {
                         calm_streak = 0;
                         std::string what;
                         if (recover(what))
                             log("链路恢复稳定 → " + what);
-                    }
-                    if (pace_calm_streak >= 12 && cur_pace_fps < max_fps_field)
-                    {
-                        pace_calm_streak = 0;
-                        std::string what;
-                        if (pace_up(what))
-                            log("链路持续平稳 → " + what);
                     }
                 }
             }
