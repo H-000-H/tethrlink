@@ -1,6 +1,7 @@
 #ifdef _WIN32
 
 #include "platform/win32/win32_input.hh"
+#include "platform/win32/win32_backlight.hh"
 
 #include <algorithm>
 #include <array>
@@ -11,6 +12,28 @@ namespace tethrlink::win32
 {
     namespace
     {
+        void tag_injected_input(INPUT &in) noexcept
+        {
+            if (in.type == INPUT_MOUSE)
+                in.mi.dwExtraInfo = kInjectedInputMarker;
+            else if (in.type == INPUT_KEYBOARD)
+                in.ki.dwExtraInfo = kInjectedInputMarker;
+        }
+
+        auto send_tagged(INPUT &in) -> bool
+        {
+            tag_injected_input(in);
+            return ::SendInput(1, &in, sizeof(INPUT)) == 1;
+        }
+
+        auto send_tagged(std::vector<INPUT> &inputs) -> bool
+        {
+            for (auto &in : inputs)
+                tag_injected_input(in);
+            const UINT n = static_cast<UINT>(inputs.size());
+            return ::SendInput(n, inputs.data(), sizeof(INPUT)) == n;
+        }
+
         struct ScanEntry
         {
             std::uint8_t scan;
@@ -223,7 +246,7 @@ namespace tethrlink::win32
         in.mi.dx = ax;
         in.mi.dy = ay;
         in.mi.dwFlags = MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK;
-        return SendInput(1, &in, sizeof(INPUT)) == 1;
+        return send_tagged(in);
     }
 
     auto Win32InputInjector::button(std::uint8_t idx, bool pressed) -> bool
@@ -254,7 +277,7 @@ namespace tethrlink::win32
             held_buttons_mask_ |= bit;
         else
             held_buttons_mask_ = static_cast<std::uint8_t>(held_buttons_mask_ & ~bit);
-        return SendInput(1, &in, sizeof(INPUT)) == 1;
+        return send_tagged(in);
     }
 
     void Win32InputInjector::axis(float dx, float dy)
@@ -280,7 +303,7 @@ namespace tethrlink::win32
             in.type = INPUT_MOUSE;
             in.mi.dwFlags = MOUSEEVENTF_WHEEL;
             in.mi.mouseData = static_cast<DWORD>(iy);
-            (void)SendInput(1, &in, sizeof(INPUT));
+            (void)send_tagged(in);
         }
         if (ix != 0)
         {
@@ -288,7 +311,7 @@ namespace tethrlink::win32
             in.type = INPUT_MOUSE;
             in.mi.dwFlags = MOUSEEVENTF_HWHEEL;
             in.mi.mouseData = static_cast<DWORD>(ix);
-            (void)SendInput(1, &in, sizeof(INPUT));
+            (void)send_tagged(in);
         }
     }
 
@@ -310,7 +333,7 @@ namespace tethrlink::win32
             in.type = INPUT_MOUSE;
             in.mi.dwFlags = MOUSEEVENTF_WHEEL;
             in.mi.mouseData = static_cast<DWORD>(iy);
-            (void)SendInput(1, &in, sizeof(INPUT));
+            (void)send_tagged(in);
         }
         if (ix != 0)
         {
@@ -318,7 +341,7 @@ namespace tethrlink::win32
             in.type = INPUT_MOUSE;
             in.mi.dwFlags = MOUSEEVENTF_HWHEEL;
             in.mi.mouseData = static_cast<DWORD>(ix);
-            (void)SendInput(1, &in, sizeof(INPUT));
+            (void)send_tagged(in);
         }
     }
 
@@ -688,7 +711,7 @@ namespace tethrlink::win32
         in.ki.wScan = sc;
         in.ki.dwFlags = KEYEVENTF_SCANCODE | (extended ? KEYEVENTF_EXTENDEDKEY : 0u)
                       | (pressed ? 0u : KEYEVENTF_KEYUP);
-        (void)SendInput(1, &in, sizeof(INPUT));
+        (void)send_tagged(in);
         const std::uint16_t key_id =
             static_cast<std::uint16_t>((extended ? 0x0100u : 0u) | (sc & 0xFFu));
         if (pressed)
@@ -790,8 +813,7 @@ namespace tethrlink::win32
             push_utf16(static_cast<WORD>(0xDC00u + (v & 0x3FFu)));
         }
         std::lock_guard<std::mutex> lock(mu_);
-        return SendInput(static_cast<UINT>(inputs.size()), inputs.data(), sizeof(INPUT))
-            == static_cast<UINT>(inputs.size());
+        return send_tagged(inputs);
     }
 
     auto Win32InputInjector::input_text(std::string_view utf8) -> bool
@@ -865,8 +887,7 @@ namespace tethrlink::win32
         }
 
         std::lock_guard<std::mutex> lock(mu_);
-        return SendInput(static_cast<UINT>(inputs.size()), inputs.data(), sizeof(INPUT))
-            == static_cast<UINT>(inputs.size());
+        return send_tagged(inputs);
     }
 
     void Win32InputInjector::release_all_touches_locked() noexcept
@@ -938,7 +959,7 @@ namespace tethrlink::win32
                     in.mi.dwFlags = MOUSEEVENTF_RIGHTUP;
                 else
                     in.mi.dwFlags = MOUSEEVENTF_MIDDLEUP;
-                (void)SendInput(1, &in, sizeof(INPUT));
+                (void)send_tagged(in);
                 held_buttons_mask_ = static_cast<std::uint8_t>(held_buttons_mask_ & ~bit);
             }
         }
@@ -970,7 +991,7 @@ namespace tethrlink::win32
                 break;
             default: continue;
             }
-            (void)SendInput(1, &in, sizeof(INPUT));
+            (void)send_tagged(in);
         }
         held_buttons_mask_ = 0;
     }
@@ -986,7 +1007,7 @@ namespace tethrlink::win32
         in.mi.dx = ax;
         in.mi.dy = ay;
         in.mi.dwFlags = MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK;
-        return SendInput(1, &in, sizeof(INPUT)) == 1;
+        return send_tagged(in);
     }
 
     bool Win32InputInjector::send_mouse_left_locked(bool pressed) noexcept
@@ -998,7 +1019,7 @@ namespace tethrlink::win32
             held_buttons_mask_ |= 1U;
         else
             held_buttons_mask_ = static_cast<std::uint8_t>(held_buttons_mask_ & ~1U);
-        return SendInput(1, &in, sizeof(INPUT)) == 1;
+        return send_tagged(in);
     }
 
     void Win32InputInjector::end_header_mouse_locked() noexcept
@@ -1076,7 +1097,7 @@ namespace tethrlink::win32
             in.ki.wScan = static_cast<WORD>(key_id & 0xFFu);
             in.ki.dwFlags = KEYEVENTF_SCANCODE | KEYEVENTF_KEYUP
                           | ((key_id & 0x0100u) != 0 ? KEYEVENTF_EXTENDEDKEY : 0u);
-            (void)SendInput(1, &in, sizeof(INPUT));
+            (void)send_tagged(in);
         }
         held_keys_.clear();
     }

@@ -10,6 +10,7 @@
 #include <array>
 #include <atomic>
 #include <cstdint>
+#include <functional>
 #include <mutex>
 #include <string>
 #include <thread>
@@ -17,23 +18,28 @@
 
 namespace tethrlink::win32
 {
+
+    /** 远端注入输入（SendInput）的 dwExtraInfo 标记，隐私模式低层钩子据此放行。 */
+    inline constexpr ULONG_PTR kInjectedInputMarker = static_cast<ULONG_PTR>(0x544C4C4B);
+
     /**
- * Windows 隐私屏（本地屏幕变黑，同时远端采集画面保持正常）。
+ * Windows 隐私屏（参考 RustDesk 的 Windows privacy_mode）：
  *
- * 参考成熟方案（exclude-from-capture 思路，RustDesk / Sunshine 等采用）：
- *   1. 首选：创建覆盖整个虚拟桌面的置顶全屏黑色叠层窗口，并调用
- *      SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE) 声明“本地可见、
- *      不参与屏幕采集”。物理显示器被黑窗遮挡，而 DXGI Desktop Duplication /
- *      BitBlt 等采集 API 会忽略该窗口，远端仍能看到真实桌面。
- *      叠层窗口带 WS_EX_TRANSPARENT | WS_EX_LAYERED，且 WM_NCHITTEST 返回
- *      HTTRANSPARENT，保证远端注入的鼠标/触摸依然落到真实窗口上。
- *      该 affinity 需要 Windows 10 2004 (build 19041) 及以上；旧系统上它会退化成
- *      WDA_MONITOR（采集也会变黑），因此先检查系统版本，不满足则直接走回退。
- *   2. 回退：把每块活动显示器的 gamma ramp 写成全 0 拉黑物理屏幕
- *      （部分显卡/HDR/驱动下可能无效，仅作兜底）。
+ *   1. 每个物理显示器各创建一个置顶全屏纯黑窗口（不是单个跨虚拟屏窗口），
+ *      并调用 SetWindowDisplayAffinity(WDA_EXCLUDEFROMCAPTURE) 声明“本地可见、
+ *      不参与屏幕采集”。物理屏幕被完全遮挡，而 DXGI Desktop Duplication /
+ *      BitBlt 等采集 API 会忽略这些窗口，远端画面保持真实桌面；
+ *      每个窗口还设置 DWMWA_EXCLUDED_FROM_PEEK，防止任务栏 Peek 预览绕过。
+ *   2. 开启期间安装 WH_KEYBOARD_LL / WH_MOUSE_LL 全局低层钩子，吞掉本机物理
+ *      键盘鼠标输入，防止旁边的人盲操作电脑；TethrLink 远端注入的 SendInput
+ *      带有 kInjectedInputMarker，会被放行；本机 Ctrl+P 可退出隐私模式
+ *      （与 RustDesk 一致）。
+ *   3. 显示器增删/分辨率变化时按当前 EnumDisplayMonitors 结果重建遮挡窗口并
+ *      校验每块显示器都被覆盖。
+ *   4. 不支持 WDA_EXCLUDEFROMCAPTURE 的旧系统回退 gamma ramp 拉黑（仍配合输入钩子）。
  *
- * 关闭 / 析构 / 会话结束时销毁叠层窗口并恢复 gamma ramp，
- * 避免进程异常退出后把用户的屏幕永久留在黑屏状态。
+ * 叠层窗口预创建并保持隐藏复用，显示前同步绘制纯黑；关闭 / 析构 / 会话结束
+ * 无条件隐藏窗口、卸载钩子并恢复 gamma，避免把用户锁在黑屏外。
  */
     class Win32Backlight
     {
@@ -49,7 +55,10 @@ namespace tethrlink::win32
 
         [[nodiscard]] auto active() const -> bool;
 
-        /** 无条件销毁隐私叠层并恢复所有已拉黑的显示器。 */
+        /** 本机按 Ctrl+P 请求退出隐私模式时回调（在钩子线程调用，回调方应自行切线程）。 */
+        void set_local_exit_handler(std::function<void()> cb);
+
+        /** 无条件销毁隐私叠层、卸载输入钩子并恢复所有已拉黑的显示器。 */
         void restore() noexcept;
 
     private:
@@ -57,6 +66,12 @@ namespace tethrlink::win32
         {
             std::wstring device;
             std::array<std::uint16_t, 3 * 256> ramp{};
+        };
+
+        struct OverlayWindow
+        {
+            HMONITOR monitor = nullptr;
+            HWND hwnd = nullptr;
         };
 
         [[nodiscard]] auto enable_locked() -> bool;
@@ -68,19 +83,41 @@ namespace tethrlink::win32
         void hide_overlay_locked() noexcept;
         void stop_overlay_thread_locked() noexcept;
         void overlay_thread_main();
+        void refresh_monitor_windows(bool show);
+        [[nodiscard]] auto all_monitors_covered() const -> bool;
+
+        [[nodiscard]] auto start_hooks_locked() -> bool;
+        void stop_hooks_locked() noexcept;
+        void hook_thread_main();
+        void on_local_exit_requested();
 
         [[nodiscard]] auto enable_gamma_locked() -> bool;
         void restore_gamma_locked() noexcept;
+
+        static LRESULT CALLBACK overlay_wnd_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam);
+        static LRESULT CALLBACK keyboard_hook_proc(int code, WPARAM wparam, LPARAM lparam);
+        static LRESULT CALLBACK mouse_hook_proc(int code, WPARAM wparam, LPARAM lparam);
 
         mutable std::mutex mu_;
         bool active_ = false;
         bool using_overlay_ = false;
 
-        // 首选：WDA_EXCLUDEFROMCAPTURE 全屏黑色叠层窗口
+        // UI 线程：每个显示器一个 WDA_EXCLUDEFROMCAPTURE 黑色窗口
         std::thread overlay_thread_;
         HANDLE overlay_ready_ = nullptr;
-        std::atomic<HWND> overlay_hwnd_{nullptr};
+        std::atomic<HWND> controller_hwnd_{nullptr};
         std::atomic<bool> overlay_ok_{false};
+        std::atomic<bool> overlay_visible_{false};
+        std::vector<OverlayWindow> overlay_windows_;
+
+        // 输入钩子线程（WH_KEYBOARD_LL / WH_MOUSE_LL）
+        std::thread hook_thread_;
+        HANDLE hook_ready_ = nullptr;
+        std::atomic<DWORD> hook_thread_id_{0};
+        std::atomic<bool> hooks_ok_{false};
+        std::atomic<HHOOK> hook_keyboard_{nullptr};
+        std::atomic<HHOOK> hook_mouse_{nullptr};
+        std::function<void()> local_exit_handler_;
 
         // 回退：gamma ramp 拉黑
         std::vector<SavedScreen> saved_;

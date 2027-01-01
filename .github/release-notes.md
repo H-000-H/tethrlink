@@ -10,6 +10,11 @@
 
 ### What's new in __TAG__
 
+- **Windows privacy mode rewritten (RustDesk-style)**
+  - Replaced the old single virtual-screen overlay with one hidden/pre-created topmost pure-black window per physical monitor (`EnumDisplayMonitors`), each marked `SetWindowDisplayAffinity(WDA_EXCLUDEFROMCAPTURE)` + `DWMWA_EXCLUDED_FROM_PEEK`, verified for full monitor coverage and refreshed on display/DPI/work-area changes; local screens are fully blacked out while DXGI Desktop Duplication keeps capturing the real desktop.
+  - Privacy mode now also blocks local physical input like RustDesk: a dedicated thread installs `WH_KEYBOARD_LL` / `WH_MOUSE_LL` low-level hooks that swallow physical keyboard and mouse events; TethrLink's remote `SendInput` events carry `kInjectedInputMarker` (`dwExtraInfo`) and pass through, while pointing devices/touch injection still work; pressing Ctrl+P on the host exits privacy mode and restores local input/display.
+  - Hook/overlay teardown is unconditional on privacy off, session end, service stop and destructor; monitors that appear change are re-covered automatically; systems without `WDA_EXCLUDEFROMCAPTURE` keep the gamma-ramp fallback (also with input hooks).
+
 - **Android: unified coroutine input pump & external-keyboard combos fixed**
   - All keyboard/HID and control frames (physical key down/up, IME key events, soft-keyboard combos, keyboard/mouse mode switches, privacy, audio route, link stats, keyframe requests, power) now go through the single ordered coroutine input pump instead of launching a new coroutine per event. This fixes `Dispatchers.IO` reordering of rapid modifier/key sequences (e.g. `C` arriving before `Ctrl` down or `Ctrl` up before `C` up) that made external-keyboard shortcuts like Ctrl+C / Ctrl+V / Alt+Tab mostly unresponsive, and batches seal + write + flush to reduce lock contention and syscalls.
   - Tracks pressed physical modifier keys locally (including left/right usage) as a fallback for ROMs whose `KeyEvent.metaState` omits modifiers, intercepts all physical key events before the IME/EditText can swallow them even when the soft keyboard is active, and explicitly synthesizes/releases modifier HID frames from `metaState` so combos work even if a ROM swallows standalone modifier keys or drops modifier bits on `ACTION_UP`; the Linux host also releases auto-pressed modifiers on every normal key-up, and held modifiers are released on focus loss/disconnect so Ctrl/Alt never stick on the host or slowly "revert" after using a mouse.
@@ -109,6 +114,11 @@ External dependencies: GStreamer / PipeWire, libei, OpenSSL 3, libxcb + xcb-xfix
 **TethrLink __TAG__**：低延迟跨平台扩展屏 / 镜像投屏套件。把 Android 平板或另一台电脑变成 Linux（GNOME Wayland）/ Windows 主机的第二块屏幕，画面、声音、鼠标、原生多点触控、键盘 / 输入法、剪贴板和系统控制双向打通。
 
 ### __TAG__ 本次改进
+
+- **Windows 隐私模式按 RustDesk 方案重写**
+  - 不再用单个跨虚拟屏黑色窗口：改为按 `EnumDisplayMonitors` 枚举的每块物理显示器各创建一个预创建隐藏、显示时置顶的全屏纯黑窗口，每个窗口都设置 `SetWindowDisplayAffinity(WDA_EXCLUDEFROMCAPTURE)` 与 `DWMWA_EXCLUDED_FROM_PEEK`，显示后校验每块显示器都被完整覆盖；显示器增删/分辨率/DPI/工作区变化自动重建刷新。本机物理屏幕完全变黑，DXGI Desktop Duplication 仍采集真实桌面。
+  - 隐私模式现在与 RustDesk 一样拦截本机物理输入：独立线程安装 `WH_KEYBOARD_LL` / `WH_MOUSE_LL` 低层钩子吞掉本机物理键盘鼠标事件；TethrLink 远端通过 `SendInput` 注入的事件带 `kInjectedInputMarker`（`dwExtraInfo`）标记被放行，远端鼠标/触控仍正常；本机按 Ctrl+P 可退出隐私模式并恢复输入与显示。
+  - 关闭隐私、会话结束、停服务与析构时无条件隐藏窗口、卸载钩子并恢复 gamma；不支持 `WDA_EXCLUDEFROMCAPTURE` 的旧系统继续回退 gamma ramp 拉黑（同样配合输入钩子）。
 
 - **Android：统一协程输入泵与外接键盘组合键修复**
   - 所有键盘/HID 与控制帧（物理键按下/抬起、输入法按键事件、软键盘组合键、鼠标/触控模式切换、隐私屏、音效路由、链路统计、关键帧请求、电源指令）全部改为进入唯一的保序协程输入泵，不再每个事件 `ioScope.launch` 新协程。此前 `Dispatchers.IO` 调度不保证顺序，快速组合键会出现字母先于 Ctrl 按下、或 Ctrl 先抬起等乱序，导致外接键盘 Ctrl+C / Ctrl+V / Alt+Tab 等组合键基本没反应；现在统一按 FIFO 批量 seal + write + flush，同时减少锁竞争与系统调用。
