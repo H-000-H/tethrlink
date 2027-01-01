@@ -356,6 +356,7 @@ internal suspend fun MainActivityV2.tryAttachUdp(
     coord: com.tethrlink.net.PeerCoordinate?,
     keys: ByteArray,
     onUdpFrame: (ByteArray, Int) -> Unit,
+    preferredLocalPort: Int = 0,
 ): com.tethrlink.net.UdpVideoTransport? = withContext(Dispatchers.IO) {
     android.util.Log.i("TethrLinkUdp", "tryAttachUdp 进入：ip=$ip port=$port coord=${coord?.describe() ?: "null"}")
 
@@ -499,6 +500,7 @@ internal suspend fun MainActivityV2.tryAttachUdp(
         },
         enableFastMac = coord.fastMac,
         serverStunTarget = coord.serverStunTarget,
+        preferredLocalPort = preferredLocalPort,
     )
 
     suspend fun tryBatch(

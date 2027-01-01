@@ -340,7 +340,8 @@ namespace tethrlink::core
                     client_link_stats_seq_.fetch_add(1, std::memory_order_release);
                 };
                 (void)attach_udp_tunnel(info.device_name, peer_ip, keys, udp_tunnel, conn_fd,
-                                        info.client_fec, std::move(on_kf), std::move(on_ls));
+                                        info.client_fec, std::move(on_kf), std::move(on_ls),
+                                        info.client_public_ip, info.client_public_port);
                 if (udp_tunnel != nullptr)
                     udp_tunnel->update_pacing_kbps(kbps);
             }

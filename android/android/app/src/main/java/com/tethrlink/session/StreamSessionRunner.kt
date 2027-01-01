@@ -441,6 +441,27 @@ internal fun MainActivityV2.startStreaming(ip: String, port: Int, busyRetries: I
                 "TethrLink",
                 "硬件解码能力探针: ${codecSupport.describe()} (caps=0x${advertisedExtraCaps.toString(16)})",
             )
+            // 握手前先做一次 STUN，把自己的公网 IPv4:port 和所用本地 UDP 端口
+            // 一起带上；后续打洞复用同一本地端口，服务端就能在等待窗内主动向
+            // 该公网端点发探针，双向同时打洞穿过地址/端口限制型 NAT。
+            var prejoinedUdpPort = 0
+            var publicEndpointIp: ByteArray? = null
+            var publicEndpointPort = 0
+            if (requestedTransport() != TRANSPORT_TCP_ONLY) {
+                val probe = withContext(Dispatchers.IO) {
+                    com.tethrlink.net.UdpVideoTransport.probeOwnPublicEndpoint()
+                }
+                if (probe != null) {
+                    prejoinedUdpPort = probe.localPort
+                    publicEndpointIp = probe.ip4
+                    publicEndpointPort = probe.port
+                    val ipText = probe.ip4.joinToString(".") { (it.toInt() and 0xFF).toString() }
+                    android.util.Log.i(
+                        "TethrLinkUdp",
+                        "握手前 STUN 公网端点：$ipText:${probe.port} localUdp=$prejoinedUdpPort",
+                    )
+                }
+            }
             outStream.write(HelloMessage.build(MAGIC_HELLO, DEVICE_ID, screenDims, deviceName, InputCodec.extBlock(
                 fps          = requestedFps(),
                 mirror       = requestedMirror(),
@@ -461,6 +482,8 @@ internal fun MainActivityV2.startStreaming(ip: String, port: Int, busyRetries: I
                 extraCaps    = advertisedExtraCaps,
                 clientNonce  = clientNonce,
                 connect      = expectConnect,
+                publicEndpointIp = publicEndpointIp,
+                publicEndpointPort = publicEndpointPort,
             )))
             outStream.flush()
 
@@ -980,6 +1003,7 @@ internal fun MainActivityV2.startStreaming(ip: String, port: Int, busyRetries: I
                         port = port,
                         coord = udpCoord,
                         keys = macKey,
+                        preferredLocalPort = prejoinedUdpPort,
                         onUdpFrame = { payload, payloadLen ->
                             // 零拷贝解密：直接解密进 StreamDecoder 的池化 FrameBuf，
                             // 消除 GCM 每帧 ctPlusTag + plain 两次整帧分配。

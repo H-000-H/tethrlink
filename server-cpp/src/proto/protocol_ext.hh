@@ -134,6 +134,15 @@ namespace tethrlink::ext
     [[nodiscard]] auto parse_client_connect(Bytes header5, Bytes payload) noexcept
         -> std::optional<ConnectHash>;
 
+    /** 客户端握手前 STUN 得到的自身公网 IPv4:port（TLX1 末尾可选 6 字节）。 */
+    struct PublicEndpoint
+    {
+        std::array<std::uint8_t, 4> ip{};
+        std::uint16_t port = 0;
+    };
+    [[nodiscard]] auto parse_client_public_endpoint(Bytes header5, Bytes payload) noexcept
+        -> std::optional<PublicEndpoint>;
+
     /**
  * 对方的 connect 是否等于本机现算的那份。
  * 用常量时间比较：这里比的虽然是公开信息（`uname -a` 的哈希，广播里就带着），

@@ -87,7 +87,9 @@ object InputCodec {
                  wantFec: Boolean = true,
                  extraCaps: Int = 0,
                  clientNonce: ByteArray = ByteArray(16),
-                 connect: ByteArray = ByteArray(CONNECT_LEN)): ByteArray {
+                 connect: ByteArray = ByteArray(CONNECT_LEN),
+                 publicEndpointIp: ByteArray? = null,
+                 publicEndpointPort: Int = 0): ByteArray {
         val f = fps.coerceIn(0, 480)
         val br = bitrateKbps.coerceIn(0, 60000)
         // 请求分辨率：0 表示"不指定"，由服务端按设备/显示器推导。
@@ -95,9 +97,22 @@ object InputCodec {
         // 整块，所以多出来的字节不会污染后续输入流。
         val w = requestW.coerceIn(0, 4096)
         val h = requestH.coerceIn(0, 4096)
+        // 可选 V4 尾部：握手前 STUN 得到的自身公网 IPv4:port（6 字节）。
+        // 老服务端按 cap_len 整块消费、忽略不认识的尾部，完全向后兼容。
+        val pubExtra = if (publicEndpointIp != null &&
+            publicEndpointIp.size == 4 && publicEndpointPort in 1..65535) {
+            byteArrayOf(
+                publicEndpointIp[0], publicEndpointIp[1],
+                publicEndpointIp[2], publicEndpointIp[3],
+                ((publicEndpointPort shr 8) and 0xFF).toByte(),
+                (publicEndpointPort and 0xFF).toByte(),
+            )
+        } else {
+            ByteArray(0)
+        }
         return byteArrayOf(
             0x54, 0x4C, 0x58, 0x31,          // "TLX1"
-            0x4F,                            // cap_len = 79（tag + connect(32) + version + nonce）
+            (79 + pubExtra.size).toByte(),   // cap_len = 79 + 可选公网端点 6 字节
             // bit0 = 要指针输入；bit1 = 客户端自己画光标；bit2/3/5 = 10-bit/4:4:4 解码能力。
             (0x01 or (if (selfDrawnCursor) 0x02 else 0x00) or (extraCaps and 0xFC)).toByte(),
             ((f shr 8) and 0xFF).toByte(),   // fps hi
@@ -137,7 +152,8 @@ object InputCodec {
             fixedField(TAG, 8) +                                // [11..18] tag
             connect.copyOf(CONNECT_LEN) +                        // [19..50] connect
             fixedField(VERSION, 12) +                           // [51..62] version
-            clientNonce                                          // [63..78] 会话随机数
+            clientNonce +                                        // [63..78] 会话随机数
+            pubExtra                                             // [79..84] 可选公网端点
     }
 
     /** 定长字段：短了补零，长了截断（服务端按固定偏移读）。 */

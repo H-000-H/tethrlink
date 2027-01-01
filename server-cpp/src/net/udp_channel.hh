@@ -6,6 +6,7 @@
 #include <optional>
 #include <string>
 #include <string_view>
+#include <vector>
 
 #include "net/ipv4.hh"
 #include "net/rudp.hh"
@@ -153,7 +154,8 @@ namespace tethrlink::net
     {
     public:
         PunchWaiter(int fd, const crypto::SessionKeys &keys,
-                    double window_s = kPunchWaitS) noexcept;
+                    double window_s = kPunchWaitS,
+                    std::vector<Endpoint> proactive_peers = {}) noexcept;
         ~PunchWaiter();
 
         PunchWaiter(const PunchWaiter &) = delete;

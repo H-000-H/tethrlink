@@ -56,6 +56,8 @@ class UdpVideoTransport(
     private val enableFastMac: Boolean = false,
     /** 服务端握手下发的 STUN 目标 ip:port（它用来钉定服务端出口的那个目标），客户端照发同一目标即可对齐出口。 */
     private val serverStunTarget: Pair<String, Int>? = null,
+    /** 握手前 STUN 用的本地 UDP 端口：复用同一端口可让服务端主动探测的公网端点与实际 POKE 一致。 */
+    private val preferredLocalPort: Int = 0,
 ) {
 
     companion object {
@@ -79,6 +81,122 @@ class UdpVideoTransport(
 
         val POKE: ByteArray = "TLP2P".toByteArray(Charsets.US_ASCII)
         val RUDP_MAGIC: ByteArray = "TLU1".toByteArray(Charsets.US_ASCII)
+
+        data class PreHandshakeProbe(
+            val ip4: ByteArray,
+            val port: Int,
+            val localPort: Int,
+        )
+
+        /**
+         * 握手前 STUN：绑定一个本地 UDP 端口并向国内节点查询自身公网 IPv4:port。
+         * 随后 ThetherLink 握手把该端点通过 TLX1 尾部上报给服务端，服务端在打洞
+         * 等待窗内主动向它发 UDP 探针，打开地址/端口限制型 NAT 的入站过滤。
+         * 失败返回 null（不影响正常连接，只是退回原单向打洞）。
+         */
+        fun probeOwnPublicEndpoint(timeoutMs: Int = 420): PreHandshakeProbe? {
+            val targets = listOf(
+                "106.12.251.193" to 3478,
+                "180.76.162.88" to 3478,
+                "111.206.174.2" to 3478,
+            )
+            val ch = try {
+                DatagramChannel.open().also { dc ->
+                    dc.configureBlocking(false)
+                    dc.socket().reuseAddress = true
+                    dc.socket().bind(InetSocketAddress(0))
+                }
+            } catch (_: Exception) {
+                return null
+            }
+            var sel: Selector? = null
+            try {
+                val localPort = ch.socket().localPort
+                val s = Selector.open()
+                sel = s
+                ch.register(s, SelectionKey.OP_READ)
+                for ((host, port) in targets) {
+                    val addr = runCatching { InetAddress.getByName(host) }.getOrNull() ?: continue
+                    val tid = ByteArray(12).also { java.security.SecureRandom().nextBytes(it) }
+                    runCatching {
+                        ch.send(ByteBuffer.wrap(stunRequest(tid)), InetSocketAddress(addr, port))
+                    }
+                }
+                val buf = ByteArray(512)
+                val bb = ByteBuffer.wrap(buf)
+                val deadline = System.currentTimeMillis() + timeoutMs
+                while (true) {
+                    val rem = deadline - System.currentTimeMillis()
+                    if (rem <= 0) break
+                    if (s.select(rem) == 0) continue
+                    val keys = s.selectedKeys()
+                    val it = keys.iterator()
+                    while (it.hasNext()) {
+                        val k = it.next()
+                        it.remove()
+                        if (!k.isReadable) continue
+                        while (true) {
+                            bb.clear()
+                            val received = runCatching { ch.receive(bb) }.getOrNull() ?: break
+                            val n = bb.position()
+                            val mapped = parseStunResponse(buf, n)
+                            if (mapped != null) {
+                                return PreHandshakeProbe(mapped.first, mapped.second, localPort)
+                            }
+                        }
+                    }
+                }
+                return null
+            } catch (_: Exception) {
+                return null
+            } finally {
+                runCatching { sel?.close() }
+                runCatching { ch.close() }
+            }
+        }
+
+        private fun stunRequest(tid: ByteArray): ByteArray {
+            val req = ByteArray(20)
+            req[0] = 0x00; req[1] = 0x01
+            req[4] = 0x21; req[5] = 0x12; req[6] = 0xA4.toByte(); req[7] = 0x42
+            System.arraycopy(tid, 0, req, 8, 12)
+            return req
+        }
+
+        private fun parseStunResponse(buf: ByteArray, len: Int): Pair<ByteArray, Int>? {
+            if (len < 20) return null
+            val msgType = ((buf[0].toInt() and 0xFF) shl 8) or (buf[1].toInt() and 0xFF)
+            val msgLen = ((buf[2].toInt() and 0xFF) shl 8) or (buf[3].toInt() and 0xFF)
+            if ((msgType and 0x3F80) != 0x0100) return null
+            if (buf[4] != 0x21.toByte() || buf[5] != 0x12.toByte() ||
+                buf[6] != 0xA4.toByte() || buf[7] != 0x42.toByte()
+            ) return null
+            if (20 + msgLen > len) return null
+            val magic = byteArrayOf(0x21, 0x12, 0xA4.toByte(), 0x42)
+            var off = 20
+            val end = 20 + msgLen
+            var fallback: Pair<ByteArray, Int>? = null
+            while (off + 4 <= end) {
+                val atype = ((buf[off].toInt() and 0xFF) shl 8) or (buf[off + 1].toInt() and 0xFF)
+                val alen = ((buf[off + 2].toInt() and 0xFF) shl 8) or (buf[off + 3].toInt() and 0xFF)
+                if (off + 4 + alen > end) break
+                if ((atype == 0x0020 || atype == 0x0001) && alen >= 8 && buf[off + 5].toInt() == 1) {
+                    var p = ((buf[off + 6].toInt() and 0xFF) shl 8) or (buf[off + 7].toInt() and 0xFF)
+                    val ip4 = ByteArray(4) { i -> buf[off + 8 + i] }
+                    if (atype == 0x0020) {
+                        p = p xor 0x2112
+                        for (i in 0 until 4) ip4[i] = (ip4[i].toInt() xor magic[i].toInt()).toByte()
+                    }
+                    val b0 = ip4[0].toInt() and 0xFF
+                    if (b0 in 1..223 && b0 != 127 && p in 1..65535) {
+                        if (atype == 0x0020) return ip4 to p
+                        fallback = ip4 to p
+                    }
+                }
+                off += 4 + ((alen + 3) and 3.inv())
+            }
+            return fallback
+        }
     }
 
     @Volatile private var channel: DatagramChannel? = null
@@ -226,6 +344,12 @@ class UdpVideoTransport(
     /** 同 socket 并行 STUN 探测到的客户端公网出口（附在扩展 POKE 尾部供服务端跨出口回包）。 */
     @Volatile private var clientExternalsProbed = false
     @Volatile private var punchedTargets: Set<String> = emptySet()
+    @Volatile private var hasPublicPunchTarget = false
+    // 收到覆盖网/中继来源的 PONG 时短暂等待公网 PONG 胜出（双向同时打洞后公网可能只晚几十毫秒）。
+    @Volatile private var pendingGraceFrom: InetAddress? = null
+    @Volatile private var pendingGracePort: Int = 0
+    @Volatile private var pendingGraceConfirm: ByteArray? = null
+    @Volatile private var pendingGraceDeadlineMs: Long = 0L
     @Volatile private var cachedExtendedPoke: ByteArray = POKE
     private val probedExternals = ArrayList<Pair<ByteArray, Int>>(8)
     private val punchCodec by lazy { Rudp.Codec(macKey, enableFastMac) }
@@ -351,7 +475,12 @@ class UdpVideoTransport(
                 DatagramChannel.open().also { dc ->
                     dc.configureBlocking(false)
                     dc.socket().reuseAddress = true
-                    dc.socket().bind(InetSocketAddress(0))
+                    // 优先复用握手前 STUN 的本地端口，保证服务端拿到的公网端点
+                    // （IP:port）与实际发 POKE 的 socket 映射一致；失败再退回随机端口。
+                    val desired = preferredLocalPort.takeIf { it in 1..65535 } ?: 0
+                    runCatching { dc.socket().bind(InetSocketAddress(desired)) }
+                        .recoverCatching { dc.socket().bind(InetSocketAddress(0)) }
+                        .getOrThrow()
                     dc.socket().broadcast = false
                     // ★ 必须显式放大接收缓冲（8 MB 与 net.core.rmem_max 一致）。
                     runCatching { dc.socket().receiveBufferSize = 8 * 1024 * 1024 }
@@ -385,11 +514,16 @@ class UdpVideoTransport(
         // PONG 不该继续被当成心跳应答。
         punched = false
         opened = false
+        pendingGraceFrom = null
+        pendingGraceConfirm = null
         val receiver = Rudp.Receiver(macKey, enableFastMac)
         val allDirect = targets.all { NetScope.isSameSubnet(it.address) }
         punchedTargets = targets.mapNotNull { ep ->
             ep.address.hostAddress?.let { "$it:${ep.port}" }
         }.toSet()
+        hasPublicPunchTarget = targets.any { ep ->
+            ep.address.hostAddress?.let { isPublicRoutableIpv4(it) } == true
+        }
         if (allDirect) onLog("对端在本地网段，直接发 UDP（免打洞）")
         if (targets.size > 1)
             onLog("并行打洞 ${targets.size} 个候选：${targets.joinToString(" / ") { it.toString() }}")
@@ -437,6 +571,22 @@ class UdpVideoTransport(
                 val rem = waitDeadline - System.currentTimeMillis()
                 if (rem <= 0) break
                 recvDrain(ch, sel, buf, byteBuf, receiver, sink, rem)
+                val pgFrom = pendingGraceFrom
+                if (pgFrom != null && System.currentTimeMillis() >= pendingGraceDeadlineMs) {
+                    val pkt = pendingGraceConfirm
+                    val pgPort = pendingGracePort
+                    pendingGraceFrom = null
+                    pendingGraceConfirm = null
+                    val ep = UdpEndpoint(pgFrom, pgPort)
+                    peer = ep
+                    verifiedAsymAddr = pgFrom
+                    verifiedAsymPort = pgPort
+                    if (pkt != null) sendTo(pkt)
+                    opened = true
+                    deliverSink(sink, receiver)
+                    onLog("UDP 已连通（对端 $ep）")
+                    return true
+                }
                 if (opened) {
                     // 打洞期间已经凑齐的整帧一并交付，别丢在缓冲里。
                     deliverSink(sink, receiver)
@@ -919,6 +1069,23 @@ class UdpVideoTransport(
                         Rudp.T_PING, confirmFlags, 1, replyTag, 0, 0, 0,
                         pingPayload(System.nanoTime() / 1_000_000),
                     )
+                    val fromHost = from.hostAddress
+                    // 覆盖网/中继来源（Tailscale CGNAT 等）先不立刻确认：双向同时打洞后，
+                    // 服务端主动发来的公网 PONG 可能只晚几十毫秒；短暂等待让真实公网直连胜出。
+                    if (hasPublicPunchTarget && fromHost != null && isOverlayIpv4(fromHost)) {
+                        if (pendingGraceFrom == null) {
+                            pendingGraceFrom = from
+                            pendingGracePort = fromPort
+                            pendingGraceConfirm = confirmPing
+                            pendingGraceDeadlineMs = System.currentTimeMillis() + 150L
+                        }
+                        return
+                    }
+                    pendingGraceFrom = null
+                    pendingGraceConfirm = null
+                    peer = UdpEndpoint(from, fromPort)
+                    verifiedAsymAddr = from
+                    verifiedAsymPort = fromPort
                     sendTo(confirmPing)
                 }
             }
@@ -969,6 +1136,15 @@ class UdpVideoTransport(
         if (added > 0) deliveredFrames.addAndGet(added.toLong())
     }
 
+    /** 虚拟组网 CGNAT 段（100.64.0.0/10，Tailscale 等），用于延迟确认以优先公网直连。 */
+    private fun isOverlayIpv4(h: String): Boolean {
+        val parts = h.split('.')
+        if (parts.size != 4) return false
+        val a = parts[0].toIntOrNull() ?: return false
+        val b = parts[1].toIntOrNull() ?: return false
+        return a == 100 && b in 64..127
+    }
+
     /** 公网可路由 IPv4（非私网/非 CGNAT/非回环），用于 UDP 出站对端安全收敛。 */
     private fun isPublicRoutableIpv4(h: String): Boolean {
         val parts = h.split('.')
@@ -1017,17 +1193,6 @@ class UdpVideoTransport(
      * 并编码为 `"TLP2P" + [ipv4:4][port:2]...` 扩展 POKE，供服务端在校园网 AP 隔离 / DNAT-无-SNAT
      * 下直接向客户端公网出口回包。
      */
-    /** 校园网按“目标”为每个本地 UDP 端口固定一个出口 NAT。先并行拿多个临时 socket
-     *  探明哪个 STUN 目标能得到与服务端公网映射相同的出口 IP，再让真实打洞 socket
-     *  首发同一个目标，避免两端落在不同出口导致跨出口回包不通。 */
-    private fun stunRequest(tid: ByteArray): ByteArray {
-        val req = ByteArray(20)
-        req[0] = 0x00; req[1] = 0x01
-        req[4] = 0x21; req[5] = 0x12; req[6] = 0xA4.toByte(); req[7] = 0x42
-        System.arraycopy(tid, 0, req, 8, 12)
-        return req
-    }
-
     /**
      * 对齐出口：服务端在握手 caps 里告知它自己钉定出口用的 STUN 目标（`stun=ip:port`），
      * 客户端用同一目标首发一次 STUN 把自己的 NAT 出口钉到同一路由出口，然后立刻发 POKE。
@@ -1069,40 +1234,5 @@ class UdpVideoTransport(
                 onLog("客户端 UDP 公网出口：$desc")
             }
         }
-    }
-
-    private fun parseStunResponse(buf: ByteArray, len: Int): Pair<ByteArray, Int>? {
-        if (len < 20) return null
-        val msgType = ((buf[0].toInt() and 0xFF) shl 8) or (buf[1].toInt() and 0xFF)
-        val msgLen = ((buf[2].toInt() and 0xFF) shl 8) or (buf[3].toInt() and 0xFF)
-        if ((msgType and 0x3F80) != 0x0100) return null
-        if (buf[4] != 0x21.toByte() || buf[5] != 0x12.toByte() ||
-            buf[6] != 0xA4.toByte() || buf[7] != 0x42.toByte()
-        ) return null
-        if (20 + msgLen > len) return null
-        val magic = byteArrayOf(0x21, 0x12, 0xA4.toByte(), 0x42)
-        var off = 20
-        val end = 20 + msgLen
-        var fallback: Pair<ByteArray, Int>? = null
-        while (off + 4 <= end) {
-            val atype = ((buf[off].toInt() and 0xFF) shl 8) or (buf[off + 1].toInt() and 0xFF)
-            val alen = ((buf[off + 2].toInt() and 0xFF) shl 8) or (buf[off + 3].toInt() and 0xFF)
-            if (off + 4 + alen > end) break
-            if ((atype == 0x0020 || atype == 0x0001) && alen >= 8 && buf[off + 5].toInt() == 1) {
-                var p = ((buf[off + 6].toInt() and 0xFF) shl 8) or (buf[off + 7].toInt() and 0xFF)
-                val ip4 = ByteArray(4) { i -> buf[off + 8 + i] }
-                if (atype == 0x0020) {
-                    p = p xor 0x2112
-                    for (i in 0 until 4) ip4[i] = (ip4[i].toInt() xor magic[i].toInt()).toByte()
-                }
-                val b0 = ip4[0].toInt() and 0xFF
-                if (b0 in 1..223 && b0 != 127 && p in 1..65535) {
-                    if (atype == 0x0020) return ip4 to p
-                    fallback = ip4 to p
-                }
-            }
-            off += 4 + ((alen + 3) and 3.inv())
-        }
-        return fallback
     }
 }

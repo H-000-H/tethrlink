@@ -147,6 +147,11 @@ namespace tethrlink::proto
     inline constexpr std::size_t kExtLenV1 = 10;  // caps+fps+flags+bitrate+size
     inline constexpr std::size_t kExtLenV2 = kExtVersionOff + kExtVersionLen;  // 63
     inline constexpr std::size_t kExtLenV3 = kExtNonceOff + kExtNonceLen;      // 79
+    // 可选扩展（V4）：客户端握手前 STUN 得到的自身公网 IPv4:port，供服务端在打洞
+    // 等待窗内主动向该端点发 UDP 探针，打开地址/端口限制型 NAT 的入站过滤。
+    inline constexpr std::size_t kExtPublicEndpointOff = kExtLenV3;  // 79
+    inline constexpr std::size_t kExtPublicEndpointLen = 6;          // 4B IPv4 + 2B port BE
+    inline constexpr std::size_t kExtLenV4 = kExtPublicEndpointOff + kExtPublicEndpointLen;  // 85
 
     /** ── 客户端身份（不符一律拒绝，不做降级）───────────────────────────────────── */
     inline constexpr std::string_view kClientTag = "h-000-h";

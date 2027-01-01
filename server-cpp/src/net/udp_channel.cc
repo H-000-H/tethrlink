@@ -84,11 +84,13 @@ namespace tethrlink::net
     class PunchWaiter::Impl
     {
     public:
-        Impl(int fd, const crypto::SessionKeys &keys, double window_s)
+        Impl(int fd, const crypto::SessionKeys &keys, double window_s,
+             std::vector<Endpoint> proactive_peers)
             : fd_(fd),
               keys_(keys),
               codec_(keys),
-              window_s_(window_s)
+              window_s_(window_s),
+              proactive_peers_(std::move(proactive_peers))
         {
         }
 
@@ -194,6 +196,10 @@ namespace tethrlink::net
                     std::chrono::duration<double>(kConfirmS));
             std::optional<std::chrono::steady_clock::time_point> confirm_until;
             std::vector<Endpoint> poke_return_eps;
+            const auto probe_packet =
+                proactive_peers_.empty() ? std::optional<std::vector<std::uint8_t>>{}
+                                         : punch_reply(keys_, 0);
+            auto next_probe = std::chrono::steady_clock::time_point{};
 
             std::array<std::uint8_t, 2048> buf{};
 
@@ -217,6 +223,25 @@ namespace tethrlink::net
                 {
                     finish(PunchFailure::NoPoke);
                     return;
+                }
+                // 双向同时打洞：握手前客户端已通过 TCP 上报自身 STUN 公网端点。
+                // 服务端在等待首包窗口内主动向该端点发签名 PONG，一来打开本端
+                // 校园网严格 NAT 对客户端 IP 的入站过滤，二来让客户端收到合法
+                // RUDP 包后立即回确认 PING，不必等它自己的 POKE 先穿过 NAT。
+                if (probe_packet.has_value() && now >= next_probe)
+                {
+                    for (const auto &ep : proactive_peers_)
+                    {
+                        struct sockaddr_in dst{};
+                        dst.sin_family = AF_INET;
+                        dst.sin_port = htons(ep.port);
+                        dst.sin_addr.s_addr = htonl(ep.address.value);
+                        (void)::sendto(fd_, probe_packet->data(), probe_packet->size(),
+                                       MSG_NOSIGNAL,
+                                       reinterpret_cast<const struct sockaddr *>(&dst),
+                                       sizeof(dst));
+                    }
+                    next_probe = now + std::chrono::milliseconds(80);
                 }
 
                 struct sockaddr_in src{};
@@ -351,6 +376,7 @@ namespace tethrlink::net
         crypto::SessionKeys keys_;
         RudpCodec codec_;
         double window_s_;
+        std::vector<Endpoint> proactive_peers_;
 
         std::atomic<bool> started_{false};
         std::atomic<bool> stop_{false};
@@ -366,8 +392,9 @@ namespace tethrlink::net
         std::thread thread_;
     };
 
-    PunchWaiter::PunchWaiter(int fd, const crypto::SessionKeys &keys, double window_s) noexcept
-        : impl_(std::make_unique<Impl>(fd, keys, window_s))
+    PunchWaiter::PunchWaiter(int fd, const crypto::SessionKeys &keys, double window_s,
+                             std::vector<Endpoint> proactive_peers) noexcept
+        : impl_(std::make_unique<Impl>(fd, keys, window_s, std::move(proactive_peers)))
     {
     }
 

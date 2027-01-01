@@ -223,7 +223,9 @@ namespace tethrlink::core
                                        const crypto::SessionKeys &keys,
                                        std::unique_ptr<net::RudpTunnel> &out_tunnel, int tcp_fd,
                                        bool enable_fec, std::function<void()> on_keyframe,
-                                       std::function<void(int, int, int)> on_link_stats) -> bool
+                                       std::function<void(int, int, int)> on_link_stats,
+                                       const std::string &client_public_ip,
+                                       std::uint16_t client_public_port) -> bool
     {
         if (udp_fd_ < 0 || !udp_coord_.has_value())
             return false;
@@ -254,7 +256,13 @@ namespace tethrlink::core
             }
         }
 
-        net::PunchWaiter waiter(udp_fd_, keys, window);
+        std::vector<net::Endpoint> proactive_peers;
+        if (client_public_port != 0)
+        {
+            if (const auto ip = net::Ipv4::parse(client_public_ip); ip.has_value())
+                proactive_peers.push_back(net::Endpoint{*ip, client_public_port});
+        }
+        net::PunchWaiter waiter(udp_fd_, keys, window, std::move(proactive_peers));
         if (!waiter.start())
             return false;
         const auto res = waiter.wait(window + net::kConfirmS + 0.15);
@@ -356,6 +364,18 @@ namespace tethrlink::core
         const auto client_nonce = ext::parse_client_nonce(block.header, block.payload);
         if (!client_nonce)
             return pse::err(missing("缺少会话随机数（扩展块 < 79 字节）"));
+
+        // 可选 V4 尾部：客户端握手前 STUN 得到的自身公网 IPv4:port。
+        // 老客户端没有这段，照常走原来的单向打洞。
+        if (const auto pub = ext::parse_client_public_endpoint(block.header, block.payload);
+            pub.has_value())
+        {
+            info.client_public_ip = std::format("{}.{}.{}.{}", pub->ip[0], pub->ip[1],
+                                                pub->ip[2], pub->ip[3]);
+            info.client_public_port = pub->port;
+            log("客户端公网端点：" + info.client_public_ip + ":"
+                + std::to_string(info.client_public_port));
+        }
 
         crypto::Nonce16 server_nonce{};
         if (::getrandom(server_nonce.data(), server_nonce.size(), 0)
