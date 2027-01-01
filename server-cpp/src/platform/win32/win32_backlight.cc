@@ -18,6 +18,8 @@ namespace tethrlink::win32
         constexpr UINT kMsgHideOverlay = WM_APP + 0x2B;
         constexpr UINT kMsgStopOverlay = WM_APP + 0x2C;
         constexpr UINT kMsgRefreshMonitors = WM_APP + 0x2D;
+        constexpr UINT kOverlayTimerId = 1;
+        constexpr UINT kOverlayTimerMs = 70;
         constexpr UINT kHookMsgStop = WM_USER + 1;
         constexpr UINT kHookMsgLocalExit = WM_USER + 2;
         constexpr wchar_t kOverlayClassName[] = L"TethrLinkPrivacyOverlay";
@@ -26,6 +28,7 @@ namespace tethrlink::win32
 
         std::atomic<Win32Backlight *> g_owner{nullptr};
         std::atomic<bool> g_hook_ctrl_down{false};
+        std::atomic<ULONGLONG> g_last_touch_inject_tick{0};
 
         auto query_windows_build(ULONG &build) -> bool
         {
@@ -112,6 +115,11 @@ namespace tethrlink::win32
         }
     }  // namespace
 
+    void note_remote_touch_injection() noexcept
+    {
+        g_last_touch_inject_tick.store(GetTickCount64(), std::memory_order_relaxed);
+    }
+
     LRESULT CALLBACK Win32Backlight::overlay_wnd_proc(HWND hwnd, UINT msg, WPARAM wparam,
                                                        LPARAM lparam)
     {
@@ -159,17 +167,45 @@ namespace tethrlink::win32
                 self->refresh_monitor_windows(false);
                 return 0;
             }
+            // 物理屏隐私期间隐藏本机鼠标指针，并持续压在最顶层之上
+            // （防止 Windows 触控反馈/贴靠提示/通知浮层盖在黑色遮挡上）。
+            while (ShowCursor(FALSE) >= 0)
+            {
+            }
+            SetTimer(hwnd, kOverlayTimerId, kOverlayTimerMs, nullptr);
             return 1;
         case kMsgHideOverlay:
             if (self != nullptr)
+            {
+                KillTimer(hwnd, kOverlayTimerId);
                 self->refresh_monitor_windows(false);
+                while (ShowCursor(TRUE) < 0)
+                {
+                }
+            }
             return 1;
+        case WM_TIMER:
+            if (wparam == kOverlayTimerId && self != nullptr
+                && self->overlay_visible_.load(std::memory_order_relaxed))
+            {
+                for (const auto &w : self->overlay_windows_)
+                {
+                    if (w.hwnd == nullptr || IsWindow(w.hwnd) == FALSE)
+                        continue;
+                    if (IsWindowVisible(w.hwnd) == FALSE)
+                        ShowWindow(w.hwnd, SW_SHOWNOACTIVATE);
+                    SetWindowPos(w.hwnd, HWND_TOPMOST, 0, 0, 0, 0,
+                                 SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER);
+                }
+            }
+            return 0;
         case kMsgRefreshMonitors:
             if (self != nullptr)
                 self->refresh_monitor_windows(
                     self->overlay_visible_.load(std::memory_order_relaxed));
             return 0;
         case kMsgStopOverlay:
+            KillTimer(hwnd, kOverlayTimerId);
             if (self != nullptr)
             {
                 for (const auto &w : self->overlay_windows_)
@@ -179,6 +215,9 @@ namespace tethrlink::win32
                 }
                 self->overlay_windows_.clear();
                 self->overlay_visible_.store(false, std::memory_order_relaxed);
+                while (ShowCursor(TRUE) < 0)
+                {
+                }
             }
             if (hwnd != nullptr && IsWindow(hwnd) != FALSE)
                 DestroyWindow(hwnd);
@@ -202,8 +241,8 @@ namespace tethrlink::win32
         if (ks == nullptr)
             return CallNextHookEx(nullptr, code, wparam, lparam);
 
-        // 远端注入的键盘事件带标记，直接放行。
-        if (ks->dwExtraInfo == kInjectedInputMarker)
+        // 远端注入的键盘事件带标记（或系统标记为 injected）直接放行。
+        if (ks->dwExtraInfo == kInjectedInputMarker || (ks->flags & LLKHF_INJECTED) != 0)
             return CallNextHookEx(nullptr, code, wparam, lparam);
 
         const bool key_down = (wparam == WM_KEYDOWN || wparam == WM_SYSKEYDOWN);
@@ -237,9 +276,14 @@ namespace tethrlink::win32
         const auto *ms = reinterpret_cast<const MSLLHOOKSTRUCT *>(lparam);
         if (ms == nullptr)
             return CallNextHookEx(nullptr, code, wparam, lparam);
-        if (ms->dwExtraInfo == kInjectedInputMarker)
+        if (ms->dwExtraInfo == kInjectedInputMarker || (ms->flags & LLMHF_INJECTED) != 0)
             return CallNextHookEx(nullptr, code, wparam, lparam);
-        // 物理鼠标全部吞掉；远端注入带标记放行。
+        // InjectTouchInput 没有 dwExtraInfo，触控派生出的鼠标事件在注入后短时间内放行，
+        // 否则隐私模式下平板触控会时灵时不灵。
+        const ULONGLONG last_touch = g_last_touch_inject_tick.load(std::memory_order_relaxed);
+        if (last_touch != 0 && GetTickCount64() - last_touch <= 250)
+            return CallNextHookEx(nullptr, code, wparam, lparam);
+        // 物理鼠标全部吞掉；远端注入放行。
         return 1;
     }
 
@@ -328,12 +372,14 @@ namespace tethrlink::win32
         saved_.clear();
         using_overlay_ = false;
         active_ = false;
+        disable_touch_feedback_locked();
 
         if (overlay_supported() && show_overlay_locked())
         {
             if (!start_hooks_locked())
             {
                 hide_overlay_locked();
+                restore_touch_feedback_locked();
                 return false;
             }
             using_overlay_ = true;
@@ -351,6 +397,7 @@ namespace tethrlink::win32
             }
             stop_hooks_locked();
         }
+        restore_touch_feedback_locked();
         return false;
     }
 
@@ -360,7 +407,69 @@ namespace tethrlink::win32
         using_overlay_ = false;
         stop_hooks_locked();
         restore_gamma_locked();
+        restore_touch_feedback_locked();
         active_ = false;
+    }
+
+    void Win32Backlight::disable_touch_feedback_locked() noexcept
+    {
+        HKEY key = nullptr;
+        if (RegOpenKeyExW(HKEY_CURRENT_USER, L"Control Panel\\Cursors", 0,
+                          KEY_QUERY_VALUE | KEY_SET_VALUE, &key)
+            != ERROR_SUCCESS)
+            return;
+        if (!touch_feedback_saved_)
+        {
+            auto read_value = [&](const wchar_t *name, std::uint32_t &out) -> bool {
+                DWORD type = 0;
+                DWORD size = sizeof(out);
+                return RegQueryValueExW(key, name, nullptr, &type,
+                                        reinterpret_cast<LPBYTE>(&out), &size)
+                           == ERROR_SUCCESS
+                    && type == REG_DWORD;
+            };
+            contact_vis_present_ = read_value(L"ContactVisualization", saved_contact_vis_);
+            gesture_vis_present_ = read_value(L"GestureVisualization", saved_gesture_vis_);
+            touch_feedback_saved_ = true;
+        }
+        const std::uint32_t zero = 0;
+        (void)RegSetValueExW(key, L"ContactVisualization", 0, REG_DWORD,
+                             reinterpret_cast<const BYTE *>(&zero), sizeof(zero));
+        (void)RegSetValueExW(key, L"GestureVisualization", 0, REG_DWORD,
+                             reinterpret_cast<const BYTE *>(&zero), sizeof(zero));
+        RegCloseKey(key);
+        SendNotifyMessageW(HWND_BROADCAST, WM_SETTINGCHANGE, 0,
+                           reinterpret_cast<LPARAM>(L"ContactVisualization"));
+    }
+
+    void Win32Backlight::restore_touch_feedback_locked() noexcept
+    {
+        if (!touch_feedback_saved_)
+            return;
+        HKEY key = nullptr;
+        if (RegOpenKeyExW(HKEY_CURRENT_USER, L"Control Panel\\Cursors", 0,
+                          KEY_SET_VALUE, &key)
+            == ERROR_SUCCESS)
+        {
+            auto restore_value = [&](const wchar_t *name, bool present, std::uint32_t value) {
+                if (present)
+                {
+                    (void)RegSetValueExW(key, name, 0, REG_DWORD,
+                                         reinterpret_cast<const BYTE *>(&value),
+                                         sizeof(value));
+                }
+                else
+                {
+                    (void)RegDeleteValueW(key, name);
+                }
+            };
+            restore_value(L"ContactVisualization", contact_vis_present_, saved_contact_vis_);
+            restore_value(L"GestureVisualization", gesture_vis_present_, saved_gesture_vis_);
+            RegCloseKey(key);
+        }
+        touch_feedback_saved_ = false;
+        SendNotifyMessageW(HWND_BROADCAST, WM_SETTINGCHANGE, 0,
+                           reinterpret_cast<LPARAM>(L"ContactVisualization"));
     }
 
     auto Win32Backlight::ensure_overlay_thread_locked() -> bool

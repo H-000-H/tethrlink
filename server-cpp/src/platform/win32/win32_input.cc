@@ -352,6 +352,7 @@ namespace tethrlink::win32
         {
             if (InjectTouchInput(count, frame) != FALSE)
             {
+                note_remote_touch_injection();
                 last_touch_inject_ms_ = GetTickCount64();
                 return true;
             }
@@ -516,7 +517,8 @@ namespace tethrlink::win32
             ++count;
         }
         if (count > 0)
-            (void)InjectTouchInput(count, frame.data());
+            if (InjectTouchInput(count, frame.data()) != FALSE)
+                note_remote_touch_injection();
 
         if (!touch_ready_)
             touch_ready_ = InitializeTouchInjection(static_cast<UINT32>(kMaxTouchSlots),

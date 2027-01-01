@@ -22,6 +22,9 @@ namespace tethrlink::win32
     /** 远端注入输入（SendInput）的 dwExtraInfo 标记，隐私模式低层钩子据此放行。 */
     inline constexpr ULONG_PTR kInjectedInputMarker = static_cast<ULONG_PTR>(0x544C4C4B);
 
+    /** 触控注入（InjectTouchInput）无法携带 dwExtraInfo，用时间戳让低层鼠标钩子放行其派生事件。 */
+    void note_remote_touch_injection() noexcept;
+
     /**
  * Windows 隐私屏（参考 RustDesk 的 Windows privacy_mode）：
  *
@@ -94,6 +97,9 @@ namespace tethrlink::win32
         [[nodiscard]] auto enable_gamma_locked() -> bool;
         void restore_gamma_locked() noexcept;
 
+        void disable_touch_feedback_locked() noexcept;
+        void restore_touch_feedback_locked() noexcept;
+
         static LRESULT CALLBACK overlay_wnd_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam);
         static LRESULT CALLBACK keyboard_hook_proc(int code, WPARAM wparam, LPARAM lparam);
         static LRESULT CALLBACK mouse_hook_proc(int code, WPARAM wparam, LPARAM lparam);
@@ -121,6 +127,13 @@ namespace tethrlink::win32
 
         // 回退：gamma ramp 拉黑
         std::vector<SavedScreen> saved_;
+
+        // 隐私期间临时关闭 Windows 触控反馈圆点，退出时按原值恢复
+        bool touch_feedback_saved_ = false;
+        bool contact_vis_present_ = false;
+        bool gesture_vis_present_ = false;
+        std::uint32_t saved_contact_vis_ = 0;
+        std::uint32_t saved_gesture_vis_ = 0;
     };
 
 }  // namespace tethrlink::win32

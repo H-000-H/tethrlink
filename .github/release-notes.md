@@ -12,8 +12,12 @@
 
 - **Windows privacy mode rewritten (RustDesk-style)**
   - Replaced the old single virtual-screen overlay with one hidden/pre-created topmost pure-black window per physical monitor (`EnumDisplayMonitors`), each marked `SetWindowDisplayAffinity(WDA_EXCLUDEFROMCAPTURE)` + `DWMWA_EXCLUDED_FROM_PEEK`, verified for full monitor coverage and refreshed on display/DPI/work-area changes; local screens are fully blacked out while DXGI Desktop Duplication keeps capturing the real desktop.
-  - Privacy mode now also blocks local physical input like RustDesk: a dedicated thread installs `WH_KEYBOARD_LL` / `WH_MOUSE_LL` low-level hooks that swallow physical keyboard and mouse events; TethrLink's remote `SendInput` events carry `kInjectedInputMarker` (`dwExtraInfo`) and pass through, while pointing devices/touch injection still work; pressing Ctrl+P on the host exits privacy mode and restores local input/display.
+  - Privacy mode now also blocks local physical input like RustDesk: a dedicated thread installs `WH_KEYBOARD_LL` / `WH_MOUSE_LL` low-level hooks that swallow physical keyboard and mouse events; TethrLink's remote `SendInput` events carry `kInjectedInputMarker` (`dwExtraInfo`) and pass through, and events flagged `LLKHF_INJECTED` / `LLMHF_INJECTED` plus mouse events derived from `InjectTouchInput` (timestamp grace) are also allowed so tablet touch stays smooth instead of dropping clicks; pressing Ctrl+P on the host exits privacy mode and restores local input/display.
+  - Fixed local click/touch feedback still showing on the physical PC during privacy: a 70 ms topmost re-assert timer keeps every privacy window above touch feedback/peek/system flyouts without touching capture affinity, the local hardware cursor is hidden while privacy is active, and Windows `ContactVisualization` / `GestureVisualization` are temporarily set to 0 (original values restored on exit/crash cleanup).
   - Hook/overlay teardown is unconditional on privacy off, session end, service stop and destructor; monitors that appear change are re-covered automatically; systems without `WDA_EXCLUDEFROMCAPTURE` keep the gamma-ramp fallback (also with input hooks).
+
+- **Windows installer now installs as a normal application**
+  - Installs per-machine to `%ProgramFiles%\TethrLink` (64-bit registry view), writes `HKLM` Uninstall entries so TethrLink Server appears in Windows Settings / Control Panel “Apps & features” for every user, registers App Paths, and creates all-users Desktop and Start Menu shortcuts (including an Uninstall shortcut). Manual double-click now shows the install progress page instead of being forced silent; `/S` remains silent for self-update/automation.
 
 - **Android: unified coroutine input pump & external-keyboard combos fixed**
   - All keyboard/HID and control frames (physical key down/up, IME key events, soft-keyboard combos, keyboard/mouse mode switches, privacy, audio route, link stats, keyframe requests, power) now go through the single ordered coroutine input pump instead of launching a new coroutine per event. This fixes `Dispatchers.IO` reordering of rapid modifier/key sequences (e.g. `C` arriving before `Ctrl` down or `Ctrl` up before `C` up) that made external-keyboard shortcuts like Ctrl+C / Ctrl+V / Alt+Tab mostly unresponsive, and batches seal + write + flush to reduce lock contention and syscalls.
@@ -117,8 +121,12 @@ External dependencies: GStreamer / PipeWire, libei, OpenSSL 3, libxcb + xcb-xfix
 
 - **Windows 隐私模式按 RustDesk 方案重写**
   - 不再用单个跨虚拟屏黑色窗口：改为按 `EnumDisplayMonitors` 枚举的每块物理显示器各创建一个预创建隐藏、显示时置顶的全屏纯黑窗口，每个窗口都设置 `SetWindowDisplayAffinity(WDA_EXCLUDEFROMCAPTURE)` 与 `DWMWA_EXCLUDED_FROM_PEEK`，显示后校验每块显示器都被完整覆盖；显示器增删/分辨率/DPI/工作区变化自动重建刷新。本机物理屏幕完全变黑，DXGI Desktop Duplication 仍采集真实桌面。
-  - 隐私模式现在与 RustDesk 一样拦截本机物理输入：独立线程安装 `WH_KEYBOARD_LL` / `WH_MOUSE_LL` 低层钩子吞掉本机物理键盘鼠标事件；TethrLink 远端通过 `SendInput` 注入的事件带 `kInjectedInputMarker`（`dwExtraInfo`）标记被放行，远端鼠标/触控仍正常；本机按 Ctrl+P 可退出隐私模式并恢复输入与显示。
+  - 隐私模式现在与 RustDesk 一样拦截本机物理输入：独立线程安装 `WH_KEYBOARD_LL` / `WH_MOUSE_LL` 低层钩子吞掉本机物理键盘鼠标事件；TethrLink 远端通过 `SendInput` 注入的事件带 `kInjectedInputMarker`（`dwExtraInfo`）标记被放行，同时放行带 `LLKHF_INJECTED` / `LLMHF_INJECTED` 标记的注入事件以及 `InjectTouchInput` 派生鼠标事件（短时间窗放行），修复隐私模式下平板点击卡顿、很多触控没反应的问题；本机按 Ctrl+P 可退出隐私模式并恢复输入与显示。
+  - 修复隐私模式下 PC 物理屏仍能看到点击/触控特效：遮挡窗口增加 70ms 顶置维护定时器（只重设 topmost，不重设采集 affinity），持续压在 Windows 触控反馈、贴靠预览与系统浮层之上；隐私期间隐藏本机硬件光标，并临时把 `ContactVisualization` / `GestureVisualization` 置 0，关闭隐私/异常清理时恢复原值。
   - 关闭隐私、会话结束、停服务与析构时无条件隐藏窗口、卸载钩子并恢复 gamma；不支持 `WDA_EXCLUDEFROMCAPTURE` 的旧系统继续回退 gamma ramp 拉黑（同样配合输入钩子）。
+
+- **Windows 安装器改为正常应用安装**
+  - 改为按机器安装到 `%ProgramFiles%\TethrLink`（64 位注册表视图），写入 `HKLM` 卸载信息，让 TethrLink Server 在所有用户的“设置 → 应用 / 控制面板卸载程序”里可见；注册 App Paths，并为所有用户创建公共桌面、开始菜单快捷方式及卸载快捷方式。手动双击安装器会显示安装进度而不是强制静默；自动更新/脚本的 `/S` 静默安装保持兼容。
 
 - **Android：统一协程输入泵与外接键盘组合键修复**
   - 所有键盘/HID 与控制帧（物理键按下/抬起、输入法按键事件、软键盘组合键、鼠标/触控模式切换、隐私屏、音效路由、链路统计、关键帧请求、电源指令）全部改为进入唯一的保序协程输入泵，不再每个事件 `ioScope.launch` 新协程。此前 `Dispatchers.IO` 调度不保证顺序，快速组合键会出现字母先于 Ctrl 按下、或 Ctrl 先抬起等乱序，导致外接键盘 Ctrl+C / Ctrl+V / Alt+Tab 等组合键基本没反应；现在统一按 FIFO 批量 seal + write + flush，同时减少锁竞争与系统调用。
