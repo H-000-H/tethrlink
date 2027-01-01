@@ -266,6 +266,7 @@ namespace tl
         }
 
         result_.updateAvailable = true;
+        result_.latestVersion = latest;
         emitLog(QStringLiteral("[更新] 发现新版本 v%1（当前 v%2）").arg(latest, currentVersion()));
         if (!install_)
         {
@@ -406,6 +407,7 @@ namespace tl
                 return;
             }
             result_.updateAvailable = true;
+            result_.latestVersion = latest;
             emitLog(QStringLiteral("[更新] 发现新版本 v%1（当前 v%2）").arg(latest, currentVersion()));
             if (!install_)
             {

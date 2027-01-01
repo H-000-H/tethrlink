@@ -125,7 +125,7 @@ namespace tl
         // ── 软件更新（可见 UI；启动时也会自动检查/升级）─────────────────────
         auto *upd = new ui::Group(
             QStringLiteral("软件更新"),
-            QStringLiteral("启动后自动检查 GitHub 最新版本，发现新版本自动下载校验并升级，升级后校验失败会自动回滚。"));
+            QStringLiteral("启动后自动检查 GitHub 最新版本，发现新版本会提示你选择是否更新；不更新/跳过此版本都不会自动下载覆盖。"));
 #ifndef TETHRLINK_VERSION
 #define TETHRLINK_VERSION "0.0.0"
 #endif
@@ -134,7 +134,7 @@ namespace tl
         updateBtn_->setCursor(Qt::PointingHandCursor);
         updateRow_ = new ui::ActionRow(
             QStringLiteral("检查更新"),
-            QStringLiteral("当前版本 v%1 · 已配置自动检查与自升级").arg(QStringLiteral(TETHRLINK_VERSION)),
+            QStringLiteral("当前版本 v%1 · 自动检查，更新前由你确认").arg(QStringLiteral(TETHRLINK_VERSION)),
             updateBtn_);
         upd->addRow(updateRow_);
         v->addWidget(upd);

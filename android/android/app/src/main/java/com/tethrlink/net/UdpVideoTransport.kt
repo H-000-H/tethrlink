@@ -356,6 +356,7 @@ class UdpVideoTransport(
     @Volatile private var pendingGracePort: Int = 0
     @Volatile private var pendingGraceConfirm: ByteArray? = null
     @Volatile private var pendingGraceDeadlineMs: Long = 0L
+    private val punchPongLogged = HashSet<String>()
     @Volatile private var cachedExtendedPoke: ByteArray = POKE
     private val probedExternals = ArrayList<Pair<ByteArray, Int>>(8)
     private val punchCodec by lazy { Rudp.Codec(macKey, enableFastMac) }
@@ -522,6 +523,7 @@ class UdpVideoTransport(
         opened = false
         pendingGraceFrom = null
         pendingGraceConfirm = null
+        punchPongLogged.clear()
         val receiver = Rudp.Receiver(macKey, enableFastMac)
         val allDirect = targets.all { NetScope.isSameSubnet(it.address) }
         punchedTargets = targets.mapNotNull { ep ->
@@ -1076,14 +1078,19 @@ class UdpVideoTransport(
                         pingPayload(System.nanoTime() / 1_000_000),
                     )
                     val fromHost = from.hostAddress
+                    if (!punched && fromHost != null) {
+                        val srcKey = "$fromHost:$fromPort"
+                        if (punchPongLogged.add(srcKey))
+                            onLog("收到打洞 PONG：$srcKey")
+                    }
                     // 覆盖网/中继来源（Tailscale CGNAT 等）先不立刻确认：双向同时打洞后，
-                    // 服务端主动发来的公网 PONG 可能只晚几十毫秒；短暂等待让真实公网直连胜出。
+                    // 服务端主动发来的公网 PONG 可能只晚几十~一两百毫秒；短暂等待让真实公网直连胜出。
                     if (hasPublicPunchTarget && fromHost != null && isOverlayIpv4(fromHost)) {
                         if (pendingGraceFrom == null) {
                             pendingGraceFrom = from
                             pendingGracePort = fromPort
                             pendingGraceConfirm = confirmPing
-                            pendingGraceDeadlineMs = System.currentTimeMillis() + 150L
+                            pendingGraceDeadlineMs = System.currentTimeMillis() + 250L
                         }
                         return
                     }

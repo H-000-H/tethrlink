@@ -23,6 +23,7 @@ namespace tl
             bool updateAvailable = false;
             bool updated = false;
             bool verified = false;
+            QString latestVersion;
             QString message;
         };
 

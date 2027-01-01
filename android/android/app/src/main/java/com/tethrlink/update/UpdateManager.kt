@@ -2,7 +2,10 @@ package com.tethrlink.update
 
 import android.app.Activity
 import android.app.AlertDialog
+import android.content.ClipData
 import android.content.Intent
+import android.content.pm.PackageManager
+import android.content.pm.Signature
 import android.net.Uri
 import android.os.Build
 import android.provider.Settings
@@ -32,6 +35,8 @@ object UpdateManager {
     const val API = "https://api.github.com/repos/H-000-H/tethrlink/releases/latest"
     const val RELEASES_LATEST = "https://github.com/H-000-H/tethrlink/releases/latest"
     private const val DOWNLOAD_BASE = "https://github.com/H-000-H/tethrlink/releases/download"
+    private const val PREFS = "tethrlink"
+    private const val KEY_SKIP_VERSION = "update_skip_version"
 
     private val checking = AtomicBoolean(false)
     private val downloading = AtomicBoolean(false)
@@ -255,7 +260,13 @@ object UpdateManager {
                     return@launch
                 }
                 val target = resolveTarget(releaseJson, latest)
+                val skipped = activity.getSharedPreferences(PREFS, android.content.Context.MODE_PRIVATE)
+                    .getString(KEY_SKIP_VERSION, "") ?: ""
                 Log.i(TAG, "发现新版本 v$latest（当前 v$current），APK=${target.apkName}")
+                if (!manual && normalizeVersion(skipped) == latest) {
+                    Log.i(TAG, "自动检查：已跳过版本 v$latest，不提示更新")
+                    return@launch
+                }
                 activity.runOnUiThread {
                     if (activity.isFinishing || activity.isDestroyed) return@runOnUiThread
                     val notes = target.notes
@@ -265,7 +276,7 @@ object UpdateManager {
                             append("\n\n更新说明：\n")
                             append(if (notes.length > 1200) notes.substring(0, 1200) + "…" else notes)
                         }
-                        append("\n\n是否下载并安装？")
+                        append("\n\n是否现在下载并安装？也可选择跳过此版本，以后自动检查不再提示。")
                     }
                     AlertDialog.Builder(activity)
                         .setTitle("发现新版本 v$latest")
@@ -273,7 +284,12 @@ object UpdateManager {
                         .setPositiveButton("立即更新") { _, _ ->
                             downloadVerifyInstall(activity, target)
                         }
-                        .setNegativeButton("稍后", null)
+                        .setNeutralButton("跳过此版本") { _, _ ->
+                            activity.getSharedPreferences(PREFS, android.content.Context.MODE_PRIVATE)
+                                .edit().putString(KEY_SKIP_VERSION, latest).apply()
+                            toastOnUi(activity, "已跳过 v$latest，可在设置里手动检查更新")
+                        }
+                        .setNegativeButton("暂不更新", null)
                         .show()
                 }
             } catch (e: Exception) {
@@ -304,10 +320,10 @@ object UpdateManager {
                 if (expected.length != 64 || !expected.all { it in '0'..'9' || it in 'a'..'f' })
                     error("SHA256SUMS 中的校验值格式无效")
 
-                val dir = File(
-                    activity.externalCacheDir ?: activity.cacheDir,
-                    "updates",
-                ).apply { mkdirs() }
+                // 用应用内部 cacheDir 而不是 externalCacheDir：后者在部分 ColorOS/Android
+                // 版本通过 FileProvider 暴露给系统安装器时会被 FUSE 权限/路径策略拒绝，
+                // 表现为包已下载校验通过但安装器打不开/解析失败。
+                val dir = File(activity.cacheDir, "updates").apply { mkdirs() }
                 val apkFile = File(dir, "tethrlink-${target.version}.apk")
                 val tmpFile = File(dir, "tethrlink-${target.version}.apk.part")
                 tmpFile.delete()
@@ -334,9 +350,32 @@ object UpdateManager {
                 if (!tmpFile.renameTo(apkFile)) error("保存更新包失败")
                 Log.i(TAG, "更新包校验通过：${target.apkName}（$actual）")
 
+                // 先检查签名是否与当前安装版本一致：debug 包/不同渠道签名无法覆盖
+                // 正式 release 包，直接调安装器只会得到含糊的“应用未安装”。
+                val sigOk = sameSigningCertificate(activity, apkFile)
                 activity.runOnUiThread {
                     if (activity.isFinishing || activity.isDestroyed) return@runOnUiThread
-                    installApk(activity, apkFile)
+                    if (!sigOk) {
+                        Log.w(TAG, "更新包签名与当前安装版本不一致，无法覆盖安装")
+                        AlertDialog.Builder(activity)
+                            .setTitle("无法覆盖安装")
+                            .setMessage(
+                                "下载的更新包签名与当前安装版本不一致（当前可能是调试版或第三方渠道包），" +
+                                    "安卓系统不允许直接覆盖安装。\n\n请卸载当前版本后重新安装，" +
+                                    "或点“打开下载页”手动下载。",
+                            )
+                            .setPositiveButton("打开下载页") { _, _ ->
+                                runCatching {
+                                    activity.startActivity(
+                                        Intent(Intent.ACTION_VIEW, Uri.parse(RELEASES_LATEST)),
+                                    )
+                                }
+                            }
+                            .setNegativeButton("关闭", null)
+                            .show()
+                    } else {
+                        installApk(activity, apkFile)
+                    }
                 }
             } catch (e: Exception) {
                 Log.w(TAG, "下载更新失败: ${e.message}")
@@ -345,6 +384,34 @@ object UpdateManager {
                 downloading.set(false)
             }
         }
+    }
+
+    private fun certDigest(sig: Signature): String =
+        MessageDigest.getInstance("SHA-256").digest(sig.toByteArray())
+            .joinToString("") { "%02x".format(it) }
+
+    /** 比较已安装应用与下载 APK 的签名证书，提前识别无法覆盖安装的包。 */
+    private fun sameSigningCertificate(activity: Activity, apkFile: File): Boolean {
+        return runCatching {
+            val pm = activity.packageManager
+            val archive = pm.getPackageArchiveInfo(
+                apkFile.absolutePath,
+                PackageManager.GET_SIGNING_CERTIFICATES,
+            ) ?: return false
+            val apkDigests = archive.signingInfo?.apkContentsSigners
+                ?.map { certDigest(it) }?.toSet()
+                ?: archive.signatures?.map { certDigest(it) }?.toSet()
+                ?: emptySet()
+            val installed = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                pm.getPackageInfo(activity.packageName, PackageManager.GET_SIGNING_CERTIFICATES)
+                    .signingInfo?.apkContentsSigners?.map { certDigest(it) }?.toSet() ?: emptySet()
+            } else {
+                @Suppress("DEPRECATION")
+                pm.getPackageInfo(activity.packageName, PackageManager.GET_SIGNATURES)
+                    .signatures?.map { certDigest(it) }?.toSet() ?: emptySet()
+            }
+            apkDigests.isNotEmpty() && installed.isNotEmpty() && apkDigests.intersect(installed).isNotEmpty()
+        }.getOrDefault(true) // 无法解析时交给系统安装器按原逻辑处理
     }
 
     private fun installApk(activity: Activity, apkFile: File) {
@@ -369,8 +436,26 @@ object UpdateManager {
         val intent = Intent(Intent.ACTION_VIEW).apply {
             setDataAndType(uri, "application/vnd.android.package-archive")
             addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_ACTIVITY_NEW_TASK)
+            // Android 14+/ColorOS 上只设 FLAG_GRANT_READ_URI_PERMISSION 偶尔不会
+            // 把 URI 权限传给安装器；补 ClipData 并显式 grant 给解析到的安装器包。
+            clipData = ClipData.newRawUri("apk", uri)
         }
         try {
+            val installed = activity.packageManager.queryIntentActivities(
+                intent,
+                PackageManager.MATCH_DEFAULT_ONLY,
+            )
+            if (installed.isEmpty()) {
+                toastOnUi(activity, "系统没有可用的安装器", Toast.LENGTH_LONG)
+                return
+            }
+            for (ri in installed) {
+                activity.grantUriPermission(
+                    ri.activityInfo.packageName,
+                    uri,
+                    Intent.FLAG_GRANT_READ_URI_PERMISSION,
+                )
+            }
             activity.startActivity(intent)
         } catch (e: Exception) {
             Log.w(TAG, "调起安装器失败: ${e.message}")

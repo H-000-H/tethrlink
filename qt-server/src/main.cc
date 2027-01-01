@@ -7,7 +7,10 @@
 #include <QCommandLineParser>
 #include <QEventLoop>
 #include <QIcon>
+#include <QMessageBox>
 #include <QProcess>
+#include <QPushButton>
+#include <QSettings>
 #include <cstdio>
 #include <QStyleHints>
 #include <QTimer>
@@ -122,17 +125,64 @@ int main(int argc, char **argv)
         w.appendExternalLog(line);
     });
 
+    bool manualUpdateCheck = false;
     QObject::connect(&updater, &tl::Updater::finished, &w,
-                     [&w](const tl::Updater::Result &r) {
+                     [&w, &updater, &manualUpdateCheck](const tl::Updater::Result &r) {
                          w.setUpdaterBusy(false);
                          w.setUpdateStatus(r.message);
+                         const bool isManual = manualUpdateCheck;
+                         manualUpdateCheck = false;
+                         // 只在“仅检查”结果上弹选择框；真正安装完成后不再重复提示。
+                         if (!r.ok || !r.updateAvailable || r.updated || r.latestVersion.isEmpty())
+                             return;
+                         QSettings pref(QStringLiteral("tethrlink"), QStringLiteral("qt-server"));
+                         if (!isManual &&
+                             pref.value(QStringLiteral("skipped_update_version")).toString()
+                                 == r.latestVersion)
+                         {
+                             w.setUpdateStatus(QStringLiteral("发现新版本 v") + r.latestVersion
+                                               + QStringLiteral("（已跳过，可在设置里手动检查）"));
+                             return;
+                         }
+                         QMessageBox box(&w);
+                         box.setWindowTitle(QStringLiteral("发现新版本"));
+                         box.setText(QStringLiteral("发现新版本 v") + r.latestVersion
+                                     + QStringLiteral("（当前 v") + tl::Updater::currentVersion()
+                                     + QStringLiteral("）"));
+                         box.setInformativeText(
+                             QStringLiteral("是否现在下载校验并安装？安装完成后会自动重启服务端。"));
+                         auto *nowBtn = box.addButton(QStringLiteral("立即更新"),
+                                                      QMessageBox::AcceptRole);
+                         auto *skipBtn = box.addButton(QStringLiteral("跳过此版本"),
+                                                       QMessageBox::DestructiveRole);
+                         auto *laterBtn = box.addButton(QStringLiteral("暂不更新"),
+                                                        QMessageBox::RejectRole);
+                         box.setDefaultButton(nowBtn);
+                         box.exec();
+                         if (box.clickedButton() == nowBtn)
+                         {
+                             w.setUpdaterBusy(true);
+                             updater.check(true, true);
+                         }
+                         else if (box.clickedButton() == skipBtn)
+                         {
+                             pref.setValue(QStringLiteral("skipped_update_version"), r.latestVersion);
+                             w.setUpdateStatus(QStringLiteral("已跳过新版本 v") + r.latestVersion);
+                         }
+                         else if (box.clickedButton() == laterBtn)
+                         {
+                             w.setUpdateStatus(QStringLiteral("发现新版本 v") + r.latestVersion
+                                               + QStringLiteral("（暂不更新）"));
+                         }
                      });
     if (!parser.isSet(noUpdate))
     {
         QObject::connect(&w, &tl::ServerWindow::checkUpdateRequested, &updater,
-                         [&updater, &w] {
+                         [&updater, &w, &manualUpdateCheck] {
+                             manualUpdateCheck = true;
                              w.setUpdaterBusy(true);
-                             updater.check(true, true);
+                             // 只检查不安装，由 finished 回调弹出选择框，用户选“立即更新”才升级。
+                             updater.check(false, false);
                          });
         QObject::connect(&updater, &tl::Updater::restartRequested, &app, [&app] {
             QStringList args = app.arguments();
@@ -146,7 +196,8 @@ int main(int argc, char **argv)
         QObject::connect(&updater, &tl::Updater::quitRequested, &app, &QCoreApplication::quit);
         QTimer::singleShot(8000, &updater, [&updater, &w] {
             w.setUpdaterBusy(true);
-            updater.check(true, true);
+            // 启动自动检查只提示，不默认下载/覆盖升级。
+            updater.check(false, false);
         });
     }
 
