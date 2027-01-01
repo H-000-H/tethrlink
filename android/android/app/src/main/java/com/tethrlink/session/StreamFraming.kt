@@ -526,23 +526,15 @@ internal suspend fun MainActivityV2.tryAttachUdp(
 
     // 1) 物理同网段直连（无需 STUN，最快）：
     if (!tryBatch("物理直连", physicalDirect, 320L, allowExtendedPoke = false)) {
-        if (handshakeIsOverlay) {
-            // 通过 Tailscale/虚拟组网握手时，公网映射常因对称 NAT/多出口不可达；
-            // 若先串行等公网 1 秒再试组网地址，高延迟中继下 POKE 会晚于服务端 2.6 秒
-            // 窗口，导致“未收到 POKE”直接回落 TCP。这里把公网和组网候选一次性
-            // 并行发 POKE：公网能直连时仍优先由更快的公网 PONG 胜出，否则组网 UDP
-            // 也能在窗口内及时完成确认。
-            val merged = LinkedHashSet<com.tethrlink.net.UdpEndpoint>()
-            merged.addAll(wideBatch)
-            merged.addAll(overlayBatch)
-            tryBatch("公网+组网并行", merged.toList(), 2400L, allowExtendedPoke = true)
-        } else {
-            // 2) 非 VPN 全量并行（服务端多出口公网映射 + 其他网卡），一次 STUN 探测后同时打洞：
-            if (!tryBatch("公网/跨出口 P2P", wideBatch, 1000L, allowExtendedPoke = true)) {
-                // 3) VPN/虚拟组网握手地址兜底（无需公网映射）：
-                tryBatch("组网兜底", overlayBatch, 900L, allowExtendedPoke = false)
-            }
-        }
+        // 2) 其余候选一次性并行打洞：跨子网/局域网地址、公网多出口映射、VPN/组网
+        // 地址同时发 POKE，谁先验签连通就用谁。之前“公网串行 1 秒 → 组网兜底”
+        // 在对称 NAT/多出口或高延迟中继下会错过服务端 2.6 秒等待窗，导致 POKE
+        // 晚到或单向可达而退回 TCP；并行后局域网/公网能通时仍由更低延迟的那路
+        // 先胜出，公网被 NAT 挡住时组网 UDP 也能及时完成确认。
+        val merged = LinkedHashSet<com.tethrlink.net.UdpEndpoint>()
+        merged.addAll(wideBatch)
+        merged.addAll(overlayBatch)
+        tryBatch("公网+组网并行", merged.toList(), 2400L, allowExtendedPoke = true)
     }
     if (attached == null) {
         logUdp("UDP 打洞全部未通，改用 TCP")

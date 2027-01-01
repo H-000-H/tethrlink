@@ -22,9 +22,12 @@ namespace tethrlink::net
  */
     // 节点分散到不同运营商/海外地址，覆盖校园网按目标分路由的多个出口。
     // 同时保留 IP 字面量与域名：域名跟随 DNS 更新，字面量避免 DNS 异常时漏探测。
-    inline constexpr std::array<std::pair<std::string_view, std::uint16_t>, 13> kStunServers{{
+    inline constexpr std::array<std::pair<std::string_view, std::uint16_t>, 16> kStunServers{{
         {"106.12.251.193", 3478},        // B 站国内节点（约 50ms）
         {"stun.chat.bilibili.com", 3478},// B 站域名（IP 变化可跟随 DNS）
+        {"180.76.162.88", 3478},         // 百度/小米系节点，常走不同校园网出口
+        {"111.206.174.2", 3478},         // 小米 STUN 节点（另一出口，域名解析会抖动）
+        {"111.206.174.3", 3478},
         {"77.72.169.211", 3478},         // stun.easyvoip.com
         {"stun.linphone.org", 3478},
         {"stun.voipzoom.com", 3478},

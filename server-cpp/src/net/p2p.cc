@@ -331,9 +331,9 @@ namespace tethrlink::net
             std::chrono::steady_clock::now() + std::chrono::duration<double>(total_timeout_s);
         std::array<std::uint8_t, 2048> buf{};
         int received = 0;
-        // 收到首个响应后再等一个静默窗收集其他出口（不同节点 RTT 可差 150ms+），然后立刻返回：
-        // 失效节点不再拖满总超时，校园网出口变化时也能快速换用仍可达的探测节点。
-        constexpr auto kQuietWindow = std::chrono::milliseconds(280);
+        // 收到首个响应后再等一个静默窗收集其他出口（国内多出口节点 RTT 约 40~120ms），
+        // 400ms 足以收齐同时返回的多路公网映射；失效海外节点仍不拖满总超时。
+        constexpr auto kQuietWindow = std::chrono::milliseconds(400);
         auto quiet_deadline = hard_deadline;
         while (received < sent_count)
         {
