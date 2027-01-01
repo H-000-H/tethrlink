@@ -38,8 +38,9 @@ namespace tethrlink::net
  * 中继）会被误判成打洞成功：视频搬到 UDP、TCP 不再写，客户端一帧都
  * 收不到。
  */
-    // 反向确认窗口：1.2s 覆盖高延迟中继下的 PONG → 客户端首个 PING 往返；局域网仍毫秒级返回。
-    inline constexpr double kConfirmS = 1.2;
+    // 反向确认窗口：1.8s 覆盖 Tailscale DERP 等高延迟中继（POKE→PONG→首个 PING
+    // 一个完整往返可达 1.4~1.6s）下仍能完成双向确认；局域网仍毫秒级返回。
+    inline constexpr double kConfirmS = 1.8;
 
     /**
  * 打洞阶段 recvfrom 的轮询粒度。

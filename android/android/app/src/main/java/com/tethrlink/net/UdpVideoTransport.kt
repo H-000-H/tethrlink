@@ -886,8 +886,13 @@ class UdpVideoTransport(
             val fromHost = from.hostAddress
             // 并行打洞时，任意一个我们主动发过 POKE 的候选回包都可信，直接把出站切到它；
             // 非候选来源仅接受公网可路由地址（保留校园网 DNAT-无-SNAT 下“入站私网、出站公网”行为）。
+            // 已连通（opened）后锁定第一个成功对端：并行同时打了公网和 VPN/中继候选时，
+            // 后到的另一路 PONG 不能把出站 peer 从已确认的路径上切走，否则确认 PING 与首帧
+            // 会发错地址，服务端看到“单向可达”后降级 TCP。
             val isPunchedTarget = fromHost != null && "$fromHost:$fromPort" in punchedTargets
-            if (fromHost != null && (isPunchedTarget || isPublicRoutableIpv4(fromHost))) {
+            val acceptSwitch = !opened && fromHost != null &&
+                (isPunchedTarget || isPublicRoutableIpv4(fromHost))
+            if (acceptSwitch) {
                 val oldHost = p?.address?.hostAddress ?: ""
                 peer = UdpEndpoint(from, fromPort)
                 verifiedAsymAddr = from

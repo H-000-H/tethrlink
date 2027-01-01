@@ -1594,10 +1594,10 @@ class MainActivityV2 : AppCompatActivity() {
                     }
                 )
                 if (detailExpanded) renderDetailPanel(stats)
-            } else if (detailExpanded && udpTransport != null) {
-                // 服务端统计包一直没到（UDP 8766 被挡 / 老版本），但画面在
-                // UDP 上跑着。此时详情面板不该是一整片 "--"：传输通道那几行
-                // 是客户端自己数的，不依赖任何外部数据，照样能看。
+            } else if (detailExpanded) {
+                // 服务端统计包一直没到（UDP 8766 被挡 / 仅 TCP / 老版本）时，
+                // 详情面板不该停在展开瞬间快照：本地渲染帧率、丢帧、延迟和传输
+                // 通道都是客户端自己数的，每秒继续刷新，TCP 模式也能看到实时 fps。
                 renderDetailPanelBare()
             }
             surfaceView.postDelayed(this, 1000L)

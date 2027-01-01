@@ -1538,6 +1538,10 @@ namespace tethrlink::stream
                                       bool is_idr) noexcept -> bool
         {
             const gint64 now_us = g_get_monotonic_time();
+            // 编码统计必须在任何发送/丢弃判断之前记：TCP 拥塞时 FrameSender 队列满
+            // 会丢弃新帧，但编码器仍在 60fps 产出；否则看板/状态里的「编码帧率」
+            // 在 TCP 模式会显示 0（源/编码 59/0），用户看不到实际 fps。
+            stats.mark_frame(now_us, size);
             if (!jpeg && keyframe_gate.load(std::memory_order_relaxed) && !is_idr)
             {
                 stats.mark_dropped();
@@ -1564,7 +1568,6 @@ namespace tethrlink::stream
                 return true;
             }
 
-            stats.mark_frame(now_us, size);
             {
                 std::lock_guard<std::mutex> lock(idr_mu);
                 last_send_us = now_us;
