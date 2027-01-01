@@ -98,10 +98,9 @@ namespace tethrlink::core
         bool client_wants_notice = false;
         // 需要推给客户端（Android）的编码器提醒掩码（proto::kNotice*）。
         std::uint8_t notice_mask = 0;
-        // 客户端在 TLX1 可选尾部上报的自身公网 IPv4:port（握手前 STUN 得到）。
-        // 非空时服务端在打洞等待窗内主动向它发 UDP 探针，打开严格 NAT 的入站过滤。
-        std::string client_public_ip;
-        std::uint16_t client_public_port = 0;
+        // 客户端在 TLX1 可选 V4 尾部的自身公网 IPv4:port（握手前 STUN 得到，可多出口）。
+        // 非空时服务端在打洞等待窗内主动向它们发 UDP 探针，打开严格 NAT 的入站过滤。
+        std::vector<std::pair<std::string, std::uint16_t>> client_public_endpoints;
     };
 
     /**
@@ -407,8 +406,8 @@ namespace tethrlink::core
                                std::unique_ptr<net::RudpTunnel> &out_tunnel, int tcp_fd = -1,
                                bool enable_fec = false, std::function<void()> on_keyframe = {},
                                std::function<void(int, int, int)> on_link_stats = {},
-                               const std::string &client_public_ip = {},
-                               std::uint16_t client_public_port = 0) -> bool;
+                               const std::vector<std::pair<std::string, std::uint16_t>>
+                                   &client_public_endpoints = {}) -> bool;
 
         /** 统计事件消费 + ABR 自适应码率/画质控制器循环（独立运行在 stats_thread 上）。 */
         void run_stream_stats_loop(std::atomic<bool> &stats_stop, stream::StreamProcess *proc_ptr,

@@ -83,22 +83,22 @@ class UdpVideoTransport(
         val RUDP_MAGIC: ByteArray = "TLU1".toByteArray(Charsets.US_ASCII)
 
         data class PreHandshakeProbe(
-            val ip4: ByteArray,
-            val port: Int,
+            val endpoints: List<Pair<ByteArray, Int>>,
             val localPort: Int,
         )
 
         /**
-         * 握手前 STUN：绑定一个本地 UDP 端口并向国内节点查询自身公网 IPv4:port。
-         * 随后 ThetherLink 握手把该端点通过 TLX1 尾部上报给服务端，服务端在打洞
-         * 等待窗内主动向它发 UDP 探针，打开地址/端口限制型 NAT 的入站过滤。
-         * 失败返回 null（不影响正常连接，只是退回原单向打洞）。
+         * 握手前 STUN：绑定一个本地 UDP 端口并向多个国内节点查询自身公网 IPv4:port。
+         * 多出口网络会从不同 STUN 目标得到多个公网映射，统一通过 TLX1 尾部上报，
+         * 服务端在打洞等待窗内主动向所有端点发 UDP 探针。失败返回 null。
          */
-        fun probeOwnPublicEndpoint(timeoutMs: Int = 420): PreHandshakeProbe? {
+        fun probeOwnPublicEndpoint(timeoutMs: Int = 480): PreHandshakeProbe? {
             val targets = listOf(
                 "106.12.251.193" to 3478,
                 "180.76.162.88" to 3478,
                 "111.206.174.2" to 3478,
+                "106.12.251.31" to 3478,
+                "106.13.248.6" to 3478,
             )
             val ch = try {
                 DatagramChannel.open().also { dc ->
@@ -124,8 +124,11 @@ class UdpVideoTransport(
                 }
                 val buf = ByteArray(512)
                 val bb = ByteBuffer.wrap(buf)
-                val deadline = System.currentTimeMillis() + timeoutMs
+                val found = ArrayList<Pair<ByteArray, Int>>(4)
+                val hardDeadline = System.currentTimeMillis() + timeoutMs
+                var quietDeadline = hardDeadline
                 while (true) {
+                    val deadline = if (found.isEmpty()) hardDeadline else minOf(hardDeadline, quietDeadline)
                     val rem = deadline - System.currentTimeMillis()
                     if (rem <= 0) break
                     if (s.select(rem) == 0) continue
@@ -139,14 +142,17 @@ class UdpVideoTransport(
                             bb.clear()
                             val received = runCatching { ch.receive(bb) }.getOrNull() ?: break
                             val n = bb.position()
-                            val mapped = parseStunResponse(buf, n)
-                            if (mapped != null) {
-                                return PreHandshakeProbe(mapped.first, mapped.second, localPort)
+                            val mapped = parseStunResponse(buf, n) ?: continue
+                            if (found.none { it.second == mapped.second && it.first.contentEquals(mapped.first) }) {
+                                found.add(mapped)
+                                quietDeadline = System.currentTimeMillis() + 180L
                             }
+                            if (found.size >= 4) break
                         }
                     }
+                    if (found.size >= 4) break
                 }
-                return null
+                return if (found.isEmpty()) null else PreHandshakeProbe(found, localPort)
             } catch (_: Exception) {
                 return null
             } finally {

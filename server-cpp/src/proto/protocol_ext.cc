@@ -137,19 +137,30 @@ namespace tethrlink::ext
         return out;
     }
 
-    auto parse_client_public_endpoint(Bytes header5, Bytes payload) noexcept
-        -> std::optional<PublicEndpoint>
+    auto parse_client_public_endpoints(Bytes header5, Bytes payload) noexcept
+        -> std::vector<PublicEndpoint>
     {
+        std::vector<PublicEndpoint> out;
         if (!well_formed(header5, payload, proto::kExtLenV4))
-            return std::nullopt;
-        PublicEndpoint out{};
-        std::copy_n(payload.begin() + static_cast<std::ptrdiff_t>(proto::kExtPublicEndpointOff),
-                    4, out.ip.begin());
-        out.port = read_be16(payload, proto::kExtPublicEndpointOff + 4);
-        // 拒绝明显非法/不可路由端点：0.0.0.0/8、回环、组播/保留、端口 0。
-        const std::uint8_t b0 = out.ip[0];
-        if (out.port == 0 || b0 == 0 || b0 == 127 || b0 >= 224)
-            return std::nullopt;
+            return out;
+        const auto cap_len = static_cast<std::size_t>(header5[proto::kExtMarker.size()]);
+        std::size_t off = proto::kExtPublicEndpointOff;
+        while (off + proto::kExtPublicEndpointLen <= cap_len && out.size() < 4)
+        {
+            PublicEndpoint ep{};
+            std::copy_n(payload.begin() + static_cast<std::ptrdiff_t>(off), 4, ep.ip.begin());
+            ep.port = read_be16(payload, off + 4);
+            off += proto::kExtPublicEndpointLen;
+            // 拒绝明显非法/不可路由端点：0.0.0.0/8、回环、组播/保留、端口 0。
+            const std::uint8_t b0 = ep.ip[0];
+            if (ep.port == 0 || b0 == 0 || b0 == 127 || b0 >= 224)
+                continue;
+            const bool dup = std::any_of(out.begin(), out.end(), [&](const PublicEndpoint &e) {
+                return e.ip == ep.ip && e.port == ep.port;
+            });
+            if (!dup)
+                out.push_back(ep);
+        }
         return out;
     }
 

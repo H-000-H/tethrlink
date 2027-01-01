@@ -445,20 +445,20 @@ internal fun MainActivityV2.startStreaming(ip: String, port: Int, busyRetries: I
             // 一起带上；后续打洞复用同一本地端口，服务端就能在等待窗内主动向
             // 该公网端点发探针，双向同时打洞穿过地址/端口限制型 NAT。
             var prejoinedUdpPort = 0
-            var publicEndpointIp: ByteArray? = null
-            var publicEndpointPort = 0
+            var publicEndpoints: List<Pair<ByteArray, Int>> = emptyList()
             if (requestedTransport() != TRANSPORT_TCP_ONLY) {
                 val probe = withContext(Dispatchers.IO) {
                     com.tethrlink.net.UdpVideoTransport.probeOwnPublicEndpoint()
                 }
                 if (probe != null) {
                     prejoinedUdpPort = probe.localPort
-                    publicEndpointIp = probe.ip4
-                    publicEndpointPort = probe.port
-                    val ipText = probe.ip4.joinToString(".") { (it.toInt() and 0xFF).toString() }
+                    publicEndpoints = probe.endpoints
+                    val desc = probe.endpoints.joinToString(" / ") { (ip4, port) ->
+                        ip4.joinToString(".") { (it.toInt() and 0xFF).toString() } + ":$port"
+                    }
                     android.util.Log.i(
                         "TethrLinkUdp",
-                        "握手前 STUN 公网端点：$ipText:${probe.port} localUdp=$prejoinedUdpPort",
+                        "握手前 STUN 公网端点：$desc localUdp=$prejoinedUdpPort",
                     )
                 }
             }
@@ -482,8 +482,7 @@ internal fun MainActivityV2.startStreaming(ip: String, port: Int, busyRetries: I
                 extraCaps    = advertisedExtraCaps,
                 clientNonce  = clientNonce,
                 connect      = expectConnect,
-                publicEndpointIp = publicEndpointIp,
-                publicEndpointPort = publicEndpointPort,
+                publicEndpoints = publicEndpoints,
             )))
             outStream.flush()
 

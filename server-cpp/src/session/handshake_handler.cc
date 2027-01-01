@@ -224,8 +224,8 @@ namespace tethrlink::core
                                        std::unique_ptr<net::RudpTunnel> &out_tunnel, int tcp_fd,
                                        bool enable_fec, std::function<void()> on_keyframe,
                                        std::function<void(int, int, int)> on_link_stats,
-                                       const std::string &client_public_ip,
-                                       std::uint16_t client_public_port) -> bool
+                                       const std::vector<std::pair<std::string, std::uint16_t>>
+                                           &client_public_endpoints) -> bool
     {
         if (udp_fd_ < 0 || !udp_coord_.has_value())
             return false;
@@ -257,10 +257,23 @@ namespace tethrlink::core
         }
 
         std::vector<net::Endpoint> proactive_peers;
-        if (client_public_port != 0)
+        for (const auto &[ip_text, port] : client_public_endpoints)
         {
-            if (const auto ip = net::Ipv4::parse(client_public_ip); ip.has_value())
-                proactive_peers.push_back(net::Endpoint{*ip, client_public_port});
+            if (port == 0)
+                continue;
+            if (const auto ip = net::Ipv4::parse(ip_text); ip.has_value())
+                proactive_peers.push_back(net::Endpoint{*ip, port});
+        }
+        if (!proactive_peers.empty())
+        {
+            std::string desc;
+            for (const auto &ep : proactive_peers)
+            {
+                if (!desc.empty())
+                    desc += " / ";
+                desc += ep.to_string();
+            }
+            log("打洞主动探测客户端端点：" + desc);
         }
         net::PunchWaiter waiter(udp_fd_, keys, window, std::move(proactive_peers));
         if (!waiter.start())
@@ -365,16 +378,22 @@ namespace tethrlink::core
         if (!client_nonce)
             return pse::err(missing("缺少会话随机数（扩展块 < 79 字节）"));
 
-        // 可选 V4 尾部：客户端握手前 STUN 得到的自身公网 IPv4:port。
+        // 可选 V4 尾部：客户端握手前 STUN 得到的自身公网 IPv4:port（可多出口）。
         // 老客户端没有这段，照常走原来的单向打洞。
-        if (const auto pub = ext::parse_client_public_endpoint(block.header, block.payload);
-            pub.has_value())
+        if (const auto pubs = ext::parse_client_public_endpoints(block.header, block.payload);
+            !pubs.empty())
         {
-            info.client_public_ip = std::format("{}.{}.{}.{}", pub->ip[0], pub->ip[1],
-                                                pub->ip[2], pub->ip[3]);
-            info.client_public_port = pub->port;
-            log("客户端公网端点：" + info.client_public_ip + ":"
-                + std::to_string(info.client_public_port));
+            std::string desc;
+            for (const auto &pub : pubs)
+            {
+                std::string ip = std::format("{}.{}.{}.{}", pub.ip[0], pub.ip[1], pub.ip[2],
+                                             pub.ip[3]);
+                info.client_public_endpoints.emplace_back(ip, pub.port);
+                if (!desc.empty())
+                    desc += " / ";
+                desc += ip + ":" + std::to_string(pub.port);
+            }
+            log("客户端公网端点：" + desc);
         }
 
         crypto::Nonce16 server_nonce{};

@@ -88,8 +88,7 @@ object InputCodec {
                  extraCaps: Int = 0,
                  clientNonce: ByteArray = ByteArray(16),
                  connect: ByteArray = ByteArray(CONNECT_LEN),
-                 publicEndpointIp: ByteArray? = null,
-                 publicEndpointPort: Int = 0): ByteArray {
+                 publicEndpoints: List<Pair<ByteArray, Int>> = emptyList()): ByteArray {
         val f = fps.coerceIn(0, 480)
         val br = bitrateKbps.coerceIn(0, 60000)
         // 请求分辨率：0 表示"不指定"，由服务端按设备/显示器推导。
@@ -97,19 +96,16 @@ object InputCodec {
         // 整块，所以多出来的字节不会污染后续输入流。
         val w = requestW.coerceIn(0, 4096)
         val h = requestH.coerceIn(0, 4096)
-        // 可选 V4 尾部：握手前 STUN 得到的自身公网 IPv4:port（6 字节）。
+        // 可选 V4 尾部：握手前 STUN 得到的自身公网 IPv4:port（6 字节一组，可多出口）。
         // 老服务端按 cap_len 整块消费、忽略不认识的尾部，完全向后兼容。
-        val pubExtra = if (publicEndpointIp != null &&
-            publicEndpointIp.size == 4 && publicEndpointPort in 1..65535) {
-            byteArrayOf(
-                publicEndpointIp[0], publicEndpointIp[1],
-                publicEndpointIp[2], publicEndpointIp[3],
-                ((publicEndpointPort shr 8) and 0xFF).toByte(),
-                (publicEndpointPort and 0xFF).toByte(),
-            )
-        } else {
-            ByteArray(0)
+        val pubOut = ArrayList<Byte>(publicEndpoints.size * 6)
+        for ((ip, port) in publicEndpoints.take(4)) {
+            if (ip.size != 4 || port !in 1..65535) continue
+            pubOut.add(ip[0]); pubOut.add(ip[1]); pubOut.add(ip[2]); pubOut.add(ip[3])
+            pubOut.add(((port shr 8) and 0xFF).toByte())
+            pubOut.add((port and 0xFF).toByte())
         }
+        val pubExtra = pubOut.toByteArray()
         return byteArrayOf(
             0x54, 0x4C, 0x58, 0x31,          // "TLX1"
             (79 + pubExtra.size).toByte(),   // cap_len = 79 + 可选公网端点 6 字节
