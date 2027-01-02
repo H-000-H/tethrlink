@@ -22,7 +22,7 @@ namespace tethrlink::core
 
     void ServerCore::run_stream_stats_loop(std::atomic<bool> &stats_stop,
                                            stream::StreamProcess *proc_ptr, int start_kbps,
-                                           int floor_kbps, int out_width,
+                                           int max_kbps, int floor_kbps, int out_width,
                                            const std::string &stat_peer_ip, int max_fps_field,
                                            int wide_field, bool adapt_fps_field, int conn_fd,
                                            net::RudpTunnel *tunnel_ptr, bool is_jpeg,
@@ -113,7 +113,9 @@ namespace tethrlink::core
                 return true;
             }
             // 恢复步幅放缓到 +6%，并严格受最近失败点限制，稳定后不会反复冲顶。
-            const int cap = std::min(start_kbps, recover_ceiling_kbps);
+            // start_kbps 可能是保守起步值（跨网自适应从客户端底线起步），
+            // 真实上限是 last_kbps（链路推导值），所以这里用 max_kbps 而不是 start_kbps。
+            const int cap = std::min(max_kbps, recover_ceiling_kbps);
             const int next = std::min(cap, cur_kbps * 106 / 100);
             if (next <= cur_kbps || !proc_ptr->set_bitrate(next))
                 return false;
@@ -200,7 +202,7 @@ namespace tethrlink::core
             // 从 TCP 回退自动恢复到 UDP P2P 时放宽恢复天花板，避免一直卡在 TCP 拥塞时的 2500 kbps。
             if (udp_active && !prev_udp_active && !is_jpeg)
             {
-                recover_ceiling_kbps = std::min(start_kbps, std::max(recover_ceiling_kbps, cur_kbps * 2));
+                recover_ceiling_kbps = std::min(max_kbps, std::max(recover_ceiling_kbps, cur_kbps * 2));
                 ceiling_raise_streak = 0;
             }
             prev_udp_active = udp_active;
@@ -354,7 +356,7 @@ namespace tethrlink::core
                     //「恢复→抖动→降码率」极限环，每次降码率都会让画面短暂变模糊。
                     if (calm_streak >= 15
                         && (is_jpeg ? cur_quality < start_quality
-                                    : cur_kbps < std::min(start_kbps, recover_ceiling_kbps)))
+                                    : cur_kbps < std::min(max_kbps, recover_ceiling_kbps)))
                     {
                         calm_streak = 0;
                         std::string what;
@@ -364,11 +366,11 @@ namespace tethrlink::core
                     // 平稳 30 秒后逐步上探恢复天花板 +12%，网络恢复时画质能及时回升。
                     ++ceiling_raise_streak;
                     if (ceiling_raise_streak >= 30
-                        && recover_ceiling_kbps < start_kbps)
+                        && recover_ceiling_kbps < max_kbps)
                     {
                         ceiling_raise_streak = 0;
                         recover_ceiling_kbps =
-                            std::min(start_kbps, recover_ceiling_kbps * 112 / 100);
+                            std::min(max_kbps, recover_ceiling_kbps * 112 / 100);
                     }
                 }
             }

@@ -287,6 +287,7 @@ else()
         src/platform/linux/click_feedback.cc
         src/platform/linux/sleep_inhibitor.cc
         src/platform/linux/gnome_lock_screen.cc
+        src/platform/linux/display_wake.cc
     )
     set(TETHRLINK_PLATFORM_LIBS PkgConfig::GIO PkgConfig::GST PkgConfig::OPENSSL PkgConfig::LIBEI PkgConfig::XCB PkgConfig::CAIRO pthread)
 endif()

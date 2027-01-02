@@ -26,6 +26,7 @@ extern char **environ;
 #include "core/privacy.hh"
 #include "core/settings.hh"
 #include "net/rudp_tunnel.hh"
+#include "platform/linux/display_wake.hh"
 #include "platform/linux/sleep_inhibitor.hh"
 #include "proto/protocol_ext.hh"
 #include "session/session_internal.hh"
@@ -132,6 +133,10 @@ namespace tethrlink::core
         }
         got_lock = true;
 
+        // 息屏状态下先点亮主机显示器并重置空闲计时：避免建屏/首帧采到黑屏，
+        // 也让锁屏界面显示出来供对端输入密码解锁（对应 Windows 的 wake_display_on_connect）。
+        (void)platform::wake_display([this](const std::string &msg) { log(msg); });
+
         // ── 从这一刻起，本线程独占这条会话 ────────────────────────────────────
         const int fps = info.fps;
         const bool is_wide = detail::peer_is_wide(peer_ip);
@@ -150,6 +155,18 @@ namespace tethrlink::core
                     + "）");
             }
             kbps = use;
+        }
+        const int derived_kbps = kbps;
+        // 客户端启用自适应时，如果直接按链路推导上限（跨网 HEVC 1080p 约 8.7 Mbps）起播，
+        // 会把 Tailscale/移动热点这类 3~5 Mbps 的链路瞬间打满：首帧 IDR 丢包 → 黑屏 →
+        // 反复关键帧请求 → 再丢包 → 发送队列积压甚至断开。跨网自适应统一从客户端配置的
+        // 码率底线起步，稳定后再由 ABR 慢慢上探到推导上限。
+        if (info.client_adapt && is_wide && info.adapt_floor_kbps > 0
+            && derived_kbps > info.adapt_floor_kbps)
+        {
+            log("跨网自适应：起始码率按底线 " + std::to_string(info.adapt_floor_kbps)
+                + " kbps 起步（上限 " + std::to_string(derived_kbps) + " kbps，稳定后逐步上探）");
+            kbps = info.adapt_floor_kbps;
         }
         // 跨网段/Tailscale 中继拉长自然 GOP（10 秒）：丢包仍由客户端 on_keyframe 立刻补 IDR，
         // 避免无丢包时每 4 秒硬插一个关键帧在 Wi-Fi 上造成周期性微卡顿。
@@ -308,21 +325,47 @@ namespace tethrlink::core
         // ── UDP 打洞（P2P 视频直连）──────────────────────────────────────────
         // UDP 与 TCP 两条关键帧请求通道共用节流时间戳：高延迟中继（如 400ms+ DERP）
         // 下避免每 400ms 叠加一个大 IDR 把链路彻底堵死成 0 帧；局域网仍保持 400ms 快速恢复。
-        auto last_kf_sent_ms = std::make_shared<std::atomic<std::int64_t>>(0);
-        auto trigger_keyframe = [this, last_kf_sent_ms, is_wide](bool log_tcp) {
+        struct KeyframeGate
+        {
+            std::atomic<std::int64_t> last_sent_ms{0};
+            std::atomic<std::int64_t> backoff_ms{0};
+        };
+        auto kf_gate = std::make_shared<KeyframeGate>();
+        auto trigger_keyframe = [this, kf_gate, is_wide](bool log_tcp) {
             const auto now = detail::now_ms();
             const int rtt_p95 = client_rtt_p95_ms_.load(std::memory_order_relaxed);
             // 关键帧冷却必须远小于解码器的等待门限：之前跨网最小 1000ms、上浮到 2200ms，
             // 导致 82ms 链路上一旦丢一帧就要等 1~2 秒才有 IDR，画面直接变成 PPT。
             // 客户端本身有 250~350ms 请求节流，这里跨网 350ms / 局域网 400ms 足够防风暴。
             const std::int64_t min_cd = is_wide ? 350 : 400;
-            const std::int64_t cooldown =
+            std::int64_t cooldown =
                 std::clamp<std::int64_t>(static_cast<std::int64_t>(rtt_p95) * 3 / 4, min_cd, 900);
-            auto prev = last_kf_sent_ms->load(std::memory_order_relaxed);
+            const std::int64_t backoff = kf_gate->backoff_ms.load(std::memory_order_relaxed);
+            if (backoff > cooldown)
+                cooldown = backoff;
+            auto prev = kf_gate->last_sent_ms.load(std::memory_order_relaxed);
             if (prev > 0 && now - prev < cooldown)
                 return;
-            if (!last_kf_sent_ms->compare_exchange_strong(prev, now, std::memory_order_relaxed))
+            if (!kf_gate->last_sent_ms.compare_exchange_strong(prev, now, std::memory_order_relaxed))
                 return;
+            if (is_wide && prev > 0)
+            {
+                const std::int64_t gap = now - prev;
+                if (gap < 1200)
+                {
+                    // 连续请求退避：上一次 IDR 发出后不到 1.2 秒又来要关键帧，说明那张 IDR
+                    // 大概率没被完整解码（拥塞丢包/发送队列积压）。继续每 350ms 重发一张
+                    // 100KB+ 的 IDR 会把有效码率翻倍，把丢包链路彻底打死成死循环；
+                    // 逐步退避到 1.4 秒，让队列排空后再补关键帧。
+                    kf_gate->backoff_ms.store(
+                        std::min<std::int64_t>(1400, std::max(cooldown, min_cd) * 2),
+                        std::memory_order_relaxed);
+                }
+                else if (gap > 2000)
+                {
+                    kf_gate->backoff_ms.store(0, std::memory_order_relaxed);
+                }
+            }
             std::lock_guard<std::mutex> lock(live_stream_mutex_);
             if (live_stream_ != nullptr && live_stream_->alive())
             {
@@ -426,8 +469,9 @@ namespace tethrlink::core
             control_exec.post([this, on] { (void)apply_privacy(on); });
         };
 
-        bspec.on_power = [this, &control_exec, bridge_ptr = bridge_owner.get()](int action) {
-            control_exec.post([this, action, bridge_ptr] {
+        bspec.on_power = [this, &control_exec, &sleep_inhibitor,
+                          bridge_ptr = bridge_owner.get()](int action) {
+            control_exec.post([this, action, bridge_ptr, &sleep_inhibitor] {
                 if (action == 5)
                 {
                     log("收到客户端安全组合键指令：Ctrl+Alt+Del");
@@ -456,6 +500,10 @@ namespace tethrlink::core
                     label = "锁屏";
                     break;
                 case 4:
+                    // 用户主动要求睡眠：先放掉会话级与常驻防挂起抑制，
+                    // 否则 logind 会拒绝本次挂起；常驻抑制 5 秒后自动恢复。
+                    sleep_inhibitor.release();
+                    platform::service_keep_awake_pause(5);
                     bin = "systemctl";
                     arg1 = "suspend";
                     label = "睡眠";
@@ -685,6 +733,7 @@ namespace tethrlink::core
         {
             auto *proc_ptr = procs.front().get();
             const int start_kbps = kbps;
+            const int max_kbps = derived_kbps;
             const int floor_kbps = info.client_adapt ? std::max(600, info.adapt_floor_kbps) : 0;
             const int out_width = info.width;
             const std::string stat_peer_ip = peer_ip;
@@ -695,12 +744,13 @@ namespace tethrlink::core
             const bool is_jpeg = (use_codec == proto::CodecPref::Jpeg);
             const int start_quality = cfg.quality;
             stats_thread =
-                std::thread([this, &stats_stop, proc_ptr, start_kbps, floor_kbps, out_width,
-                             stat_peer_ip, max_fps_field, wide_field, adapt_fps_field, conn_fd,
-                             tunnel_ptr, is_jpeg, start_quality, use_pixfmt] {
-                    run_stream_stats_loop(stats_stop, proc_ptr, start_kbps, floor_kbps, out_width,
-                                          stat_peer_ip, max_fps_field, wide_field, adapt_fps_field,
-                                          conn_fd, tunnel_ptr, is_jpeg, start_quality, use_pixfmt);
+                std::thread([this, &stats_stop, proc_ptr, start_kbps, max_kbps, floor_kbps,
+                             out_width, stat_peer_ip, max_fps_field, wide_field, adapt_fps_field,
+                             conn_fd, tunnel_ptr, is_jpeg, start_quality, use_pixfmt] {
+                    run_stream_stats_loop(stats_stop, proc_ptr, start_kbps, max_kbps, floor_kbps,
+                                          out_width, stat_peer_ip, max_fps_field, wide_field,
+                                          adapt_fps_field, conn_fd, tunnel_ptr, is_jpeg,
+                                          start_quality, use_pixfmt);
                 });
         }
 

@@ -419,7 +419,7 @@ namespace tethrlink::core
 
         /** 统计事件消费 + ABR 自适应码率/画质控制器循环（独立运行在 stats_thread 上）。 */
         void run_stream_stats_loop(std::atomic<bool> &stats_stop, stream::StreamProcess *proc_ptr,
-                                   int start_kbps, int floor_kbps, int out_width,
+                                   int start_kbps, int max_kbps, int floor_kbps, int out_width,
                                    const std::string &stat_peer_ip, int max_fps_field,
                                    int wide_field, bool adapt_fps_field, int conn_fd,
                                    net::RudpTunnel *tunnel_ptr, bool is_jpeg, int start_quality,

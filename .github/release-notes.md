@@ -10,6 +10,15 @@
 
 ### What's new in __TAG__
 
+- **Wide-network stability: no more initial black screen / latency spikes / reconnect loops**
+  - Adaptive sessions on wide / VPN-overlay links now start at the client-configured bitrate floor (e.g. 4000 kbps) instead of the link-derived maximum (~8.7 Mbps), and only probe upward slowly once stable. Previously the very first IDR saturated 3–5 Mbps Tailscale / hotspot paths, causing packet loss, 140 ms+ P95 jitter, black first frames and TCP fallback.
+  - Repeated keyframe requests on wide links now back off (350 ms → 700 ms → 1.4 s) when the client asks again within 1.2 s of the last IDR, preventing IDR storms from doubling the effective bitrate and collapsing the link.
+
+- **Linux: screen-off / lock-screen remote access restored**
+  - Fixed systemd-logind inhibition being issued on the session bus instead of the system bus (so power-key/idle suspend was never actually blocked); the control service now holds a persistent sleep-only inhibitor while running, letting the host blank/lock the screen but never suspend, so the tablet can always reconnect after the display turns off.
+  - Connecting now wakes the display and resets the idle timer (neutral ±1 px relative mouse nudge via `/dev/uinput`, matching the Windows wake path) before the virtual display and capture pipeline start, so the lock screen / desktop lights up instead of staying black.
+  - Explicit "Sleep" requested from the tablet briefly releases the session and persistent inhibitors so the suspend still executes; the persistent inhibitor is restored automatically afterwards.
+
 - **Fixed 82 ms-link keyframe freeze ("PPT" stutter) and P2P overlay mislabeling**
   - Reduced server keyframe cooldown from 1000–2200 ms to 350–900 ms and client keyframe-request cooldown to 350 ms (keyframe-gate retry 400 ms), so a single lost frame no longer freezes the picture for 1–2 s on a normal cellular/overlay path; raster pacing (`adaptiveJitterSmooth`) now only activates above 140 ms RTT instead of 80 ms.
   - Adaptive bitrate now honours the configured bitrate floor on wide/VPN links (previously clamped down to 2500 kbps even when the floor was 4000 kbps).
@@ -72,6 +81,15 @@
 **TethrLink __TAG__**：低延迟跨平台扩展屏 / 镜像投屏套件。把 Android 平板或另一台电脑变成 Linux（GNOME Wayland）/ Windows 主机的第二块屏幕，画面、声音、鼠标、原生多点触控、键盘 / 输入法、剪贴板和系统控制双向打通。
 
 ### __TAG__ 本次改进
+
+- **跨网稳定性：修复刚连接黑屏、延迟飙高与反复重连**
+  - 跨网/覆盖网（Tailscale、移动热点等）自适应会话改为按客户端配置的码率底线起步（如 4000 kbps），不再直接按链路推导上限（约 8.7 Mbps）起播；稳定后再由 ABR 逐步上探。此前首张 IDR 就会把 3~5 Mbps 的链路瞬间打满，引发丢包、P95 延迟 140ms+、首帧黑屏甚至回退 TCP 后断开。
+  - 跨网链路关键帧请求加入退避：上一次 IDR 发出后 1.2 秒内客户端又来要关键帧，冷却按 350ms → 700ms → 1.4s 递增，避免丢包时每 350ms 重发一张 100KB+ IDR 把有效码率翻倍、把链路彻底打死。
+
+- **Linux 修复息屏/锁屏后无法远程连接与点亮屏幕**
+  - 修复 systemd-logind 抑制误用会话总线（应为系统总线）导致从未真正阻止挂起的问题；控制服务运行期间常驻申请「仅阻止 sleep」抑制，允许主机息屏/锁屏但不会挂起，息屏后平板仍能连上。
+  - 客户端接入时先通过 `/dev/uinput` 发一组净位移为 0 的相对鼠标微移（+1px/-1px）重置空闲计时并点亮显示器，再创建虚拟屏与采集管线，避免息屏状态下首帧黑屏，锁屏界面可直接显示并输入密码解锁（与 Windows 唤醒路径对齐）。
+  - 平板主动点「睡眠」时临时释放会话级与常驻抑制，保证挂起指令能执行，5 秒后常驻抑制自动恢复。
 
 - **修复 82ms 链路关键帧冻结（卡成 PPT）与 P2P 覆盖网误标**
   - 服务端关键帧冷却由 1000~2200ms 降回 350~900ms，客户端关键帧请求冷却固定 350ms（等待门限重试 400ms），蜂窝/组网正常 82ms 链路上丢一帧不再冻结 1~2 秒；画面微平滑（`adaptiveJitterSmooth`）门槛由 P95 80ms 提高到 140ms，避免正常高延迟直连被额外加帧缓冲。

@@ -13,6 +13,7 @@
 
 #ifndef _WIN32
 #include "platform/linux/gnome_lock_screen.hh"
+#include "platform/linux/sleep_inhibitor.hh"
 #endif
 
 namespace tethrlink::app
@@ -100,7 +101,16 @@ namespace tethrlink::app
 #endif
         ctl.set_deferred_notice(std::move(notice));
 
+#ifndef _WIN32
+        // 常驻控制服务运行期间只阻止主机挂起（允许息屏/锁屏）：
+        // 否则空闲 30 分钟后主机会自动 suspend，网络断开后平板再也连不上。
+        // 息屏本身允许发生，客户端接入时由 wake_display() 点亮屏幕。
+        platform::service_keep_awake_acquire([&ctl](const std::string &line) { ctl.push_log(line); });
+#endif
         const int rc = ctl.run();
+#ifndef _WIN32
+        platform::service_keep_awake_release();
+#endif
         // ctl 在 backend 之后声明，栈退出会先析构 ctl；先摘掉回调，避免 ~backend() 收尾打日志用到死引用。
         backend.set_log_sink({});
         return rc;
