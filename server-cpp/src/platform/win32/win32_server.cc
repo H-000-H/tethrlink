@@ -12,6 +12,7 @@
 #include <windows.h>
 #include <avrt.h>
 #include <bcrypt.h>
+#include <powerbase.h>
 #include <timeapi.h>
 // clang-format on
 

@@ -18,6 +18,7 @@
 #include <strmif.h>
 // clang-format on
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <cstring>
