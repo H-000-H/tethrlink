@@ -19,7 +19,7 @@ jobs:
         run: |
           set -euo pipefail
           cat .github/p1 .github/p2 .github/p3 .github/p4 .github/p5 .github/p6 .github/p7 .github/p8 | base64 -d | xz -d > /tmp/v104.patch
-          git apply --index --whitespace=nowarn /tmp/v104.patch
+          git apply --index --whitespace=nowarn --exclude=.github/workflows/release.yml --exclude=.github/workflows/build-android.yml /tmp/v104.patch
           rm -f .github/bootstrap-v104.yml .github/bootstrap-trigger .github/v104.patch.xz.b64 .github/p1 .github/p2 .github/p3 .github/p4 .github/p5 .github/p6 .github/p7 .github/p8
           git rm -q --cached .github/bootstrap-v104.yml .github/bootstrap-trigger .github/v104.patch.xz.b64 .github/p1 .github/p2 .github/p3 .github/p4 .github/p5 .github/p6 .github/p7 .github/p8 || true
           git config user.name "github-actions[bot]"
