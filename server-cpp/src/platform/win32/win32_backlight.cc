@@ -1,7 +1,16 @@
 #include "platform/win32/win32_backlight.hh"
 
+#include <objbase.h>
+#include <oleauto.h>
+#include <sddl.h>
+#include <wbemidl.h>
+#include <wtsapi32.h>
+
 #include <algorithm>
 #include <atomic>
+#include <cstring>
+#include <fstream>
+#include <string>
 
 #ifndef WDA_EXCLUDEFROMCAPTURE
 #define WDA_EXCLUDEFROMCAPTURE 0x00000011
@@ -19,7 +28,7 @@ namespace tethrlink::win32
         constexpr UINT kMsgStopOverlay = WM_APP + 0x2C;
         constexpr UINT kMsgRefreshMonitors = WM_APP + 0x2D;
         constexpr UINT kOverlayTimerId = 1;
-        constexpr UINT kOverlayTimerMs = 70;
+        constexpr UINT kOverlayTimerMs = 35;
         constexpr UINT kHookMsgStop = WM_USER + 1;
         constexpr UINT kHookMsgLocalExit = WM_USER + 2;
         constexpr wchar_t kOverlayClassName[] = L"TethrLinkPrivacyOverlay";
@@ -113,6 +122,351 @@ namespace tethrlink::win32
             }
             return list.items;
         }
+
+        // 当前交互桌面用户（不是 SYSTEM 自己）的 SID，用于写对应用户的触控反馈设置。
+        auto active_console_user_sid() -> std::wstring
+        {
+            const DWORD session = WTSGetActiveConsoleSessionId();
+            if (session == 0xFFFFFFFFu)
+                return {};
+            HANDLE token = nullptr;
+            if (WTSQueryUserToken(session, &token) == FALSE || token == nullptr)
+                return {};
+            DWORD needed = 0;
+            (void)GetTokenInformation(token, TokenUser, nullptr, 0, &needed);
+            if (needed == 0)
+            {
+                CloseHandle(token);
+                return {};
+            }
+            std::vector<BYTE> buf(needed);
+            std::wstring sid_text;
+            if (GetTokenInformation(token, TokenUser, buf.data(), needed, &needed) != FALSE)
+            {
+                const auto *tu = reinterpret_cast<const TOKEN_USER *>(buf.data());
+                LPWSTR sid_str = nullptr;
+                if (ConvertSidToStringSidW(tu->User.Sid, &sid_str) != FALSE && sid_str != nullptr)
+                {
+                    sid_text.assign(sid_str);
+                    LocalFree(sid_str);
+                }
+            }
+            CloseHandle(token);
+            return sid_text;
+        }
+
+        // 华硕 ATKACPI（G-Helper 同款协议）：DEVS/DSTS 读写键盘背光亮度。
+        constexpr wchar_t kAtkAcpiPath[] = L"\\\\.\\ATKACPI";
+        constexpr DWORD kAtkAcpiControlCode = 0x0022240C;
+        constexpr std::uint32_t kAtkMethodDsts = 0x53545344;
+        constexpr std::uint32_t kAtkMethodDevs = 0x53564544;
+        constexpr std::uint32_t kAtkTufKbBrightness = 0x00050021;
+
+        auto atk_call(HANDLE handle, std::uint32_t method, std::uint32_t a0,
+                      std::uint32_t a1, std::uint32_t &out_value) noexcept -> bool
+        {
+            if (handle == nullptr || handle == INVALID_HANDLE_VALUE)
+                return false;
+            std::array<BYTE, 16> input{};
+            std::array<BYTE, 16> output{};
+            std::memcpy(input.data(), &method, sizeof(method));
+            const std::uint32_t args_size = 8;
+            std::memcpy(input.data() + 4, &args_size, sizeof(args_size));
+            std::memcpy(input.data() + 8, &a0, sizeof(a0));
+            std::memcpy(input.data() + 12, &a1, sizeof(a1));
+            DWORD returned = 0;
+            const BOOL ok = DeviceIoControl(handle, kAtkAcpiControlCode, input.data(),
+                                            static_cast<DWORD>(input.size()), output.data(),
+                                            static_cast<DWORD>(output.size()), &returned, nullptr);
+            if (ok == FALSE)
+                return false;
+            std::memcpy(&out_value, output.data(), sizeof(out_value));
+            return true;
+        }
+
+        auto read_asus_kbd_backlight(std::uint32_t &level) noexcept -> bool
+        {
+            HANDLE handle = CreateFileW(kAtkAcpiPath, GENERIC_READ | GENERIC_WRITE,
+                                        FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr,
+                                        OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+            if (handle == INVALID_HANDLE_VALUE)
+                return false;
+            std::uint32_t raw = 0;
+            const bool ok = atk_call(handle, kAtkMethodDsts, kAtkTufKbBrightness, 0, raw);
+            CloseHandle(handle);
+            if (!ok)
+                return false;
+            const std::uint32_t high = raw >> 16;
+            // 不支持/无键盘背光的机型 DSTS 返回 0 或 0xFFFFFFFF。
+            if (high == 0 || high == 0xFFFFu)
+                return false;
+            level = raw & 0xFFu;
+            return true;
+        }
+
+        auto write_asus_kbd_backlight(std::uint32_t level) noexcept -> bool
+        {
+            HANDLE handle = CreateFileW(kAtkAcpiPath, GENERIC_READ | GENERIC_WRITE,
+                                        FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr,
+                                        OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+            if (handle == INVALID_HANDLE_VALUE)
+                return false;
+            const std::uint32_t param = 0x80u | (level & 0x7Fu);
+            std::uint32_t result = 0;
+            const bool ok = atk_call(handle, kAtkMethodDevs, kAtkTufKbBrightness, param, result);
+            CloseHandle(handle);
+            return ok && result == 1;
+        }
+
+        auto privacy_state_path() -> std::wstring
+        {
+            wchar_t base[MAX_PATH]{};
+            const DWORD n = GetEnvironmentVariableW(L"ProgramData", base, MAX_PATH);
+            if (n == 0 || n >= MAX_PATH)
+                return L"C:\\ProgramData\\TethrLink\\privacy.saved";
+            return std::wstring(base) + L"\\TethrLink\\privacy.saved";
+        }
+
+        auto wide_to_ascii(const std::wstring &w) -> std::string
+        {
+            std::string out;
+            out.reserve(w.size());
+            for (const wchar_t ch : w)
+                out.push_back(static_cast<char>(ch & 0x7F));
+            return out;
+        }
+
+        auto ascii_to_wide(const std::string &s) -> std::wstring
+        {
+            std::wstring out;
+            out.reserve(s.size());
+            for (const char ch : s)
+                out.push_back(static_cast<wchar_t>(static_cast<unsigned char>(ch)));
+            return out;
+        }
+
+        struct ComInit
+        {
+            bool initialized = false;
+            ComInit() noexcept
+            {
+                const HRESULT hr = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+                initialized = SUCCEEDED(hr);
+            }
+            ~ComInit()
+            {
+                if (initialized)
+                    CoUninitialize();
+            }
+        };
+
+        auto wmi_connect(IWbemLocator *&locator, IWbemServices *&services) noexcept -> bool
+        {
+            locator = nullptr;
+            services = nullptr;
+            const HRESULT hr = CoCreateInstance(CLSID_WbemLocator, nullptr, CLSCTX_INPROC_SERVER,
+                                                IID_IWbemLocator,
+                                                reinterpret_cast<void **>(&locator));
+            if (FAILED(hr) || locator == nullptr)
+                return false;
+            BSTR ns = SysAllocString(L"ROOT\\WMI");
+            const HRESULT cr = locator->ConnectServer(ns, nullptr, nullptr, nullptr, 0, nullptr,
+                                                      nullptr, &services);
+            SysFreeString(ns);
+            if (FAILED(cr) || services == nullptr)
+            {
+                locator->Release();
+                locator = nullptr;
+                return false;
+            }
+            const HRESULT pr = CoSetProxyBlanket(
+                services, RPC_C_AUTHN_WINNT, RPC_C_AUTHZ_NONE, nullptr, RPC_C_AUTHN_LEVEL_CALL,
+                RPC_C_IMP_LEVEL_IMPERSONATE, nullptr, EOAC_NONE);
+            if (FAILED(pr))
+            {
+                services->Release();
+                locator->Release();
+                services = nullptr;
+                locator = nullptr;
+                return false;
+            }
+            return true;
+        }
+
+        void wmi_disconnect(IWbemLocator *locator, IWbemServices *services) noexcept
+        {
+            if (services != nullptr)
+                services->Release();
+            if (locator != nullptr)
+                locator->Release();
+        }
+
+        auto variant_to_u32(VARIANT &v) -> std::uint32_t
+        {
+            std::uint32_t value = 0;
+            if (v.vt == VT_UI1)
+                value = v.bVal;
+            else if (v.vt == VT_UI2)
+                value = v.uiVal;
+            else if (v.vt == VT_UI4)
+                value = v.ulVal;
+            else if (v.vt == VT_I4)
+                value = static_cast<std::uint32_t>(v.lVal);
+            VariantClear(&v);
+            return value;
+        }
+
+        auto variant_to_wstring(VARIANT &v) -> std::wstring
+        {
+            std::wstring out;
+            if (v.vt == VT_BSTR && v.bstrVal != nullptr)
+                out.assign(v.bstrVal, SysStringLen(v.bstrVal));
+            VariantClear(&v);
+            return out;
+        }
+
+        // 读取所有支持 WMI 亮度控制的内屏（通常仅笔记本内屏，外接屏查不到）。
+        auto wmi_read_brightness(std::vector<std::pair<std::wstring, std::uint32_t>> &out) noexcept
+            -> bool
+        {
+            ComInit com;
+            IWbemLocator *locator = nullptr;
+            IWbemServices *services = nullptr;
+            if (!wmi_connect(locator, services))
+                return false;
+            BSTR lang = SysAllocString(L"WQL");
+            BSTR query = SysAllocString(
+                L"SELECT InstanceName, CurrentBrightness FROM WmiMonitorBrightness");
+            IEnumWbemClassObject *enumerator = nullptr;
+            const HRESULT hr = services->ExecQuery(
+                lang, query, WBEM_FLAG_FORWARD_ONLY | WBEM_FLAG_RETURN_IMMEDIATELY, nullptr,
+                &enumerator);
+            SysFreeString(lang);
+            SysFreeString(query);
+            if (FAILED(hr) || enumerator == nullptr)
+            {
+                wmi_disconnect(locator, services);
+                return false;
+            }
+            IWbemClassObject *obj = nullptr;
+            ULONG returned = 0;
+            while (true)
+            {
+                obj = nullptr;
+                returned = 0;
+                const HRESULT nr = enumerator->Next(200, 1, &obj, &returned);
+                if (FAILED(nr) || returned == 0 || obj == nullptr)
+                    break;
+                VARIANT name_var{};
+                VARIANT value_var{};
+                VariantInit(&name_var);
+                VariantInit(&value_var);
+                if (SUCCEEDED(obj->Get(L"InstanceName", 0, &name_var, nullptr, nullptr))
+                    && SUCCEEDED(obj->Get(L"CurrentBrightness", 0, &value_var, nullptr, nullptr)))
+                {
+                    std::wstring name = variant_to_wstring(name_var);
+                    const std::uint32_t value = variant_to_u32(value_var);
+                    if (!name.empty())
+                        out.emplace_back(std::move(name), value);
+                }
+                VariantClear(&name_var);
+                VariantClear(&value_var);
+                obj->Release();
+            }
+            enumerator->Release();
+            wmi_disconnect(locator, services);
+            return !out.empty();
+        }
+
+        auto wmi_set_brightness(const std::wstring &instance, std::uint32_t value) noexcept -> bool
+        {
+            ComInit com;
+            IWbemLocator *locator = nullptr;
+            IWbemServices *services = nullptr;
+            if (!wmi_connect(locator, services))
+                return false;
+            IWbemClassObject *cls = nullptr;
+            BSTR cls_name = SysAllocString(L"WmiMonitorBrightnessMethods");
+            const HRESULT gr = services->GetObject(cls_name, 0, nullptr, &cls, nullptr);
+            SysFreeString(cls_name);
+            if (FAILED(gr) || cls == nullptr)
+            {
+                wmi_disconnect(locator, services);
+                return false;
+            }
+            IWbemClassObject *in_params = nullptr;
+            BSTR method_name = SysAllocString(L"WmiSetBrightness");
+            const HRESULT mr = cls->GetMethod(method_name, 0, &in_params, nullptr);
+            if (FAILED(mr) || in_params == nullptr)
+            {
+                SysFreeString(method_name);
+                cls->Release();
+                wmi_disconnect(locator, services);
+                return false;
+            }
+            VARIANT timeout{};
+            VARIANT brightness{};
+            VariantInit(&timeout);
+            VariantInit(&brightness);
+            timeout.vt = VT_I4;
+            timeout.lVal = 1;
+            brightness.vt = VT_I4;
+            brightness.lVal = static_cast<LONG>(value);
+            in_params->Put(L"Timeout", 0, &timeout, 0);
+            in_params->Put(L"Brightness", 0, &brightness, 0);
+
+            bool ok = false;
+            BSTR lang = SysAllocString(L"WQL");
+            BSTR query = SysAllocString(L"SELECT InstanceName, __PATH FROM WmiMonitorBrightnessMethods");
+            IEnumWbemClassObject *enumerator = nullptr;
+            if (SUCCEEDED(services->ExecQuery(
+                    lang, query, WBEM_FLAG_FORWARD_ONLY | WBEM_FLAG_RETURN_IMMEDIATELY, nullptr,
+                    &enumerator))
+                && enumerator != nullptr)
+            {
+                IWbemClassObject *obj = nullptr;
+                ULONG returned = 0;
+                while (true)
+                {
+                    obj = nullptr;
+                    returned = 0;
+                    const HRESULT nr = enumerator->Next(200, 1, &obj, &returned);
+                    if (FAILED(nr) || returned == 0 || obj == nullptr)
+                        break;
+                    VARIANT name_var{};
+                    VARIANT path_var{};
+                    VariantInit(&name_var);
+                    VariantInit(&path_var);
+                    if (SUCCEEDED(obj->Get(L"InstanceName", 0, &name_var, nullptr, nullptr))
+                        && SUCCEEDED(obj->Get(L"__PATH", 0, &path_var, nullptr, nullptr)))
+                    {
+                        std::wstring name = variant_to_wstring(name_var);
+                        std::wstring path = variant_to_wstring(path_var);
+                        if (name == instance && !path.empty())
+                        {
+                            BSTR bpath = SysAllocString(path.c_str());
+                            const HRESULT mr = services->ExecMethod(
+                                bpath, method_name, 0, nullptr, in_params, nullptr, nullptr);
+                            SysFreeString(bpath);
+                            ok = SUCCEEDED(mr);
+                        }
+                    }
+                    VariantClear(&name_var);
+                    VariantClear(&path_var);
+                    obj->Release();
+                    if (ok)
+                        break;
+                }
+                enumerator->Release();
+            }
+            SysFreeString(lang);
+            SysFreeString(query);
+            SysFreeString(method_name);
+            in_params->Release();
+            cls->Release();
+            wmi_disconnect(locator, services);
+            return ok;
+        }
     }  // namespace
 
     void note_remote_touch_injection() noexcept
@@ -131,6 +485,9 @@ namespace tethrlink::win32
             return HTTRANSPARENT;
         case WM_MOUSEACTIVATE:
             return MA_NOACTIVATE;
+        case WM_SETCURSOR:
+            SetCursor(nullptr);
+            return TRUE;
         case WM_ERASEBKGND:
             return 1;
         case WM_PAINT:
@@ -291,6 +648,9 @@ namespace tethrlink::win32
     {
         g_owner.store(this, std::memory_order_release);
         std::lock_guard<std::mutex> lock(mu_);
+        // 上次 worker 被强杀（服务停止/升级/崩溃）时可能留下黑屏、键盘灯灭或触控反馈
+        // 设置被改，启动时先按落盘备份恢复一次，再预创建隐私叠层。
+        recover_persisted_state_locked();
         (void)ensure_overlay_thread_locked();
     }
 
@@ -373,6 +733,7 @@ namespace tethrlink::win32
         using_overlay_ = false;
         active_ = false;
         disable_touch_feedback_locked();
+        disable_keyboard_backlight_locked();
 
         if (overlay_supported() && show_overlay_locked())
         {
@@ -380,10 +741,12 @@ namespace tethrlink::win32
             {
                 hide_overlay_locked();
                 restore_touch_feedback_locked();
+                restore_keyboard_backlight_locked();
                 return false;
             }
             using_overlay_ = true;
             active_ = true;
+            dim_display_brightness_locked();
             return true;
         }
 
@@ -393,28 +756,52 @@ namespace tethrlink::win32
             if (enable_gamma_locked())
             {
                 active_ = true;
+                dim_display_brightness_locked();
                 return true;
             }
             stop_hooks_locked();
         }
         restore_touch_feedback_locked();
+        restore_keyboard_backlight_locked();
         return false;
     }
 
     void Win32Backlight::disable_locked() noexcept
     {
+        restore_gamma_locked();
+        // 背光要在黑色遮罩仍盖着时恢复，避免屏幕先亮起露出桌面。
+        restore_display_brightness_locked();
+        restore_touch_feedback_locked();
+        restore_keyboard_backlight_locked();
         hide_overlay_locked();
         using_overlay_ = false;
         stop_hooks_locked();
-        restore_gamma_locked();
-        restore_touch_feedback_locked();
         active_ = false;
+        if (!touch_feedback_saved_ && !kbd_backlight_saved_ && !display_brightness_saved_)
+            clear_persisted_state_locked();
     }
 
     void Win32Backlight::disable_touch_feedback_locked() noexcept
     {
+        // 服务以 LocalSystem 运行，HKCU 是 SYSTEM 自己的 hive；必须写当前交互桌面用户
+        // 的 HKEY_USERS\<SID>\Control Panel\Cursors，否则对物理屏的触控反馈毫无效果。
+        if (touch_feedback_subkey_.empty())
+        {
+            const std::wstring sid = active_console_user_sid();
+            if (!sid.empty())
+            {
+                touch_feedback_subkey_ = sid + L"\\Control Panel\\Cursors";
+                touch_feedback_uses_hk_users_ = true;
+            }
+            else
+            {
+                touch_feedback_subkey_ = L"Control Panel\\Cursors";
+                touch_feedback_uses_hk_users_ = false;
+            }
+        }
+        HKEY root = touch_feedback_uses_hk_users_ ? HKEY_USERS : HKEY_CURRENT_USER;
         HKEY key = nullptr;
-        if (RegOpenKeyExW(HKEY_CURRENT_USER, L"Control Panel\\Cursors", 0,
+        if (RegOpenKeyExW(root, touch_feedback_subkey_.c_str(), 0,
                           KEY_QUERY_VALUE | KEY_SET_VALUE, &key)
             != ERROR_SUCCESS)
             return;
@@ -431,6 +818,7 @@ namespace tethrlink::win32
             contact_vis_present_ = read_value(L"ContactVisualization", saved_contact_vis_);
             gesture_vis_present_ = read_value(L"GestureVisualization", saved_gesture_vis_);
             touch_feedback_saved_ = true;
+            save_persisted_state_locked();
         }
         const std::uint32_t zero = 0;
         (void)RegSetValueExW(key, L"ContactVisualization", 0, REG_DWORD,
@@ -446,10 +834,11 @@ namespace tethrlink::win32
     {
         if (!touch_feedback_saved_)
             return;
+        HKEY root = touch_feedback_uses_hk_users_ ? HKEY_USERS : HKEY_CURRENT_USER;
+        const std::wstring subkey =
+            touch_feedback_subkey_.empty() ? L"Control Panel\\Cursors" : touch_feedback_subkey_;
         HKEY key = nullptr;
-        if (RegOpenKeyExW(HKEY_CURRENT_USER, L"Control Panel\\Cursors", 0,
-                          KEY_SET_VALUE, &key)
-            == ERROR_SUCCESS)
+        if (RegOpenKeyExW(root, subkey.c_str(), 0, KEY_SET_VALUE, &key) == ERROR_SUCCESS)
         {
             auto restore_value = [&](const wchar_t *name, bool present, std::uint32_t value) {
                 if (present)
@@ -470,6 +859,237 @@ namespace tethrlink::win32
         touch_feedback_saved_ = false;
         SendNotifyMessageW(HWND_BROADCAST, WM_SETTINGCHANGE, 0,
                            reinterpret_cast<LPARAM>(L"ContactVisualization"));
+    }
+
+    void Win32Backlight::disable_keyboard_backlight_locked() noexcept
+    {
+        if (kbd_backlight_saved_)
+            return;
+        std::uint32_t level = 0;
+        if (!read_asus_kbd_backlight(level))
+            return;
+        saved_kbd_brightness_ = level;
+        kbd_backlight_saved_ = true;
+        save_persisted_state_locked();
+        if (!write_asus_kbd_backlight(0))
+        {
+            kbd_backlight_saved_ = false;
+            save_persisted_state_locked();
+        }
+    }
+
+    void Win32Backlight::restore_keyboard_backlight_locked() noexcept
+    {
+        if (!kbd_backlight_saved_)
+            return;
+        if (write_asus_kbd_backlight(saved_kbd_brightness_))
+            kbd_backlight_saved_ = false;
+    }
+
+    void Win32Backlight::dim_display_brightness_locked() noexcept
+    {
+        if (display_brightness_saved_)
+            return;
+        std::vector<std::pair<std::wstring, std::uint32_t>> values;
+        if (!wmi_read_brightness(values))
+            return;
+        for (const auto &[name, value] : values)
+            saved_display_brightness_.push_back(SavedDisplayBrightness{name, value});
+        display_brightness_saved_ = true;
+        save_persisted_state_locked();
+        bool any_set = false;
+        for (const auto &entry : saved_display_brightness_)
+        {
+            if (wmi_set_brightness(entry.instance, 0))
+                any_set = true;
+        }
+        if (!any_set)
+        {
+            display_brightness_saved_ = false;
+            saved_display_brightness_.clear();
+        }
+    }
+
+    void Win32Backlight::restore_display_brightness_locked() noexcept
+    {
+        if (!display_brightness_saved_)
+            return;
+        bool all_ok = true;
+        for (const auto &entry : saved_display_brightness_)
+        {
+            if (!wmi_set_brightness(entry.instance, entry.value))
+                all_ok = false;
+        }
+        if (all_ok)
+        {
+            display_brightness_saved_ = false;
+            saved_display_brightness_.clear();
+        }
+    }
+
+    void Win32Backlight::save_persisted_state_locked() const noexcept
+    {
+        if (!touch_feedback_saved_ && !kbd_backlight_saved_ && !display_brightness_saved_)
+            return;
+        const std::wstring path = privacy_state_path();
+        const std::wstring dir = path.substr(0, path.find_last_of(L'\\'));
+        (void)CreateDirectoryW(dir.c_str(), nullptr);
+        const std::wstring tmp = path + L".tmp";
+        std::ofstream f(wide_to_ascii(tmp), std::ios::binary | std::ios::trunc);
+        if (!f)
+            return;
+        f << "version=1\n";
+        f << "kbd_saved=" << (kbd_backlight_saved_ ? 1 : 0) << "\n";
+        f << "kbd_level=" << saved_kbd_brightness_ << "\n";
+        f << "touch_saved=" << (touch_feedback_saved_ ? 1 : 0) << "\n";
+        f << "hk_users=" << (touch_feedback_uses_hk_users_ ? 1 : 0) << "\n";
+        f << "subkey=" << wide_to_ascii(touch_feedback_subkey_) << "\n";
+        f << "contact_present=" << (contact_vis_present_ ? 1 : 0) << "\n";
+        f << "contact_value=" << saved_contact_vis_ << "\n";
+        f << "gesture_present=" << (gesture_vis_present_ ? 1 : 0) << "\n";
+        f << "gesture_value=" << saved_gesture_vis_ << "\n";
+        f << "screen_saved=" << (display_brightness_saved_ ? 1 : 0) << "\n";
+        f << "screen_count=" << saved_display_brightness_.size() << "\n";
+        for (std::size_t i = 0; i < saved_display_brightness_.size(); ++i)
+        {
+            f << "screen_name_" << i << "="
+              << wide_to_ascii(saved_display_brightness_[i].instance) << "\n";
+            f << "screen_value_" << i << "=" << saved_display_brightness_[i].value << "\n";
+        }
+        f.close();
+        if (!f)
+            return;
+        (void)MoveFileExW(tmp.c_str(), path.c_str(),
+                          MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH);
+    }
+
+    void Win32Backlight::clear_persisted_state_locked() const noexcept
+    {
+        const std::wstring path = privacy_state_path();
+        (void)DeleteFileW(path.c_str());
+        (void)DeleteFileW((path + L".tmp").c_str());
+    }
+
+    void Win32Backlight::recover_persisted_state_locked() noexcept
+    {
+        const std::wstring path = privacy_state_path();
+        std::ifstream f(wide_to_ascii(path), std::ios::binary);
+        if (!f)
+            return;
+        bool kbd_saved = false;
+        bool touch_saved = false;
+        bool hk_users = false;
+        bool contact_present = false;
+        bool gesture_present = false;
+        bool screen_saved = false;
+        std::uint32_t kbd_level = 0;
+        std::uint32_t contact_value = 0;
+        std::uint32_t gesture_value = 0;
+        std::vector<std::pair<std::wstring, std::uint32_t>> screen_entries;
+        std::string subkey;
+        std::string line;
+        while (std::getline(f, line))
+        {
+            if (!line.empty() && line.back() == '\r')
+                line.pop_back();
+            const auto eq = line.find('=');
+            if (eq == std::string::npos)
+                continue;
+            const std::string key = line.substr(0, eq);
+            const std::string val = line.substr(eq + 1);
+            auto as_u32 = [&]() -> std::uint32_t {
+                try
+                {
+                    return static_cast<std::uint32_t>(std::stoul(val));
+                }
+                catch (...)
+                {
+                    return 0;
+                }
+            };
+            if (key == "kbd_saved")
+                kbd_saved = as_u32() != 0;
+            else if (key == "kbd_level")
+                kbd_level = as_u32();
+            else if (key == "touch_saved")
+                touch_saved = as_u32() != 0;
+            else if (key == "hk_users")
+                hk_users = as_u32() != 0;
+            else if (key == "subkey")
+                subkey = val;
+            else if (key == "contact_present")
+                contact_present = as_u32() != 0;
+            else if (key == "contact_value")
+                contact_value = as_u32();
+            else if (key == "gesture_present")
+                gesture_present = as_u32() != 0;
+            else if (key == "gesture_value")
+                gesture_value = as_u32();
+            else if (key == "screen_saved")
+                screen_saved = as_u32() != 0;
+            else if (key.rfind("screen_name_", 0) == 0)
+            {
+                try
+                {
+                    const auto idx = static_cast<std::size_t>(std::stoul(key.substr(12)));
+                    if (screen_entries.size() <= idx)
+                        screen_entries.resize(idx + 1);
+                    screen_entries[idx].first = ascii_to_wide(val);
+                }
+                catch (...)
+                {
+                }
+            }
+            else if (key.rfind("screen_value_", 0) == 0)
+            {
+                try
+                {
+                    const auto idx = static_cast<std::size_t>(std::stoul(key.substr(13)));
+                    if (screen_entries.size() <= idx)
+                        screen_entries.resize(idx + 1);
+                    screen_entries[idx].second = as_u32();
+                }
+                catch (...)
+                {
+                }
+            }
+        }
+        f.close();
+
+        if (touch_saved && !subkey.empty())
+        {
+            touch_feedback_uses_hk_users_ = hk_users;
+            touch_feedback_subkey_ = ascii_to_wide(subkey);
+            contact_vis_present_ = contact_present;
+            gesture_vis_present_ = gesture_present;
+            saved_contact_vis_ = contact_value;
+            saved_gesture_vis_ = gesture_value;
+            touch_feedback_saved_ = true;
+            restore_touch_feedback_locked();
+        }
+        if (kbd_saved)
+        {
+            saved_kbd_brightness_ = kbd_level;
+            kbd_backlight_saved_ = true;
+            restore_keyboard_backlight_locked();
+        }
+        if (screen_saved)
+        {
+            saved_display_brightness_.clear();
+            for (auto &entry : screen_entries)
+            {
+                if (!entry.first.empty())
+                    saved_display_brightness_.push_back(
+                        SavedDisplayBrightness{std::move(entry.first), entry.second});
+            }
+            if (!saved_display_brightness_.empty())
+            {
+                display_brightness_saved_ = true;
+                restore_display_brightness_locked();
+            }
+        }
+        if (!touch_feedback_saved_ && !kbd_backlight_saved_ && !display_brightness_saved_)
+            clear_persisted_state_locked();
     }
 
     auto Win32Backlight::ensure_overlay_thread_locked() -> bool

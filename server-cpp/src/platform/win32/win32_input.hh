@@ -58,6 +58,9 @@ namespace tethrlink::win32
         void release_all() override;
 
         [[nodiscard]] auto touch_ready() const noexcept -> bool { return touch_ready_; }
+        /** 进程内只探测/初始化一次原生触控注入；握手前调用可精确上报 nt=1。 */
+        static auto probe_native_touch() noexcept -> bool;
+        static auto native_touch_init_error() noexcept -> std::uint32_t;
 
     private:
         struct TouchContact
@@ -84,11 +87,18 @@ namespace tethrlink::win32
         // 安全桌面上 InjectTouchInput 无效，自动把单指触控映射为鼠标移动+左键按下/抬起。
         void sync_desktop_locked(bool force = false) noexcept;
         void reset_for_desktop_switch_locked() noexcept;
+        [[nodiscard]] bool mouse_fallback_active() const noexcept
+        {
+            return mouse_fallback_until_ms_ != 0 && GetTickCount64() < mouse_fallback_until_ms_;
+        }
 
         std::wstring current_desktop_;
         std::uint64_t desktop_gen_ = 0;
         bool secure_desktop_ = false;
         ULONGLONG last_desktop_poll_ms_ = 0;
+        // InjectTouchInput 被系统拒绝（UAC 提升提示/权限隔离：ERROR_ACCESS_DENIED）后，
+        // 在一段时间内改用鼠标移动+左键模拟单指触控；到期后自动恢复原生触控。
+        ULONGLONG mouse_fallback_until_ms_ = 0;
         bool secure_mouse_down_ = false;
         std::uint8_t secure_mouse_slot_ = 0;
 

@@ -77,6 +77,12 @@ namespace tethrlink::win32
             HWND hwnd = nullptr;
         };
 
+        struct SavedDisplayBrightness
+        {
+            std::wstring instance;
+            std::uint32_t value = 0;
+        };
+
         [[nodiscard]] auto enable_locked() -> bool;
         void disable_locked() noexcept;
 
@@ -99,6 +105,13 @@ namespace tethrlink::win32
 
         void disable_touch_feedback_locked() noexcept;
         void restore_touch_feedback_locked() noexcept;
+        void disable_keyboard_backlight_locked() noexcept;
+        void restore_keyboard_backlight_locked() noexcept;
+        void dim_display_brightness_locked() noexcept;
+        void restore_display_brightness_locked() noexcept;
+        void save_persisted_state_locked() const noexcept;
+        void clear_persisted_state_locked() const noexcept;
+        void recover_persisted_state_locked() noexcept;
 
         static LRESULT CALLBACK overlay_wnd_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam);
         static LRESULT CALLBACK keyboard_hook_proc(int code, WPARAM wparam, LPARAM lparam);
@@ -134,6 +147,16 @@ namespace tethrlink::win32
         bool gesture_vis_present_ = false;
         std::uint32_t saved_contact_vis_ = 0;
         std::uint32_t saved_gesture_vis_ = 0;
+        std::wstring touch_feedback_subkey_;
+        bool touch_feedback_uses_hk_users_ = false;
+
+        // 隐私期间关闭键盘背光（ASUS ATKACPI），退出时按原亮度恢复
+        bool kbd_backlight_saved_ = false;
+        std::uint32_t saved_kbd_brightness_ = 0;
+
+        // 隐私期间把内屏背光也压到 0（WMI，外接屏不支持时由遮罩负责）
+        bool display_brightness_saved_ = false;
+        std::vector<SavedDisplayBrightness> saved_display_brightness_;
     };
 
 }  // namespace tethrlink::win32

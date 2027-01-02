@@ -366,7 +366,12 @@ float4 main(float4 pos : SV_Position, float2 uv : TEXCOORD0) : SV_Target
             // 锁屏/登录界面（Winlogon 安全桌面）下 Desktop Duplication 可能被系统拒绝：
             // 回退 GDI BitBlt 采集，保证服务进程切到 Winlogon 桌面后仍能投屏。
             if (init_gdi_fallback())
+            {
+                attached_desktop_.assign(L"Default");
+                secure_desktop_ = false;
+                last_desktop_poll_ms_ = GetTickCount64();
                 return pse::ok();
+            }
             shutdown();
             return st;
         }
@@ -386,6 +391,11 @@ float4 main(float4 pos : SV_Position, float2 uv : TEXCOORD0) : SV_Target
                 safe_release(video_dev_);
             }
         }
+        // 进程/采集线程由服务以 WinSta0\Default 启动：初始状态直接标记为 Default，
+        // 避免首次 acquire 把 init() 已建好的 DXGI Duplication/GDI 资源无谓释放重建。
+        attached_desktop_.assign(L"Default");
+        secure_desktop_ = false;
+        last_desktop_poll_ms_ = GetTickCount64();
         return pse::ok();
     }
 
@@ -1001,7 +1011,7 @@ float4 main(float4 pos : SV_Position, float2 uv : TEXCOORD0) : SV_Target
     void DxgiCapture::sync_active_desktop(bool force) noexcept
     {
         const ULONGLONG now = GetTickCount64();
-        if (!force && attached_desktop_handle_ != nullptr && now - last_desktop_poll_ms_ < 200)
+        if (!force && !attached_desktop_.empty() && now - last_desktop_poll_ms_ < 200)
             return;
         last_desktop_poll_ms_ = now;
 

@@ -5,13 +5,45 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cmath>
+#include <cwchar>
+#include <string>
 #include <vector>
+
+#ifndef TOUCH_FEEDBACK_NONE
+#define TOUCH_FEEDBACK_NONE 0x00000003
+#endif
 
 namespace tethrlink::win32
 {
     namespace
     {
+        // UAC 提升提示即使在普通 Default 桌面（PromptOnSecureDesktop=0），宿主 consent.exe
+        // 也会拒绝 InjectTouchInput(ERROR_ACCESS_DENIED)。直接识别前台 consent.exe 并改走
+        // SendInput 鼠标模拟，避免第一次点击被吞。
+        auto foreground_is_consent() noexcept -> bool
+        {
+            const HWND fg = GetForegroundWindow();
+            if (fg == nullptr)
+                return false;
+            DWORD pid = 0;
+            GetWindowThreadProcessId(fg, &pid);
+            if (pid == 0)
+                return false;
+            HANDLE h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
+            if (h == nullptr)
+                return false;
+            wchar_t path[512]{};
+            DWORD n = static_cast<DWORD>(std::size(path));
+            const BOOL ok = QueryFullProcessImageNameW(h, 0, path, &n);
+            CloseHandle(h);
+            if (!ok)
+                return false;
+            const wchar_t *base = std::wcsrchr(path, L'\\');
+            base = base ? base + 1 : path;
+            return _wcsicmp(base, L"consent.exe") == 0;
+        }
         void tag_injected_input(INPUT &in) noexcept
         {
             if (in.type == INPUT_MOUSE)
@@ -43,12 +75,13 @@ namespace tethrlink::win32
 
         auto open_input_desktop_all() noexcept -> HDESK
         {
-            HDESK desk = OpenInputDesktop(0, FALSE,
-                                          DESKTOP_READOBJECTS | DESKTOP_WRITEOBJECTS
-                                              | DESKTOP_SWITCHDESKTOP | DESKTOP_ENUMERATE
-                                              | DESKTOP_CREATEWINDOW | DESKTOP_HOOKCONTROL);
+            // 与 directgate helper 一致：优先申请 GENERIC_ALL，确保 SetThreadDesktop 后的线程
+            // 对安全桌面拥有完整输入权限。
+            HDESK desk = OpenInputDesktop(0, FALSE, GENERIC_ALL);
             if (desk == nullptr)
-                desk = OpenInputDesktop(0, FALSE, GENERIC_ALL);
+                desk = OpenInputDesktop(0, FALSE, DESKTOP_READOBJECTS | DESKTOP_WRITEOBJECTS
+                                                   | DESKTOP_SWITCHDESKTOP | DESKTOP_ENUMERATE
+                                                   | DESKTOP_CREATEWINDOW | DESKTOP_HOOKCONTROL);
             return desk;
         }
 
@@ -193,11 +226,45 @@ namespace tethrlink::win32
 
     }  // namespace
 
+    namespace
+    {
+        std::once_flag g_touch_probe_once;
+        bool g_touch_probe_ok = false;
+        std::uint32_t g_touch_probe_err = 0;
+    }  // namespace
+
+    auto Win32InputInjector::probe_native_touch() noexcept -> bool
+    {
+        std::call_once(g_touch_probe_once, [] {
+            if (InitializeTouchInjection(static_cast<UINT32>(kMaxTouchSlots), TOUCH_FEEDBACK_NONE)
+                != FALSE)
+            {
+                g_touch_probe_ok = true;
+                g_touch_probe_err = 0;
+            }
+            else
+            {
+                g_touch_probe_ok = false;
+                g_touch_probe_err = GetLastError();
+            }
+        });
+        return g_touch_probe_ok;
+    }
+
+    auto Win32InputInjector::native_touch_init_error() noexcept -> std::uint32_t
+    {
+        return g_touch_probe_err;
+    }
+
     Win32InputInjector::Win32InputInjector(const MonitorGeometry &monitor) : monitor_(monitor)
     {
-        touch_ready_ =
-            InitializeTouchInjection(static_cast<UINT32>(kMaxTouchSlots), TOUCH_FEEDBACK_DEFAULT)
-            != FALSE;
+        // 进程由服务以 WinSta0\Default 启动，普通桌面下不需要 SetThreadDesktop/重置状态；
+        // 仅在检测到 Winlogon/UAC 等非 Default 输入桌面变化时才切入安全桌面路径。
+        current_desktop_.assign(L"Default");
+        desktop_gen_ = 0;
+        secure_desktop_ = false;
+        last_desktop_poll_ms_ = GetTickCount64();
+        touch_ready_ = probe_native_touch();
         if (touch_ready_)
         {
             touch_keepalive_stop_.store(false, std::memory_order_relaxed);
@@ -243,6 +310,7 @@ namespace tethrlink::win32
         wheel_accum_y_ = 0.0F;
         secure_mouse_down_ = false;
         secure_mouse_slot_ = 0;
+        mouse_fallback_until_ms_ = 0;
     }
 
     void Win32InputInjector::sync_desktop_locked(bool force) noexcept
@@ -260,7 +328,7 @@ namespace tethrlink::win32
                 if (GetUserObjectInformationW(probe, UOI_NAME, name_buf, sizeof(name_buf), &needed))
                     name.assign(name_buf);
                 CloseDesktop(probe);
-                if (!name.empty() && (desktop_gen_ == 0 || name != current_desktop_))
+                if (!name.empty() && name != current_desktop_)
                 {
                     current_desktop_ = name;
                     secure_desktop_ = (name != L"Default");
@@ -467,10 +535,25 @@ namespace tethrlink::win32
     {
         ++touch_consecutive_fail_;
         touch_dirty_ = true;
-        // 87（非法参数）/5（拒绝访问）时 Windows 会取消本次注入的全部活动触点，
+        if (err == ERROR_ACCESS_DENIED)
+        {
+            // 桌面切换瞬间或 UAC 提升提示（即使已改到 Default 桌面，consent.exe 仍会
+            // 拒绝 InjectTouchInput 并返回 ERROR_ACCESS_DENIED）。绝不能永久关闭原生触控，
+            // 否则 UAC 结束后触控会整体失效；这里临时改用鼠标移动+左键模拟。
+            mouse_fallback_until_ms_ = GetTickCount64() + 4000;
+            touch_dirty_ = false;
+            secure_mouse_down_ = false;
+            secure_mouse_slot_ = 0;
+            for (auto &c : contacts_)
+                c.active = false;
+            kernel_active_.fill(false);
+            tap_pending_.fill(false);
+            touch_consecutive_fail_ = 0;
+            return;
+        }
+        // 87（非法参数）时 Windows 会取消本次注入的全部活动触点，
         // 或本地与内核状态已经失步 —— 复位内核态并按客户端期望状态重建 DOWN。
-        if (err == ERROR_INVALID_PARAMETER || err == ERROR_ACCESS_DENIED
-            || touch_consecutive_fail_ >= 8)
+        if (err == ERROR_INVALID_PARAMETER || touch_consecutive_fail_ >= 8)
         {
             reset_touch_injection_locked();
             touch_consecutive_fail_ = 0;
@@ -621,7 +704,7 @@ namespace tethrlink::win32
 
         if (!touch_ready_)
             touch_ready_ = InitializeTouchInjection(static_cast<UINT32>(kMaxTouchSlots),
-                                                    TOUCH_FEEDBACK_DEFAULT)
+                                                    TOUCH_FEEDBACK_NONE)
                         != FALSE;
         kernel_active_.fill(false);
         kernel_x_.fill(0);
@@ -649,7 +732,7 @@ namespace tethrlink::win32
                 break;
             std::lock_guard<std::mutex> lock(mu_);
             sync_desktop_locked();
-            if (secure_desktop_ || !touch_ready_)
+            if (secure_desktop_ || !touch_ready_ || mouse_fallback_active())
                 continue;
             const ULONGLONG now = GetTickCount64();
             if (now - last_touch_inject_ms_ < 80)
@@ -680,10 +763,28 @@ namespace tethrlink::win32
             return false;
         std::lock_guard<std::mutex> lock(mu_);
         sync_desktop_locked();
-        if (secure_desktop_)
         {
-            // 锁屏（Winlogon）/UAC 安全桌面：InjectTouchInput 在此桌面不生效，
-            // 单指触控映射为绝对鼠标移动 + 左键按下/抬起，可滑动解锁、点密码框与授权按钮。
+            const ULONGLONG now = GetTickCount64();
+            const bool consent_fg = !secure_desktop_ && foreground_is_consent();
+            if (consent_fg)
+                mouse_fallback_until_ms_ = now + 1200;
+            else if (!secure_desktop_ && mouse_fallback_until_ms_ != 0
+                     && mouse_fallback_until_ms_ <= now + 1200
+                     && !secure_mouse_down_)
+                mouse_fallback_until_ms_ = 0;  // UAC 已结束且无按住手势：立刻恢复原生触控
+            // 回退状态在按住中途过期时，先补发左键抬起，避免左键卡在按下状态。
+            if (!secure_desktop_ && !mouse_fallback_active() && secure_mouse_down_)
+            {
+                (void)send_mouse_left_locked(false);
+                secure_mouse_down_ = false;
+                secure_mouse_slot_ = 0;
+            }
+        }
+        if (secure_desktop_ || !touch_ready_ || mouse_fallback_active())
+        {
+            // 锁屏（Winlogon）/UAC 安全桌面、UAC 普通桌面提升提示（InjectTouchInput 被拒），
+            // 或服务进程下 InitializeTouchInjection 不可用：单指触控映射为绝对鼠标移动 +
+            // 左键按下/抬起，保证触控可用。
             if (phase == 3)
             {
                 if (secure_mouse_down_ && (slot == 255 || slot == secure_mouse_slot_))
@@ -1169,7 +1270,9 @@ namespace tethrlink::win32
         in.mi.dx = ax;
         in.mi.dy = ay;
         in.mi.dwFlags = MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK;
-        return send_tagged(in);
+        const bool raw = secure_desktop_ || mouse_fallback_active();
+        const bool ok = raw ? (::SendInput(1, &in, sizeof(INPUT)) == 1) : send_tagged(in);
+        return ok;
     }
 
     bool Win32InputInjector::send_mouse_left_locked(bool pressed) noexcept
@@ -1181,7 +1284,9 @@ namespace tethrlink::win32
             held_buttons_mask_ |= 1U;
         else
             held_buttons_mask_ = static_cast<std::uint8_t>(held_buttons_mask_ & ~1U);
-        return send_tagged(in);
+        const bool raw = secure_desktop_ || mouse_fallback_active();
+        const bool ok = raw ? (::SendInput(1, &in, sizeof(INPUT)) == 1) : send_tagged(in);
+        return ok;
     }
 
     void Win32InputInjector::end_header_mouse_locked() noexcept

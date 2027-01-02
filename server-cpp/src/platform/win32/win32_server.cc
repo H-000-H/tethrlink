@@ -22,6 +22,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <filesystem>
 #include <format>
 #include <memory>
 #include <mutex>
@@ -1352,9 +1353,10 @@ namespace tethrlink::win32
             udp_sock = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
             if (udp_sock != INVALID_SOCKET)
             {
-                const BOOL reuse = TRUE;
-                (void)setsockopt(udp_sock, SOL_SOCKET, SO_REUSEADDR,
-                                 reinterpret_cast<const char *>(&reuse), sizeof(reuse));
+                // 与 TCP 监听一致使用独占绑定，避免同一端口上残留/重叠 socket 分走 POKE 包导致打洞概率性失败。
+                const BOOL exclusive = TRUE;
+                (void)setsockopt(udp_sock, SOL_SOCKET, SO_EXCLUSIVEADDRUSE,
+                                 reinterpret_cast<const char *>(&exclusive), sizeof(exclusive));
                 // 与 Linux probe_udp_socket 对齐：Windows 默认 SO_RCVBUF 只有 64KB，
                 // 高帧率下客户端 NACK/补包成簇到达会被内核直接丢弃（造成 NACK 风暴与 RTT 虚高）。
                 const int rcvbuf = 8 * 1024 * 1024;
@@ -1408,10 +1410,14 @@ namespace tethrlink::win32
                 emit_log("  UDP 公网出口: 未获取到映射，将下发全部本机网卡地址供逐个自适应尝试");
             }
         }
+        // 原生触控能力按真实 InjectTouchInput 初始化结果上报；服务进程若无法初始化则报 nt=0，
+        // Android 端会自动回退到触控板/鼠标手势模型，而不是发来的触点被服务端直接丢弃。
+        const bool native_touch_ok = want_input && Win32InputInjector::probe_native_touch();
         reply += (udp_sock != INVALID_SOCKET) ?
                      encode_udp_coord_line(cfg.port, enumerate_local_ipv4s(), udp_externals,
-                                           want_input, udp_stun_target) :
-                     std::format("TLPI1|-|0|0|0|0||{}\n", want_input ? "nt=1,os=win" : "os=win");
+                                           native_touch_ok, udp_stun_target) :
+                     std::format("TLPI1|-|0|0|0|0||{}\n",
+                                 native_touch_ok ? "nt=1,os=win" : "os=win");
 
         if (!send_all_tcp(conn, reinterpret_cast<const std::uint8_t *>(reply.data()), reply.size(),
                           stop_))
@@ -1510,9 +1516,13 @@ namespace tethrlink::win32
 
         // ── 7. 加密输入通道线程（鼠标 + 原生多点触控 + 键盘 + UTF-16 文本）──
         Win32InputInjector input_injector(capture.monitor());
-        emit_log(std::format("  输入注入   : 鼠标/键盘={}，原生多点触控={}",
+        emit_log(std::format("  输入注入   : 鼠标/键盘={}，原生多点触控={}{}",
                              want_input ? "开" : "关",
-                             (want_input && input_injector.touch_ready()) ? "可用" : "不可用"));
+                             (want_input && input_injector.touch_ready()) ? "可用" : "不可用",
+                             (want_input && !input_injector.touch_ready()) ?
+                                 std::format("（err={}，触控回退鼠标模拟）",
+                                             Win32InputInjector::native_touch_init_error()) :
+                                 ""));
 
         // 将带内 UDP 实时输入（kTypeInput = 9）接入 Win32InputInjector（内置互斥锁线程安全），
         // 避免触控/鼠标绕行 VPN TCP 中继产生卡顿。

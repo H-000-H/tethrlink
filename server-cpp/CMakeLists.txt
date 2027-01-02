@@ -128,6 +128,7 @@ if(WIN32)
         iphlpapi
         ole32
         oleaut32
+        wbemuuid
         gdi32
     )
     set(OPUS_ROOT "" CACHE PATH "Windows 静态 libopus 安装前缀（含 include/opus 与 lib/opus.lib）")
