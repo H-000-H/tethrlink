@@ -34,6 +34,8 @@ project(tethrlink-server
     LANGUAGES C CXX)
 
 # 版本号：优先命令行传入（发布流水线按 tag 注入），否则读仓库根目录 VERSION。
+set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS
+    "${CMAKE_CURRENT_SOURCE_DIR}/../VERSION")
 if(NOT DEFINED TETHRLINK_VERSION)
     file(STRINGS "${CMAKE_CURRENT_SOURCE_DIR}/../VERSION" _tl_ver LIMIT_COUNT 1)
     string(STRIP "${_tl_ver}" TETHRLINK_VERSION)

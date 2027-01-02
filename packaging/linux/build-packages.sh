@@ -10,7 +10,8 @@
 set -euo pipefail
 
 root="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
-ver="${TETHRLINK_VER:-0.9.5}"
+default_ver="$(tr -d '[:space:]' < "$root/VERSION" 2>/dev/null || echo 0.0.0)"
+ver="${TETHRLINK_VER:-${default_ver:-0.0.0}}"
 out_dir="${1:-$root/dist}"
 if [[ "$out_dir" != /* ]]; then
     out_dir="$root/$out_dir"
