@@ -21,6 +21,7 @@
 #include <atomic>
 #include <chrono>
 #include <cstring>
+#include <deque>
 #include <format>
 #include <mutex>
 #include <string>
@@ -110,6 +111,185 @@ namespace tethrlink::win32
             return false;
         }
 
+        /**
+         * 事件驱动异步 MFT 回调泵：用 IMFMediaEventGenerator::BeginGetEvent + Win32 Event
+         * 替代每帧 Sleep(1) 轮询，消除 Intel QSV / NVENC / AMF 每帧 1~2ms 唤醒延迟。
+         */
+        class AsyncEventPump final : public IMFAsyncCallback
+        {
+        public:
+            AsyncEventPump() noexcept : wake_ev_(CreateEventW(nullptr, TRUE, FALSE, nullptr)) {}
+
+            AsyncEventPump(const AsyncEventPump &) = delete;
+            auto operator=(const AsyncEventPump &) -> AsyncEventPump & = delete;
+
+            [[nodiscard]] auto start(IMFMediaEventGenerator *eg) noexcept -> bool
+            {
+                if (eg == nullptr || wake_ev_ == nullptr)
+                    return false;
+                ev_gen_ = eg;
+                ev_gen_->AddRef();
+                const HRESULT hr = ev_gen_->BeginGetEvent(this, nullptr);
+                if (FAILED(hr))
+                {
+                    ev_gen_->Release();
+                    ev_gen_ = nullptr;
+                    return false;
+                }
+                return true;
+            }
+
+            void close() noexcept
+            {
+                closed_.store(true, std::memory_order_release);
+                if (wake_ev_ != nullptr)
+                    (void)SetEvent(wake_ev_);
+            }
+
+            [[nodiscard]] auto pop(const std::atomic<bool> *cancel, int timeout_ms,
+                                   MediaEventType &out_type) noexcept -> bool
+            {
+                const auto deadline =
+                    std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms);
+                for (;;)
+                {
+                    if (cancel != nullptr && cancel->load(std::memory_order_acquire))
+                        return false;
+                    {
+                        std::lock_guard<std::mutex> lock(mu_);
+                        if (!queue_.empty())
+                        {
+                            out_type = queue_.front();
+                            queue_.pop_front();
+                            if (queue_.empty() && !failed_
+                                && !closed_.load(std::memory_order_acquire) && wake_ev_ != nullptr)
+                                (void)ResetEvent(wake_ev_);
+                            return true;
+                        }
+                        if (failed_ || closed_.load(std::memory_order_acquire))
+                            return false;
+                        if (wake_ev_ != nullptr)
+                            (void)ResetEvent(wake_ev_);
+                    }
+                    const auto now = std::chrono::steady_clock::now();
+                    if (now >= deadline)
+                        return false;
+                    const auto remain_ms =
+                        std::chrono::duration_cast<std::chrono::milliseconds>(deadline - now)
+                            .count();
+                    const DWORD wait_ms =
+                        static_cast<DWORD>(std::clamp<std::int64_t>(remain_ms, 1, 50));
+                    (void)WaitForSingleObject(wake_ev_, wait_ms);
+                }
+            }
+
+            // IUnknown
+            STDMETHODIMP QueryInterface(REFIID riid, void **ppv) override
+            {
+                if (ppv == nullptr)
+                    return E_POINTER;
+                if (riid == __uuidof(IUnknown) || riid == __uuidof(IMFAsyncCallback))
+                {
+                    *ppv = static_cast<IMFAsyncCallback *>(this);
+                    AddRef();
+                    return S_OK;
+                }
+                *ppv = nullptr;
+                return E_NOINTERFACE;
+            }
+
+            STDMETHODIMP_(ULONG) AddRef() override
+            {
+                return ref_.fetch_add(1, std::memory_order_relaxed) + 1;
+            }
+
+            STDMETHODIMP_(ULONG) Release() override
+            {
+                const ULONG r = ref_.fetch_sub(1, std::memory_order_acq_rel) - 1;
+                if (r == 0)
+                    delete this;
+                return r;
+            }
+
+            // IMFAsyncCallback
+            STDMETHODIMP GetParameters(DWORD *flags, DWORD *queue) override
+            {
+                if (flags != nullptr)
+                    *flags = MFASYNC_FAST_IO_PROCESSING_CALLBACK;
+                if (queue != nullptr)
+                    *queue = MFASYNC_CALLBACK_QUEUE_MULTITHREADED;
+                return S_OK;
+            }
+
+            STDMETHODIMP Invoke(IMFAsyncResult *res) override
+            {
+                IMFMediaEvent *ev = nullptr;
+                const HRESULT hr = (ev_gen_ != nullptr && res != nullptr) ?
+                                       ev_gen_->EndGetEvent(res, &ev) :
+                                       E_FAIL;
+                if (closed_.load(std::memory_order_acquire))
+                {
+                    if (ev != nullptr)
+                        ev->Release();
+                    return S_OK;
+                }
+                if (SUCCEEDED(hr) && ev != nullptr)
+                {
+                    MediaEventType mt = MEUnknown;
+                    (void)ev->GetType(&mt);
+                    ev->Release();
+                    {
+                        std::lock_guard<std::mutex> lock(mu_);
+                        queue_.push_back(mt);
+                        if (wake_ev_ != nullptr)
+                            (void)SetEvent(wake_ev_);
+                    }
+                    if (!closed_.load(std::memory_order_acquire) && mt != MEError)
+                    {
+                        const HRESULT nhr = ev_gen_->BeginGetEvent(this, nullptr);
+                        if (FAILED(nhr))
+                        {
+                            std::lock_guard<std::mutex> lock(mu_);
+                            failed_ = true;
+                            if (wake_ev_ != nullptr)
+                                (void)SetEvent(wake_ev_);
+                        }
+                    }
+                }
+                else
+                {
+                    std::lock_guard<std::mutex> lock(mu_);
+                    failed_ = true;
+                    if (wake_ev_ != nullptr)
+                        (void)SetEvent(wake_ev_);
+                }
+                return S_OK;
+            }
+
+        private:
+            ~AsyncEventPump() noexcept
+            {
+                if (ev_gen_ != nullptr)
+                {
+                    ev_gen_->Release();
+                    ev_gen_ = nullptr;
+                }
+                if (wake_ev_ != nullptr)
+                {
+                    CloseHandle(wake_ev_);
+                    wake_ev_ = nullptr;
+                }
+            }
+
+            std::atomic<ULONG> ref_{1};
+            IMFMediaEventGenerator *ev_gen_ = nullptr;
+            std::mutex mu_;
+            std::deque<MediaEventType> queue_;
+            bool failed_ = false;
+            std::atomic<bool> closed_{false};
+            HANDLE wake_ev_ = nullptr;
+        };
+
     }  // namespace
 
     struct MfEncoder::Impl
@@ -125,6 +305,7 @@ namespace tethrlink::win32
 
         IMFTransform *mft = nullptr;
         IMFMediaEventGenerator *ev_gen = nullptr;
+        AsyncEventPump *event_pump = nullptr;
         ICodecAPI *codec_api = nullptr;
         IMFDXGIDeviceManager *dxgi_mgr = nullptr;
         UINT dxgi_reset_token = 0;
@@ -150,6 +331,8 @@ namespace tethrlink::win32
         void shutdown() noexcept
         {
             std::lock_guard<std::mutex> lock(api_mu);
+            if (event_pump != nullptr)
+                event_pump->close();
             if (mft != nullptr)
             {
                 (void)mft->ProcessMessage(MFT_MESSAGE_NOTIFY_END_OF_STREAM, 0);
@@ -161,6 +344,11 @@ namespace tethrlink::win32
                     (void)sd->Shutdown();
                     sd->Release();
                 }
+            }
+            if (event_pump != nullptr)
+            {
+                event_pump->Release();
+                event_pump = nullptr;
             }
             safe_release(codec_api);
             safe_release(ev_gen);
@@ -449,6 +637,14 @@ namespace tethrlink::win32
 
             mft = cand;
             ev_gen = eg;
+            if (is_async && eg != nullptr)
+            {
+                auto *pump = new AsyncEventPump();
+                if (pump->start(eg))
+                    event_pump = pump;
+                else
+                    pump->Release();
+            }
             codec_api = capi;
             dxgi_mgr = mgr;
             dxgi_reset_token = token;
@@ -518,8 +714,7 @@ namespace tethrlink::win32
                 odb.dwStreamID = out_stream_id;
                 const bool mft_provides =
                     (out_info.dwFlags
-                     & (MFT_OUTPUT_STREAM_PROVIDES_SAMPLES
-                        | MFT_OUTPUT_STREAM_CAN_PROVIDE_SAMPLES))
+                     & (MFT_OUTPUT_STREAM_PROVIDES_SAMPLES | MFT_OUTPUT_STREAM_CAN_PROVIDE_SAMPLES))
                     != 0;
                 IMFSample *alloc_sample = nullptr;
                 if (!mft_provides)
@@ -651,9 +846,11 @@ namespace tethrlink::win32
         [[nodiscard]] auto poll_next_event(const std::atomic<bool> *cancel, int timeout_ms,
                                            MediaEventType &out_type) -> bool
         {
+            if (event_pump != nullptr)
+                return event_pump->pop(cancel, timeout_ms, out_type);
+
             const auto deadline =
                 std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms);
-            int spins = 0;
             for (;;)
             {
                 if (cancel != nullptr && cancel->load(std::memory_order_acquire))
@@ -671,21 +868,13 @@ namespace tethrlink::win32
                     return false;
                 if (std::chrono::steady_clock::now() >= deadline)
                     return false;
-                if (spins < 8)
-                {
-                    ++spins;
-                    std::this_thread::yield();
-                }
-                else
-                {
-                    Sleep(1);
-                }
+                std::this_thread::yield();
             }
         }
 
         [[nodiscard]] auto encode_one(ID3D11Texture2D *nv12_tex, DxgiCapture &capture,
-                                      std::int64_t pts_100ns,
-                                      const std::atomic<bool> *cancel) -> bool
+                                      std::int64_t pts_100ns, const std::atomic<bool> *cancel)
+            -> bool
         {
             if (mft == nullptr)
             {
@@ -718,9 +907,7 @@ namespace tethrlink::win32
                 }
             }
             if (force_kf.exchange(false, std::memory_order_acq_rel))
-            {
                 set_codec_ui4(codec_api, CODECAPI_AVEncVideoForceKeyFrame, 1u);
-            }
 
             IMFSample *in_sample = make_input_sample(nv12_tex, capture, pts_100ns);
             if (in_sample == nullptr)
@@ -874,8 +1061,7 @@ namespace tethrlink::win32
     }
 
     auto MfEncoder::encode_frame(ID3D11Texture2D *nv12_tex, DxgiCapture &capture,
-                                 std::int64_t pts_100ns,
-                                 const std::atomic<bool> *cancel) -> bool
+                                 std::int64_t pts_100ns, const std::atomic<bool> *cancel) -> bool
     {
         return impl_ != nullptr && impl_->encode_one(nv12_tex, capture, pts_100ns, cancel);
     }

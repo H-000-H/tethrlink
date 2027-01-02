@@ -59,6 +59,7 @@ import com.tethrlink.settings.sanitizeModeAddrs
 import com.tethrlink.settings.saveAdapt
 import com.tethrlink.settings.saveAdaptFloor
 import com.tethrlink.settings.saveAddrFor
+import com.tethrlink.settings.saveAutoPrivacy
 import com.tethrlink.settings.saveBitrate
 import com.tethrlink.settings.saveCodec
 import com.tethrlink.settings.saveEncAlg
@@ -76,6 +77,7 @@ import com.tethrlink.settings.saveTransport
 import com.tethrlink.settings.saveTwoFingerSens
 import com.tethrlink.settings.savedSingleFingerSens
 import com.tethrlink.settings.savedTwoFingerSens
+import com.tethrlink.settings.savedAutoPrivacy
 import com.tethrlink.settings.savedEnglish
 import com.tethrlink.settings.savedKeepScreenOn
 import com.tethrlink.settings.savedMode
@@ -1105,6 +1107,8 @@ class MainActivityV2 : AppCompatActivity() {
                     keepScreenOnState.value = v
                     applyKeepScreenOn()
                 },
+                autoPrivacy = autoPrivacyState.value,
+                onAutoPrivacyChange = { v -> saveAutoPrivacy(v) },
                 fpsPillAutoFade = fpsPillAutoFadeState.value,
                 onFpsPillAutoFadeChange = { v ->
                     prefs().edit().putBoolean("fps_pill_autofade", v).apply()
@@ -1298,6 +1302,7 @@ class MainActivityV2 : AppCompatActivity() {
 
         // 常亮由设置项控制（默认开）。关掉后交给系统息屏策略。
         keepScreenOnState.value = savedKeepScreenOn()
+        autoPrivacyState.value = savedAutoPrivacy()
         fpsPillAutoFadeState.value = prefs().getBoolean("fps_pill_autofade", true)
         resolutionState.value = savedResolution()
         englishState.value = savedEnglish()
@@ -1694,6 +1699,7 @@ class MainActivityV2 : AppCompatActivity() {
     internal var zoomDragged = false
 
     internal val keepScreenOnState = mutableStateOf(true)
+    internal val autoPrivacyState = mutableStateOf(false)
     internal val fpsPillAutoFadeState = mutableStateOf(true)
     internal val resolutionState = mutableStateOf("auto")
     internal val englishState = mutableStateOf(false)

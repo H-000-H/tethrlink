@@ -86,12 +86,12 @@ namespace tethrlink::win32
                              sizeof(ms));
         }
 
-    void set_send_timeout_ms(SOCKET s, DWORD ms) noexcept
-    {
-        if (s != INVALID_SOCKET)
-            (void)setsockopt(s, SOL_SOCKET, SO_SNDTIMEO,
-                             reinterpret_cast<const char *>(&ms), sizeof(ms));
-    }
+        void set_send_timeout_ms(SOCKET s, DWORD ms) noexcept
+        {
+            if (s != INVALID_SOCKET)
+                (void)setsockopt(s, SOL_SOCKET, SO_SNDTIMEO, reinterpret_cast<const char *>(&ms),
+                                 sizeof(ms));
+        }
 
         [[nodiscard]] auto send_all_tcp(SOCKET s, const std::uint8_t *data, std::size_t len,
                                         const std::atomic<bool> &stop) -> bool
@@ -586,9 +586,8 @@ namespace tethrlink::win32
         (void)Win32Backlight::restore_dimmed_screen();
         state_.privacy = cfg_.privacy_mode;
         // 隐私模式下本机低层键盘钩子拦截物理键，Ctrl+P 作为本机退出隐私模式的紧急出口。
-        backlight_.set_local_exit_handler([this] {
-            std::thread([this] { apply_privacy(false, true); }).detach();
-        });
+        backlight_.set_local_exit_handler(
+            [this] { std::thread([this] { apply_privacy(false, true); }).detach(); });
     }
 
     MirrorServer::~MirrorServer()
@@ -629,8 +628,8 @@ namespace tethrlink::win32
             else
             {
                 // 没连接时只记意图，不实际关屏（否则人被锁在黑屏外面）。
-                emit_log(privacy_now ? "隐私模式已记为开（客户端连接后生效）"
-                                     : "隐私模式已记为关（客户端连接后生效）");
+                emit_log(privacy_now ? "隐私模式已记为开（客户端连接后生效）" :
+                                       "隐私模式已记为关（客户端连接后生效）");
             }
         }
         if (!cfg.psk.empty())
@@ -673,8 +672,10 @@ namespace tethrlink::win32
             notifier(proto::kControlSubtypePrivacy, on ? 1U : 0U);
         if (on)
         {
-            emit_log(ok ? "隐私模式 → 开（逐显示器隐私遮挡 + 本机输入拦截，远端画面不受影响；本机 Ctrl+P 可退出）"
-                        : "隐私模式 → 开（隐私遮挡失败：系统不支持 exclude-from-capture/低层输入钩子且显卡不支持 gamma 调节）");
+            emit_log(ok ? "隐私模式 → 开（逐显示器隐私遮挡 + 本机输入拦截，远端画面不受影响；本机 "
+                          "Ctrl+P 可退出）" :
+                          "隐私模式 → 开（隐私遮挡失败：系统不支持 "
+                          "exclude-from-capture/低层输入钩子且显卡不支持 gamma 调节）");
         }
         else
         {
@@ -971,22 +972,89 @@ namespace tethrlink::win32
             }
         } closer{conn};
 
-        // 会话期间阻止主机休眠与息屏：否则空闲休眠/锁屏后，平板发来的
-        // 触控与鼠标没法把主机唤醒回登录界面。退出时恢复默认执行状态。
+        // 会话期间阻止主机休眠与息屏，并在接入瞬间主动尝试唤醒已熄灭的显示器：
+        // · PowerRequestDisplayRequired + ES_DISPLAY_REQUIRED 阻止会话期间再次息屏；
+        // · 在独立短线程上切入当前活动输入桌面（含锁屏 Winlogon）发送 SC_MONITORPOWER(-1)
+        //   与零净位移相对鼠标微动（+1px / -1px），避免污染当前采集线程的桌面绑定。
+        // 注：此流程可立刻唤醒非 Modern Standby（S3 / 桌面 DPMS 息屏）主机到锁屏界面；
+        // 若主机已进入 Modern Standby（S0ix DRIPS），内核会忽略所有用户态唤醒 API（需 VHF
+        // 内核虚拟 HID 驱动或使用 --screen-off 零背光模式）。
         struct ExecutionStateGuard
         {
+            HANDLE power_req = nullptr;
+            bool sys_req = false;
+            bool disp_req = false;
             bool armed = false;
+
+            static void wake_display_on_connect() noexcept
+            {
+                std::thread([] {
+                    HDESK desk = OpenInputDesktop(0, FALSE, GENERIC_ALL);
+                    if (desk == nullptr)
+                    {
+                        desk = OpenInputDesktop(0, FALSE,
+                                                DESKTOP_READOBJECTS | DESKTOP_WRITEOBJECTS
+                                                    | DESKTOP_SWITCHDESKTOP);
+                    }
+                    if (desk != nullptr)
+                        (void)SetThreadDesktop(desk);
+
+                    (void)SendNotifyMessageW(HWND_BROADCAST, WM_SYSCOMMAND, SC_MONITORPOWER, -1);
+
+                    INPUT nudge[2]{};
+                    nudge[0].type = INPUT_MOUSE;
+                    nudge[0].mi.dwFlags = MOUSEEVENTF_MOVE;
+                    nudge[0].mi.dx = 1;
+                    nudge[0].mi.dy = 0;
+                    nudge[0].mi.dwExtraInfo = kInjectedInputMarker;
+                    nudge[1].type = INPUT_MOUSE;
+                    nudge[1].mi.dwFlags = MOUSEEVENTF_MOVE;
+                    nudge[1].mi.dx = -1;
+                    nudge[1].mi.dy = 0;
+                    nudge[1].mi.dwExtraInfo = kInjectedInputMarker;
+                    (void)SendInput(2, nudge, sizeof(INPUT));
+
+                    if (desk != nullptr)
+                        CloseDesktop(desk);
+                }).join();
+            }
+
             ExecutionStateGuard()
             {
+                REASON_CONTEXT ctx{};
+                ctx.Version = POWER_REQUEST_CONTEXT_VERSION;
+                ctx.Flags = POWER_REQUEST_CONTEXT_SIMPLE_STRING;
+                ctx.Reason.SimpleReasonString =
+                    const_cast<LPWSTR>(L"TethrLink 远程会话保持显示与系统唤醒");
+                power_req = PowerCreateRequest(&ctx);
+                if (power_req != nullptr && power_req != INVALID_HANDLE_VALUE)
+                {
+                    sys_req = (PowerSetRequest(power_req, PowerRequestSystemRequired) != FALSE);
+                    disp_req = (PowerSetRequest(power_req, PowerRequestDisplayRequired) != FALSE);
+                }
+                else
+                {
+                    power_req = nullptr;
+                }
                 if (SetThreadExecutionState(ES_CONTINUOUS | ES_SYSTEM_REQUIRED
                                             | ES_DISPLAY_REQUIRED)
                     != 0)
                 {
                     armed = true;
                 }
+                wake_display_on_connect();
             }
+
             ~ExecutionStateGuard()
             {
+                if (power_req != nullptr)
+                {
+                    if (disp_req)
+                        (void)PowerClearRequest(power_req, PowerRequestDisplayRequired);
+                    if (sys_req)
+                        (void)PowerClearRequest(power_req, PowerRequestSystemRequired);
+                    CloseHandle(power_req);
+                }
                 if (armed)
                     (void)SetThreadExecutionState(ES_CONTINUOUS);
             }
@@ -1417,11 +1485,11 @@ namespace tethrlink::win32
         // 原生触控能力按真实 InjectTouchInput 初始化结果上报；服务进程若无法初始化则报 nt=0，
         // Android 端会自动回退到触控板/鼠标手势模型，而不是发来的触点被服务端直接丢弃。
         const bool native_touch_ok = want_input && Win32InputInjector::probe_native_touch();
-        reply += (udp_sock != INVALID_SOCKET) ?
-                     encode_udp_coord_line(cfg.port, enumerate_local_ipv4s(), udp_externals,
-                                           native_touch_ok, udp_stun_target) :
-                     std::format("TLPI1|-|0|0|0|0||{}\n",
-                                 native_touch_ok ? "nt=1,os=win" : "os=win");
+        reply +=
+            (udp_sock != INVALID_SOCKET) ?
+                encode_udp_coord_line(cfg.port, enumerate_local_ipv4s(), udp_externals,
+                                      native_touch_ok, udp_stun_target) :
+                std::format("TLPI1|-|0|0|0|0||{}\n", native_touch_ok ? "nt=1,os=win" : "os=win");
 
         if (!send_all_tcp(conn, reinterpret_cast<const std::uint8_t *>(reply.data()), reply.size(),
                           stop_))
@@ -1685,7 +1753,7 @@ namespace tethrlink::win32
 
         std::thread input_thread([&] {
             set_recv_timeout_ms(conn, 0);
-        set_send_timeout_ms(conn, 2000);
+            set_send_timeout_ms(conn, 2000);
             crypto::FrameVerifier verifier(keys);
             std::vector<std::uint8_t> rx_buf;
             rx_buf.reserve(8192);
@@ -1999,9 +2067,9 @@ namespace tethrlink::win32
                     // 广域/VPN/TCP 回退链路底线放宽到 2.5 Mbps，拥塞时真正让出带宽而不是卡在 8000 kbps；
                     // 局域网高分屏仍保留 10 Mbps 保护底线。恢复需 6s 冷却 + RTT 回到基线附近，消除 8000↔8709 振荡。
                     const bool tcp_fb = (udp_tunnel != nullptr && udp_tunnel->fallback_active());
-                    const int eff_floor = (is_wide || tcp_fb)
-                        ? std::clamp(floor_kbps, 600, 2500)
-                        : std::max(floor_kbps, out_w >= 2000 ? 10000 : 6000);
+                    const int eff_floor = (is_wide || tcp_fb) ?
+                                              std::clamp(floor_kbps, 600, 2500) :
+                                              std::max(floor_kbps, out_w >= 2000 ? 10000 : 6000);
                     bool congested = (stalls > 1);
                     std::uint64_t nack_delta = 0;
                     if (udp_tunnel != nullptr && !tcp_fb)
@@ -2048,7 +2116,9 @@ namespace tethrlink::win32
                             bad_udp_streak = std::max(0, bad_udp_streak - 1);
                         if (bad_udp_streak >= 5)
                         {
-                            emit_log(std::format("⚠ UDP 持续高延迟高丢包 (rtt={}ms)，自动回退 TCP 通道", last_abr_rtt));
+                            emit_log(
+                                std::format("⚠ UDP 持续高延迟高丢包 (rtt={}ms)，自动回退 TCP 通道",
+                                            last_abr_rtt));
                             udp_tunnel->request_tcp_fallback();
                             bad_udp_streak = 0;
                         }
@@ -2135,6 +2205,47 @@ namespace tethrlink::win32
         std::int64_t last_capture_ms = 0;
         bool last_secure_logged = false;
 
+        // 高精度可等待定时器（Win10 1803+ 亚毫秒级唤醒），消除 Sleep(1..16) 抖动与 1ms yield 自旋。
+        struct HighResPaceTimer
+        {
+            HANDLE h = nullptr;
+            HighResPaceTimer() noexcept
+            {
+#ifndef CREATE_WAITABLE_TIMER_HIGH_RESOLUTION
+                constexpr DWORD kHighResFlag = 0x00000002u;
+#else
+                constexpr DWORD kHighResFlag = CREATE_WAITABLE_TIMER_HIGH_RESOLUTION;
+#endif
+                h = CreateWaitableTimerExW(nullptr, nullptr, kHighResFlag, TIMER_ALL_ACCESS);
+                if (h == nullptr)
+                    h = CreateWaitableTimerW(nullptr, TRUE, nullptr);
+            }
+            ~HighResPaceTimer() noexcept
+            {
+                if (h != nullptr)
+                    CloseHandle(h);
+            }
+            void wait_us(std::int64_t us) noexcept
+            {
+                if (us <= 0)
+                    return;
+                const std::int64_t clamped = std::min<std::int64_t>(us, 16'000);
+                if (h != nullptr)
+                {
+                    LARGE_INTEGER due{};
+                    due.QuadPart = -(clamped * 10LL);  // 相对时间，单位 100ns
+                    if (SetWaitableTimer(h, &due, 0, nullptr, nullptr, FALSE) != FALSE)
+                    {
+                        (void)WaitForSingleObject(h, 32);
+                        return;
+                    }
+                }
+                const DWORD ms = static_cast<DWORD>(clamped / 1000);
+                if (ms >= 1)
+                    Sleep(ms);
+            }
+        } pace_timer;
+
         while (!stop_.load(std::memory_order_acquire)
                && !session_stop.load(std::memory_order_acquire))
         {
@@ -2146,13 +2257,10 @@ namespace tethrlink::win32
             const auto pace_now = std::chrono::steady_clock::now();
             if (pace_now < next_frame_due)
             {
-                const auto wait_ms =
-                    std::chrono::duration_cast<std::chrono::milliseconds>(next_frame_due - pace_now)
+                const auto wait_us =
+                    std::chrono::duration_cast<std::chrono::microseconds>(next_frame_due - pace_now)
                         .count();
-                if (wait_ms >= 1)
-                    Sleep(static_cast<DWORD>(std::min<std::int64_t>(wait_ms, 16)));
-                else
-                    std::this_thread::yield();
+                pace_timer.wait_us(wait_us);
                 continue;
             }
 
@@ -2163,8 +2271,8 @@ namespace tethrlink::win32
             if (secure_now != last_secure_logged)
             {
                 last_secure_logged = secure_now;
-                emit_log(secure_now ? "检测到锁屏/UAC 安全桌面，已切换采集与输入，会话保持"
-                                    : "已返回 Default 桌面，恢复 DXGI 采集");
+                emit_log(secure_now ? "检测到锁屏/UAC 安全桌面，已切换采集与输入，会话保持" :
+                                      "已返回 Default 桌面，恢复 DXGI 采集");
             }
             if (st == DxgiCapture::AcquireStatus::FrameReady)
             {

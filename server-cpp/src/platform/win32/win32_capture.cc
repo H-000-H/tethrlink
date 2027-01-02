@@ -49,7 +49,8 @@ namespace tethrlink::win32
                                  std::uint8_t *dst, int dw, int dh)
         {
             std::uint8_t *y_plane = dst;
-            std::uint8_t *uv_plane = dst + static_cast<std::size_t>(dw) * static_cast<std::size_t>(dh);
+            std::uint8_t *uv_plane =
+                dst + static_cast<std::size_t>(dw) * static_cast<std::size_t>(dh);
             for (int y = 0; y < dh; ++y)
             {
                 const int sy = (sh == dh) ? y : (y * sh / dh);
@@ -178,10 +179,8 @@ float4 main(float4 pos : SV_Position, float2 uv : TEXCOORD0) : SV_Target
             return -1;
         const auto mons = list_monitors();
         for (std::size_t i = 0; i < mons.size(); ++i)
-        {
             if (mons[i].name == device_name)
                 return static_cast<int>(i);
-        }
         return -1;
     }
 
@@ -589,7 +588,8 @@ float4 main(float4 pos : SV_Position, float2 uv : TEXCOORD0) : SV_Target
             for (UINT y = 0; y < h; ++y)
             {
                 const std::uint8_t *and_row = data + static_cast<std::size_t>(y) * pitch;
-                const std::uint8_t *xor_row = data + mask_bytes + static_cast<std::size_t>(y) * pitch;
+                const std::uint8_t *xor_row =
+                    data + mask_bytes + static_cast<std::size_t>(y) * pitch;
                 std::uint8_t *dst = out.data() + static_cast<std::size_t>(y) * w * 4;
                 for (UINT x = 0; x < w; ++x)
                 {
@@ -609,8 +609,8 @@ float4 main(float4 pos : SV_Position, float2 uv : TEXCOORD0) : SV_Target
                     {
                         // AND=0,XOR=0 黑色；AND=0,XOR=1 白色；
                         // AND=1,XOR=1 的“反色”无法用普通 alpha 还原，近似为白色。
-                        const std::uint8_t c = v ? static_cast<std::uint8_t>(255)
-                                                 : static_cast<std::uint8_t>(0);
+                        const std::uint8_t c =
+                            v ? static_cast<std::uint8_t>(255) : static_cast<std::uint8_t>(0);
                         px[0] = c;
                         px[1] = c;
                         px[2] = c;
@@ -644,10 +644,9 @@ float4 main(float4 pos : SV_Position, float2 uv : TEXCOORD0) : SV_Target
             // 全 0 像素视为透明，其余按原色不透明近似。
             for (std::size_t i = 0; i < out.size(); i += 4)
             {
-                const bool zero = out[i] == 0 && out[i + 1] == 0 && out[i + 2] == 0
-                               && out[i + 3] == 0;
-                out[i + 3] = zero ? static_cast<std::uint8_t>(0)
-                                  : static_cast<std::uint8_t>(255);
+                const bool zero =
+                    out[i] == 0 && out[i + 1] == 0 && out[i + 2] == 0 && out[i + 3] == 0;
+                out[i + 3] = zero ? static_cast<std::uint8_t>(0) : static_cast<std::uint8_t>(255);
             }
         }
         cursor_bgra_ = std::move(out);
@@ -710,12 +709,10 @@ float4 main(float4 pos : SV_Position, float2 uv : TEXCOORD0) : SV_Target
             cursor_pipeline_failed_ = true;
             return false;
         }
-        const HRESULT vhr = device_->CreateVertexShader(vs_blob->GetBufferPointer(),
-                                                        vs_blob->GetBufferSize(), nullptr,
-                                                        &cursor_vs_);
-        const HRESULT phr = device_->CreatePixelShader(ps_blob->GetBufferPointer(),
-                                                       ps_blob->GetBufferSize(), nullptr,
-                                                       &cursor_ps_);
+        const HRESULT vhr = device_->CreateVertexShader(
+            vs_blob->GetBufferPointer(), vs_blob->GetBufferSize(), nullptr, &cursor_vs_);
+        const HRESULT phr = device_->CreatePixelShader(
+            ps_blob->GetBufferPointer(), ps_blob->GetBufferSize(), nullptr, &cursor_ps_);
         vs_blob->Release();
         ps_blob->Release();
 
@@ -849,8 +846,8 @@ float4 main(float4 pos : SV_Position, float2 uv : TEXCOORD0) : SV_Target
 
     void DxgiCapture::draw_cursor_gpu()
     {
-        if (!cursor_visible_ || !cursor_state_valid_ || !cursor_shape_ready_
-            || cursor_shape_w_ <= 0 || cursor_shape_h_ <= 0 || composed_rtv_ == nullptr)
+        if (!cursor_visible_ || !cursor_state_valid_ || !cursor_shape_ready_ || cursor_shape_w_ <= 0
+            || cursor_shape_h_ <= 0 || composed_rtv_ == nullptr)
             return;
         if (!ensure_cursor_pipeline())
             return;
@@ -894,8 +891,8 @@ float4 main(float4 pos : SV_Position, float2 uv : TEXCOORD0) : SV_Target
     auto DxgiCapture::blit_gpu_to_nv12(ID3D11Texture2D *input_tex, ID3D11Texture2D **out_nv12,
                                        std::int64_t &out_pts_100ns) noexcept -> bool
     {
-        if (video_dev_ == nullptr || video_ctx_ == nullptr || vp_ == nullptr
-            || vp_enum_ == nullptr || input_tex == nullptr)
+        if (video_dev_ == nullptr || video_ctx_ == nullptr || vp_ == nullptr || vp_enum_ == nullptr
+            || input_tex == nullptr)
             return false;
 
         // GPU 零拷贝路径：ID3D11VideoProcessor 单 Pass 完成 BGRA→NV12 + 等比缩放
@@ -1015,10 +1012,10 @@ float4 main(float4 pos : SV_Position, float2 uv : TEXCOORD0) : SV_Target
             return;
         last_desktop_poll_ms_ = now;
 
-        HDESK desk = OpenInputDesktop(0, FALSE,
-                                      DESKTOP_READOBJECTS | DESKTOP_WRITEOBJECTS
-                                          | DESKTOP_SWITCHDESKTOP | DESKTOP_ENUMERATE
-                                          | DESKTOP_CREATEWINDOW);
+        HDESK desk =
+            OpenInputDesktop(0, FALSE,
+                             DESKTOP_READOBJECTS | DESKTOP_WRITEOBJECTS | DESKTOP_SWITCHDESKTOP
+                                 | DESKTOP_ENUMERATE | DESKTOP_CREATEWINDOW);
         if (desk == nullptr)
             desk = OpenInputDesktop(0, FALSE, GENERIC_ALL);
         if (desk == nullptr)
@@ -1058,7 +1055,8 @@ float4 main(float4 pos : SV_Position, float2 uv : TEXCOORD0) : SV_Target
             (void)init_gdi_fallback();
     }
 
-    auto DxgiCapture::compute_frame_change_ratio(const DXGI_OUTDUPL_FRAME_INFO &fi) noexcept -> float
+    auto DxgiCapture::compute_frame_change_ratio(const DXGI_OUTDUPL_FRAME_INFO &fi) noexcept
+        -> float
     {
         if (dupl_ == nullptr || fi.TotalMetadataBufferSize == 0)
             return 0.0F;
@@ -1159,8 +1157,8 @@ float4 main(float4 pos : SV_Position, float2 uv : TEXCOORD0) : SV_Target
         gdi_left_ = monitor_.width > 0 ? monitor_.left : 0;
         gdi_top_ = monitor_.height > 0 ? monitor_.top : 0;
         gdi_bgra_.assign(static_cast<std::size_t>(sw) * static_cast<std::size_t>(sh) * 4, 0);
-        gdi_nv12_.assign(static_cast<std::size_t>(out_w_) * static_cast<std::size_t>(out_h_) * 3 / 2,
-                         0);
+        gdi_nv12_.assign(
+            static_cast<std::size_t>(out_w_) * static_cast<std::size_t>(out_h_) * 3 / 2, 0);
         std::memset(gdi_bits_, 0, gdi_bgra_.size());
         gdi_has_frame_ = false;
         gdi_ready_ = true;
@@ -1314,9 +1312,10 @@ float4 main(float4 pos : SV_Position, float2 uv : TEXCOORD0) : SV_Target
                 desktop_res->Release();
             (void)dupl_->ReleaseFrame();
 
-            const bool have_clean = (vp_ != nullptr)
-                ? (clean_bgra_ != nullptr && composed_bgra_ != nullptr && clean_valid_)
-                : (has_cpu_bgra_frame_ && staging_bgra_ != nullptr);
+            const bool have_clean =
+                (vp_ != nullptr) ?
+                    (clean_bgra_ != nullptr && composed_bgra_ != nullptr && clean_valid_) :
+                    (has_cpu_bgra_frame_ && staging_bgra_ != nullptr);
             if (!cursor_changed || !have_clean)
                 return AcquireStatus::Timeout;
             // GPU 合成管线初始化失败（无 d3dcompiler）：画面不会因光标变化，避免无意义重编。
@@ -1412,9 +1411,17 @@ float4 main(float4 pos : SV_Position, float2 uv : TEXCOORD0) : SV_Target
         src_tex = nullptr;
         (void)dupl_->ReleaseFrame();
 
-        context_->CopyResource(composed_bgra_, clean_bgra_);
-        draw_cursor_gpu();
-        if (!blit_gpu_to_nv12(composed_bgra_, out_nv12, out_pts_100ns))
+        // 光标不可见或尚未就绪时跳过整屏 GPU CopyResource，直接把 clean_bgra_ 送入 VideoProcessorBlt。
+        const bool need_cursor = cursor_visible_ && cursor_state_valid_ && cursor_shape_ready_
+                              && cursor_shape_w_ > 0 && cursor_shape_h_ > 0;
+        ID3D11Texture2D *vp_src = clean_bgra_;
+        if (need_cursor)
+        {
+            context_->CopyResource(composed_bgra_, clean_bgra_);
+            draw_cursor_gpu();
+            vp_src = composed_bgra_;
+        }
+        if (!blit_gpu_to_nv12(vp_src, out_nv12, out_pts_100ns))
             return AcquireStatus::Error;
         return AcquireStatus::FrameReady;
     }
@@ -1481,18 +1488,18 @@ float4 main(float4 pos : SV_Position, float2 uv : TEXCOORD0) : SV_Target
             const int cw = cursor_shape_w_;
 
             // 取源像素并叠加光标（直通 alpha 混合；无光标区域零额外开销）。
-            auto read_bgra = [&](const std::uint8_t *row, int sx, int sy, int &b, int &g,
-                                 int &r) {
+            auto read_bgra = [&](const std::uint8_t *row, int sx, int sy, int &b, int &g, int &r) {
                 const std::uint8_t *px = row + static_cast<std::size_t>(sx) * 4;
                 b = px[0];
                 g = px[1];
                 r = px[2];
                 if (!cursor_on || sx < cx0 || sx >= cx1 || sy < cy0 || sy >= cy1)
                     return;
-                const std::uint8_t *cp = cursor_bgra_.data()
-                                       + (static_cast<std::size_t>(sy - cy0) * static_cast<std::size_t>(cw)
-                                          + static_cast<std::size_t>(sx - cx0))
-                                             * 4;
+                const std::uint8_t *cp =
+                    cursor_bgra_.data()
+                    + (static_cast<std::size_t>(sy - cy0) * static_cast<std::size_t>(cw)
+                       + static_cast<std::size_t>(sx - cx0))
+                          * 4;
                 const int a = cp[3];
                 if (a == 0)
                     return;

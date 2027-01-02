@@ -36,6 +36,7 @@ import com.tethrlink.input.cancelTouchPointerGesture
 import com.tethrlink.input.resetInputStateForNewSession
 import com.tethrlink.linkLabelFor
 import com.tethrlink.lockToLandscape
+import com.tethrlink.sendPrivacy
 import com.tethrlink.unlockOrientation
 import com.tethrlink.net.ClipboardSync
 import com.tethrlink.net.HelloMessage
@@ -676,7 +677,7 @@ internal fun MainActivityV2.startStreaming(ip: String, port: Int, busyRetries: I
             //
             // 服务端只要启用了 UDP 坐标就会在握手应答后追加 `TLPI1|...\n`，
             // 无论客户端是否选择「仅 TCP」都必须读掉该行，避免残留字节造成流长度头失步。
-            val rawUdpCoord = readUdpCoordinate(input)
+            val rawUdpCoord = readUdpCoordinate(input, s)
             hostNativeTouch = rawUdpCoord?.nativeTouch == true
             hostIsLinux = rawUdpCoord?.hostOs == "linux"
             hostUdpInput = rawUdpCoord?.udpInput == true
@@ -1059,6 +1060,12 @@ internal fun MainActivityV2.startStreaming(ip: String, port: Int, busyRetries: I
                 }
             }
 
+            // 设置项「连接后自动开启隐私屏」：握手与加密通道均已就绪，立即向服务端发隐私开请求。
+            if (autoPrivacyState.value && inputSupported) {
+                sendPrivacy(true)
+                appendLog("已按设置自动请求开启隐私屏…")
+            }
+
             // UDP 生效时 TCP 流里不再有帧（服务端把帧全写进 UDP 了），
             // 继续 readInt() 只会把无关字节当帧长度读 —— 直接空转等
             // 会话结束，帧由 UDP 收包线程直接喂给 onDecodedFrame。
@@ -1215,12 +1222,13 @@ internal fun MainActivityV2.startStreaming(ip: String, port: Int, busyRetries: I
                 }
             }
 
+            val tcpHdrScratch = ByteArray(4)
             while (isActive) {
                 val frameSize = try {
                     // 读坐标行时可能多读进来的那几字节（和应答挤在同一个
                     // TCP 段的帧前缀）。**所有字节读取都走 unified reader**：
                     // 只从 pending 取长度头、载荷却走 socket 会让整条流错位。
-                    readIntStream(input, isActive = { isActive })
+                    readIntStream(input, isActive = { isActive }, scratch = tcpHdrScratch)
                 } catch (e: java.net.SocketTimeoutException) {
                     // ★★ 这里**不能抛异常**。
                     //
@@ -1271,7 +1279,7 @@ internal fun MainActivityV2.startStreaming(ip: String, port: Int, busyRetries: I
                 // 否则用户点停止时，客户端会把它报成流失步。
                 if (frameSize == PAUSE_FRAME_MAGIC) {
                     val subtype = try {
-                        readByteStream(input)
+                        readByteStream(input, scratch = tcpHdrScratch)
                     } catch (_: Exception) {
                         -1
                     }
@@ -1281,7 +1289,7 @@ internal fun MainActivityV2.startStreaming(ip: String, port: Int, busyRetries: I
                     // PC 上一动隐私开关，平板就"服务端已结束会话"。
                     if (subtype == CONTROL_SUBTYPE_PRIVACY) {
                         val value = try {
-                            readByteStream(input)
+                            readByteStream(input, scratch = tcpHdrScratch)
                         } catch (_: Exception) {
                             -1
                         }
@@ -1293,7 +1301,7 @@ internal fun MainActivityV2.startStreaming(ip: String, port: Int, busyRetries: I
                     // 服务端编码器提醒（subtype=4）：读掉掩码字节、弹横幅，继续读帧。
                     if (subtype == CONTROL_SUBTYPE_NOTICE) {
                         val value = try {
-                            readByteStream(input)
+                            readByteStream(input, scratch = tcpHdrScratch)
                         } catch (_: Exception) {
                             -1
                         }

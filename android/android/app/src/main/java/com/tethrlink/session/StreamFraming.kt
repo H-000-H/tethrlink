@@ -40,25 +40,19 @@ internal fun MainActivityV2.parseHostPort(raw: String?): Pair<String, Int>? {
  * 2. 等满 200ms 还是没数据 → 服务端没写坐标，返回 null；
  * 3. 有数据但没换行（行被分段）→ 整块退回 pendingStreamHead，返回 null。
  */
-internal fun MainActivityV2.readUdpCoordinate(input: DataInputStream): com.tethrlink.net.PeerCoordinate? {
+internal fun MainActivityV2.readUdpCoordinate(
+    input: DataInputStream,
+    socket: java.net.Socket? = null,
+): com.tethrlink.net.PeerCoordinate? {
+    val prevTimeout = socket?.let { runCatching { it.soTimeout }.getOrDefault(0) } ?: 0
     return try {
-        // 没数据就短暂等一下。**不能直接返回**：服务端的应答和坐标行
-        // 是同一次 sendall 发出的，但 TCP 到达时刻由网络决定 —— 读完
-        // 那 31 字节时坐标行往往还在路上。直接看 available() 会稳定地
-        // 漏掉它（实测就是"服务端明明开了 UDP，客户端却从不尝试"）。
-        //
-        // 200ms 是上限而不是固定等待：正常情况下第一次 sleep 后就到了，
-        // 只有服务端真没写（老版本 / 仅 TCP）时才会等满这 200ms。
-        var waited = 0
-        while (input.available() <= 0) {
-            if (waited >= UDP_COORD_WAIT_MS) return null
-            Thread.sleep(10)
-            waited += 10
-        }
-        val avail = input.available()
-        if (avail <= 0) return null
-        val head = ByteArray(minOf(avail, 256))
-        input.readFully(head)
+        // 用内核阻塞 SO_RCVTIMEO 替代 Thread.sleep(10) 轮询：坐标行一到达立刻 0ms 唤醒，
+        // 老服务端没追加坐标行时在 UDP_COORD_WAIT_MS 后自然 SocketTimeoutException 返回 null。
+        socket?.soTimeout = UDP_COORD_WAIT_MS
+        val rawBuf = ByteArray(256)
+        val got = input.read(rawBuf, 0, rawBuf.size)
+        if (got <= 0) return null
+        val head = if (got == rawBuf.size) rawBuf else rawBuf.copyOf(got)
         // 整块读走之后再按行切。如果这一块里没有换行，说明后面紧接的就是
         // 帧数据了 —— 那就只回退到"最后一个换行"，剩下的字节要还回去。
         var nl = -1
@@ -66,32 +60,25 @@ internal fun MainActivityV2.readUdpCoordinate(input: DataInputStream): com.tethr
             if (head[i] == '\n'.code.toByte()) { nl = i; break }
         }
         if (nl < 0) {
-            // ── 分两种「没换行」，绝不能混为一谈 ───────────────────────
-            //
-            // ★ 这里以前是一刀切：没换行就把整块退回 pendingStreamHead，
-            //   让主循环当帧数据去读。后果是**整条流当场失步**：
-            //   主循环把 "TLPI" 这 4 个字节读成帧长度 = 0x544C5049
-            //   = 1414287433，报
-            //     Stream desync: bogus frame length 1414287433
-            //   然后断开重连 —— 也就是用户看到的「TCP 模式怎么都连不上、
-            //   反复重连」。日志里那一串 Incoming / BUSY 全是它的余波。
-            //
-            //   ⚠ 判别关键：**开头是不是 "TLPI1"**。
-            //     · 是 → 这确实是坐标行，只是被 TCP 分段了。必须**继续等**，
-            //           绝不能退回：退回等于把 "TLPI" 喂给 readInt()。
-            //     · 否 → 服务端根本没写坐标行（老版本 / 纯 TCP），这一块
-            //           就是帧数据，原样退回去，让画面照常走 TCP。
+            // 判别关键：开头是不是 "TLPI1"。
+            //   · 是 → 坐标行被 TCP 分段了，继续阻塞续读直到换行或超时；
+            //   · 否 → 服务端未写坐标行，整块退回 pendingStreamHead 给主帧循环。
             val startsWithMarker = head.size >= 5 &&
                 head[0] == 'T'.code.toByte() && head[1] == 'L'.code.toByte() &&
                 head[2] == 'P'.code.toByte() && head[3] == 'I'.code.toByte() &&
                 head[4] == '1'.code.toByte()
             if (startsWithMarker) {
-                // 坐标行已开头但没收到换行：接着往下读，直到换行或超时。
                 val sb = StringBuilder(String(head, Charsets.US_ASCII))
                 val deadline = System.currentTimeMillis() + UDP_COORD_WAIT_MS
-                while (System.currentTimeMillis() < deadline) {
-                    if (input.available() <= 0) { Thread.sleep(5); continue }
-                    val b = input.read()
+                while (true) {
+                    val remain = (deadline - System.currentTimeMillis()).toInt()
+                    if (remain <= 0) break
+                    socket?.soTimeout = remain
+                    val b = try {
+                        input.read()
+                    } catch (_: java.net.SocketTimeoutException) {
+                        break
+                    }
                     if (b < 0) break
                     sb.append(b.toChar())
                     if (b == '\n'.code) {
@@ -102,19 +89,14 @@ internal fun MainActivityV2.readUdpCoordinate(input: DataInputStream): com.tethr
                         }
                     }
                 }
-                // 等到超时还没换行 —— 服务端写坏了，当没有坐标，走 TCP。
-                // 这一块**不能**退回（开头是 TLPI，退回去必然失步）。
                 android.util.Log.w("TethrLink",
                     "UDP 坐标行超时未收到换行（已 ${sb.length} 字节），本次走 TCP")
                 return null
             }
-            // 不是坐标行 → 这就是帧数据。原样退回，主循环照常读。
             pendingStreamHead = head
             return null
         }
         if (nl + 1 < head.size) {
-            // 这一块里还跟着帧数据。JPEG/首次 IDR 有可能和应答挤在同一个
-            // TCP 段里，所以这不是异常路径，必须把多读的字节交回主循环。
             pendingStreamHead = head.copyOfRange(nl + 1, head.size)
         }
         val line = String(head, 0, nl, Charsets.US_ASCII).trim()
@@ -126,6 +108,10 @@ internal fun MainActivityV2.readUdpCoordinate(input: DataInputStream): com.tethr
     } catch (e: Exception) {
         android.util.Log.w("TethrLink", "读 UDP 坐标失败：${e.message}")
         null
+    } finally {
+        if (socket != null) {
+            runCatching { socket.soTimeout = prevTimeout }
+        }
     }
 }
 
@@ -221,26 +207,26 @@ internal fun MainActivityV2.readFullyStream(
 internal fun MainActivityV2.readIntStream(
     input: DataInputStream,
     isActive: () -> Boolean = { true },
+    scratch: ByteArray = ByteArray(4),
 ): Int {
-    val b = ByteArray(4)
     readFullyStream(
-        input, b, 0, 4,
+        input, scratch, 0, 4,
         allowInitialTimeout = true,
         isActive = isActive,
     )
-    return ((b[0].toInt() and 0xFF) shl 24) or
-        ((b[1].toInt() and 0xFF) shl 16) or
-        ((b[2].toInt() and 0xFF) shl 8) or
-        (b[3].toInt() and 0xFF)
+    return ((scratch[0].toInt() and 0xFF) shl 24) or
+        ((scratch[1].toInt() and 0xFF) shl 16) or
+        ((scratch[2].toInt() and 0xFF) shl 8) or
+        (scratch[3].toInt() and 0xFF)
 }
 
 internal fun MainActivityV2.readByteStream(
     input: DataInputStream,
     isActive: () -> Boolean = { true },
+    scratch: ByteArray = ByteArray(1),
 ): Int {
-    val b = ByteArray(1)
-    readFullyStream(input, b, 0, 1, allowInitialTimeout = false, isActive = isActive)
-    return b[0].toInt() and 0xFF
+    readFullyStream(input, scratch, 0, 1, allowInitialTimeout = false, isActive = isActive)
+    return scratch[0].toInt() and 0xFF
 }
 
 /**

@@ -305,6 +305,14 @@ internal fun MainActivityV2.saveTwoFingerSens(v: Float) {
 internal fun MainActivityV2.savedKeepScreenOn(): Boolean =
     prefs().getBoolean("keep_screen_on", true)
 
+internal fun MainActivityV2.savedAutoPrivacy(): Boolean =
+    prefs().getBoolean("auto_privacy", false)
+
+internal fun MainActivityV2.saveAutoPrivacy(on: Boolean) {
+    autoPrivacyState.value = on
+    prefs().edit().putBoolean("auto_privacy", on).apply()
+}
+
 internal fun MainActivityV2.savedEnglish(): Boolean =
     prefs().getBoolean("ui_english", false)
 

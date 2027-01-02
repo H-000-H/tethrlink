@@ -182,6 +182,7 @@ class StreamDecoder(
         var data: ByteArray = ByteArray(initialCap)
         var len: Int = 0
         var isConfig: Boolean = false
+        var isKeyframe: Boolean = false
 
         fun ensureCapacity(need: Int) {
             if (data.size < need) {
@@ -201,6 +202,21 @@ class StreamDecoder(
 
     private fun enqueueFrame(fb: FrameBuf) {
         synchronized(queueLock) {
+            // 低延迟模式遇新关键帧时清空队列中积压的过期非配置帧（保留 SPS/PPS），
+            // 避免解码器短时卡顿后排队延迟滚雪球，且 IDR 重置参考链无花屏风险。
+            if (fb.isKeyframe && !fb.isConfig && !smoothMode && !adaptiveJitterSmooth && nalQueue.isNotEmpty()) {
+                val keepCount = nalQueue.size
+                for (i in 0 until keepCount) {
+                    val queued = nalQueue.removeFirst()
+                    if (queued.isConfig) {
+                        nalQueue.addLast(queued)
+                    } else {
+                        cntDropped.incrementAndGet()
+                        releaseFrameBuf(queued)
+                    }
+                }
+                queueLock.notifyAll()
+            }
             while (nalQueue.size >= QUEUE_CAPACITY && !released) {
                 try {
                     queueLock.wait()
@@ -226,6 +242,7 @@ class StreamDecoder(
             fb.ensureCapacity(minSize)
             fb.len = 0
             fb.isConfig = false
+            fb.isKeyframe = false
             return fb
         }
         return FrameBuf(maxOf(minSize, 64 * 1024))
@@ -234,6 +251,7 @@ class StreamDecoder(
     fun releaseFrameBuf(fb: FrameBuf) {
         fb.len = 0
         fb.isConfig = false
+        fb.isKeyframe = false
         if (poolSize.get() < QUEUE_CAPACITY + 6) {
             poolSize.incrementAndGet()
             framePool.offer(fb)
@@ -269,6 +287,11 @@ class StreamDecoder(
                     setInteger(MediaFormat.KEY_PRIORITY, 0)
                     setInteger(MediaFormat.KEY_OPERATING_RATE, maxOf(frameRateHz * 2, 120))
                 }
+                // 厂商硬解零缓冲提示（高通 / 联发科 / 通用 C2）；不支持的解码器会在下方 catch 回退标准低延迟配置。
+                setInteger("vendor.qti-ext-dec-low-latency.enable", 1)
+                setInteger("vendor.rtc-ext-dec-low-latency.enable", 1)
+                setInteger("vendor.low-latency.enable", 1)
+                setInteger("vdec-lowlatency", 1)
             }
 
             val mc = MediaCodec.createDecoderByType(mime)
@@ -495,6 +518,7 @@ class StreamDecoder(
                     Log.d(TAG, "frame#${diagFrameCount} size=$totalLen fastSlice type=$firstType isHevc=$isHevc")
                 }
                 fb.isConfig = false
+                fb.isKeyframe = isKeyframeNalType(firstType)
                 enqueueFrame(fb)
                 return
             }
@@ -571,6 +595,7 @@ class StreamDecoder(
                     }
                 }
                 fb.isConfig = false
+                fb.isKeyframe = hasKeyframe
                 enqueueFrame(fb)
                 return
             }
@@ -616,6 +641,7 @@ class StreamDecoder(
                     }
                     vidFb.len = off
                     vidFb.isConfig = false
+                    vidFb.isKeyframe = hasKeyframe
                     enqueueFrame(vidFb)
                 } else {
                     cntDropped.incrementAndGet()
@@ -655,6 +681,7 @@ class StreamDecoder(
             }
         }
         fb.isConfig = false
+        fb.isKeyframe = key
         enqueueFrame(fb)
     }
 

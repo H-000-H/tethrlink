@@ -107,6 +107,8 @@ fun ConnectionScreen_Teth(
     onResolutionChange: (String) -> Unit = {},
     keepScreenOn: Boolean = true,
     onKeepScreenOnChange: (Boolean) -> Unit = {},
+    autoPrivacy: Boolean = false,
+    onAutoPrivacyChange: (Boolean) -> Unit = {},
     fpsPillAutoFade: Boolean = true,
     onFpsPillAutoFadeChange: (Boolean) -> Unit = {},
     lastConnectFailed: Boolean = false,
@@ -389,6 +391,15 @@ fun ConnectionScreen_Teth(
                             "Off = stay disconnected instead of retrying forever.",
                         ),
                         trailing = { TethSwitch(autoReconnect, onAutoReconnectChange) },
+                    )
+                    TethDivider()
+                    TethRow(
+                        title = L("连接后自动开启隐私屏", "Auto privacy screen on connect"),
+                        subtitle = L(
+                            "进入投屏后立即请求熄灭电脑屏幕（投屏与声音继续），退出自动恢复。",
+                            "Automatically blank the PC screen on connect (stream & audio continue).",
+                        ),
+                        trailing = { TethSwitch(autoPrivacy, onAutoPrivacyChange) },
                     )
                 }
             }
