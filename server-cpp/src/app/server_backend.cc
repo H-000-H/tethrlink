@@ -108,6 +108,18 @@ namespace tethrlink::app
         cfg_.privacy_mode = on;
     }
 
+    void ServerBackend::set_touch_enabled(bool on)
+    {
+        // 之前这里完全没实现：Control 只改了 cfg_.touch_enabled 并落盘，
+        // 从未通知 ServerCore，握手照旧协商输入，所以界面开关像摆设。
+        auto cfg = core_.config();
+        cfg.touch_enabled = on;
+        core_.update_config(cfg);
+        cfg_.touch_enabled = on;
+        std::lock_guard<std::mutex> lock(state_mutex_);
+        state_.input_active = state_.connected && on && session_input_negotiated_;
+    }
+
     auto ServerBackend::live_fps() const -> int
     {
         // 没连接就没有"当前会话的帧率"。返回 0 让控制层跳过
@@ -161,6 +173,7 @@ namespace tethrlink::app
         // 界面直接拿去显示，不做二次解析。
         state_.resolution = std::to_string(info.width) + "x" + std::to_string(info.height);
         state_.codec_name = info.codec_name;
+        session_input_negotiated_ = info.input_negotiated;
         state_.input_active = info.input_negotiated;
         state_.active_width = info.width;
         state_.active_height = info.height;
@@ -181,6 +194,7 @@ namespace tethrlink::app
         state_.resolution.clear();
         state_.codec_name.clear();
         // 输入是"当前会话确实在注入"才算数。会话没了就不再注入。
+        session_input_negotiated_ = false;
         state_.input_active = false;
         state_.dropped = 0;
         state_.overflows = 0;

@@ -307,6 +307,8 @@ namespace tethrlink::control
         // 分开加锁会让它有机会看到一个"改了一半"的配置。
         bool privacy_set = false;
         bool privacy_value = false;
+        bool touch_set = false;
+        bool touch_value = false;
         {
             std::lock_guard<std::mutex> lock(cfg_mutex_);
             if (const auto q = json::get_number(obj, "quality"); q.has_value())
@@ -331,7 +333,11 @@ namespace tethrlink::control
             if (!touch.has_value())
                 touch = json::get_bool(obj, "touch_enabled");
             if (touch.has_value())
+            {
                 cfg_.touch_enabled = *touch;
+                touch_set = true;
+                touch_value = *touch;
+            }
             // 自适应降帧开关：只影响**下一次**推流（帧率管线在会话建立时
             // 定死），当前会话里改它不会立刻生效 —— 这是刻意的，改帧率必须
             // 重建管线，等于黑屏一下，不该由一次勾选触发。
@@ -395,6 +401,8 @@ namespace tethrlink::control
         }
         if (privacy_set)
             backend_.set_privacy(privacy_value);
+        if (touch_set)
+            backend_.set_touch_enabled(touch_value);
 
         /**
      * 帧率要重开采集管线，只能下次连接生效。当前会话仍在跑旧值，

@@ -80,6 +80,7 @@ namespace tethrlink::bridge
         : bus_(std::move(other.bus_)),
           display_(std::move(other.display_)),
           input_(std::move(other.input_)),
+          input_allowed_(std::move(other.input_allowed_)),
           reader_(std::move(other.reader_)),
           reader_stop_(other.reader_stop_.load()),
           session_locked_(other.session_locked_.load()),
@@ -98,6 +99,7 @@ namespace tethrlink::bridge
             bus_ = std::move(other.bus_);
             display_ = std::move(other.display_);
             input_ = std::move(other.input_);
+            input_allowed_ = std::move(other.input_allowed_);
             reader_ = std::move(other.reader_);
             reader_stop_.store(other.reader_stop_.load());
             client_gone_.store(other.client_gone_.load());
@@ -170,6 +172,7 @@ namespace tethrlink::bridge
         on_power_ = spec.on_power;
         on_request_keyframe_ = spec.on_request_keyframe;
         on_link_stats_ = spec.on_link_stats;
+        input_allowed_ = spec.input_allowed;
 
         if (bus_ == nullptr)
         {
@@ -364,9 +367,19 @@ namespace tethrlink::bridge
 
         int identity_failures = 0;
         bool identity_verified = false;  // 只记第一次，避免每 10 秒刷一行
+        bool input_was_allowed = true;
 
         while (!stop->load(std::memory_order_relaxed))
         {
+            const bool allow_input = !input_allowed_ || input_allowed_();
+            if (input_was_allowed && !allow_input)
+            {
+                // 开关被关掉的瞬间释放残留按键/触点，避免长按卡住。
+                std::lock_guard<std::mutex> lk(input_dispatch_mu_);
+                if (input_ != nullptr)
+                    input_->release_all();
+            }
+            input_was_allowed = allow_input;
             const ssize_t n = ::recv(fd, chunk.data(), chunk.size(), 0);
             if (n == 0)
                 break;  // 对端关闭
@@ -522,11 +535,14 @@ namespace tethrlink::bridge
                     case proto::InputType::PointerWheel:
                     case proto::InputType::Touch:
                     case proto::InputType::InputBatch:
-                        dispatch_realtime_frame_locked(static_cast<std::uint8_t>(type), payload,
-                                                       plen, touch_batch_open);
+                        if (allow_input)
+                            dispatch_realtime_frame_locked(static_cast<std::uint8_t>(type),
+                                                           payload, plen, touch_batch_open);
                         break;
 
                     case proto::InputType::Keyboard:
+                        if (!allow_input)
+                            break;
                         // 客户端所有帧的 payload 都固定 8 字节（码点在前 4 字节），
                         // 原来写 `plen == 4` 就永远不成立 —— 中文等走码点的字符
                         // 全被静默丢弃，日志里连一条痕迹都没有。
@@ -573,7 +589,7 @@ namespace tethrlink::bridge
 
                     case proto::InputType::TextInput:
                         // Android 软键盘 commitText 发来的整段 UTF-8（type=0x0A）。
-                        if (plen > 0)
+                        if (allow_input && plen > 0)
                         {
                             (void)input_->input_text(
                                 std::string_view(reinterpret_cast<const char *>(payload), plen));
@@ -583,6 +599,8 @@ namespace tethrlink::bridge
                     case proto::InputType::KeyHid:
                         // 走 decode_key_hid 而不是裸读 payload：modifiers 位是组合键
                         // 的全部信息，以前只取前两字节，Shift/Ctrl 一律被丢掉。
+                        if (!allow_input)
+                            break;
                         if (auto hid =
                                 ::tethrlink::input::decode_key_hid(std::span<const std::uint8_t>(
                                     payload, static_cast<std::size_t>(plen)));
@@ -838,6 +856,8 @@ namespace tethrlink::bridge
     void DesktopBridge::inject_udp_input(std::span<const std::uint8_t> raw_frames,
                                          std::uint16_t state_extra)
     {
+        if (input_allowed_ && !input_allowed_())
+            return;
         const bool has_state_sync = (state_extra & 0x8000U) != 0U;
         if ((raw_frames.size() < proto::kInputHeaderLen && !has_state_sync)
             || reader_stop_.load(std::memory_order_acquire))

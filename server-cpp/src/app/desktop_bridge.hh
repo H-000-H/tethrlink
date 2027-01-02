@@ -27,6 +27,9 @@ namespace tethrlink::bridge
         // 请求输入配对。**可能失败而退化成纯视频** —— 那比整条会话失败好，
         // 所以失败只在日志里体现，看 `Attached::input` 才知道实际结果。
         bool want_input = false;
+        // 实时输入闸门（界面「允许客户端控制指针与键盘」开关）。为空=允许；
+        // 返回 false 时桌面桥丢弃指针/键盘/触控帧并释放已按下的键，视频流继续。
+        std::function<bool()> input_allowed;
         // 0=hidden 1=embedded 2=metadata。非法值降级为 embedded。
         int cursor = 1;
         // 镜像现有输出而不是新建虚拟屏。
@@ -162,6 +165,7 @@ namespace tethrlink::bridge
         std::unique_ptr<sc::VirtualDisplay> display_;
         std::unique_ptr<rd::Session> input_;
         std::mutex input_dispatch_mu_;
+        std::function<bool()> input_allowed_;
 
         /**
      * 声音路由回调。从 `SessionSpec` 搬进来，因为读线程（run_reader）

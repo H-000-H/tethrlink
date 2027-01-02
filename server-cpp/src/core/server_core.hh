@@ -232,6 +232,9 @@ namespace tethrlink::core
         // 只取 port。三处都持锁，不存在读到一半被改的情况。
         config::ServerConfig cfg_;
         mutable std::mutex cfg_mutex_;
+        // 与 cfg_.touch_enabled 同步的实时输入闸门：会话线程/DesktopBridge
+        // 每次处理输入前读取，界面关掉开关后无需断开也能立即停止注入。
+        std::atomic<bool> input_enabled_{true};
 
         SessionSink sink_;
 

@@ -422,14 +422,13 @@ namespace tethrlink::crypto
         if (const char *env = std::getenv("TETHRLINK_PSK"); env != nullptr && *env != '\0')
             raw = env;
 
+        // Windows 端只认 %APPDATA%\tethrlink\psk。绝不回退读取 ~/.config/tethrlink/psk：
+        // 后者是 Linux/XDG 的路径，跨平台同步 dotfiles 时会把 Linux 主机的 PSK
+        // 带到 Windows，表现为握手能过、但媒体帧全部验签/解密失败并被踢下线。
+        // Windows 首次启动若这里为空，control 层会生成独立密钥并写回 %APPDATA%。
         std::vector<std::filesystem::path> dirs;
         if (const char *appdata = std::getenv("APPDATA"); appdata != nullptr && *appdata != '\0')
             dirs.push_back(std::filesystem::path(appdata) / "tethrlink");
-        if (const char *profile = std::getenv("USERPROFILE");
-            profile != nullptr && *profile != '\0')
-        {
-            dirs.push_back(std::filesystem::path(profile) / ".config" / "tethrlink");
-        }
 
         for (const auto &d : dirs)
         {

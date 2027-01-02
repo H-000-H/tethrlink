@@ -110,6 +110,11 @@ namespace tethrlink::win32
         Win32ClipboardServer *active_clipboard_srv_ = nullptr;
         std::atomic<bool> stop_{false};
         std::atomic<bool> session_busy_{false};
+        // 允许客户端控制指针/键盘/触控的实时开关：握手决定能力协商，
+        // 这个原子值决定当前会话是否真的注入（界面切换后立即生效）。
+        std::atomic<bool> input_enabled_{true};
+        // 当前会话握手时是否协商了输入能力（关掉再打开时用于判断能否立即恢复）。
+        std::atomic<bool> session_input_negotiated_{false};
         std::uintptr_t listen_sock_ = static_cast<std::uintptr_t>(~0ULL);
         std::thread bg_thread_;
     };

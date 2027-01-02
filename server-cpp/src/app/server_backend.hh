@@ -34,6 +34,7 @@ namespace tethrlink::app
         void set_quality(int quality) override;
         void set_orientation(const std::string &orientation) override;
         void set_privacy(bool on) override;
+        void set_touch_enabled(bool on) override;
 
         [[nodiscard]] auto live_fps() const -> int override;
         [[nodiscard]] auto state() const -> config::ServerState override;
@@ -57,6 +58,7 @@ namespace tethrlink::app
         // state_ 的读写锁。会话线程写、ticker 线程读。
         mutable std::mutex state_mutex_;
         config::ServerState state_;
+        bool session_input_negotiated_ = false;
 
         std::mutex log_mutex_;
         std::function<void(const std::string &)> log_sink_;

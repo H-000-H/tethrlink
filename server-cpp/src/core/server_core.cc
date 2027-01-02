@@ -120,6 +120,7 @@ namespace tethrlink::core
         : cfg_(std::move(cfg)),
           sink_(std::move(sink))
     {
+        input_enabled_.store(cfg_.touch_enabled, std::memory_order_relaxed);
     }
 
     ServerCore::~ServerCore()
@@ -377,15 +378,35 @@ namespace tethrlink::core
     {
         bool privacy_changed = false;
         bool privacy_now = false;
+        bool touch_changed = false;
+        bool touch_now = false;
         {
             std::lock_guard<std::mutex> lock(cfg_mutex_);
             const std::uint16_t keep_port = cfg_.port;
             const bool keep_auto = cfg_.auto_start;
             privacy_changed = cfg_.privacy_mode != cfg.privacy_mode;
             privacy_now = cfg.privacy_mode;
+            touch_changed = cfg_.touch_enabled != cfg.touch_enabled;
+            touch_now = cfg.touch_enabled;
             cfg_ = cfg;
             cfg_.port = keep_port;
             cfg_.auto_start = keep_auto;
+            input_enabled_.store(touch_now, std::memory_order_relaxed);
+        }
+        if (touch_changed)
+        {
+            if (session_active())
+            {
+                if (!touch_now)
+                    log("输入控制 → 关（客户端指针/键盘/触控已立即停用，仅保留视频流）");
+                else
+                    log("输入控制 → 开（已允许客户端控制；若当前会话握手时未协商输入，下次连接生效）");
+            }
+            else
+            {
+                log(touch_now ? "输入控制已设为允许（客户端连接后生效）"
+                              : "输入控制已设为禁止（客户端连接后不接收输入）");
+            }
         }
         if (privacy_changed)
         {

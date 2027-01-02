@@ -376,6 +376,9 @@ namespace tethrlink::core
         bspec.height = info.height;
         bspec.fps = info.fps;
         bspec.want_input = info.input_negotiated;
+        bspec.input_allowed = [this] {
+            return input_enabled_.load(std::memory_order_relaxed);
+        };
         bspec.paste_clipboard_write = paste_clipboard_write_;
         bspec.paste_clipboard_mark = paste_clipboard_mark_;
         bspec.cursor = info.client_draws_cursor ? 0 : 1;

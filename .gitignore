@@ -29,3 +29,5 @@ packaging/deb/*.deb
 android/android/app/.cxx/
 !android/android/app/src/main/jni/libs/
 !android/android/app/src/main/jni/libs/**
+*.keystore
+*.jks

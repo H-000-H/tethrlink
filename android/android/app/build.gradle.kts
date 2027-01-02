@@ -27,6 +27,15 @@ android {
     }
 
     buildTypes {
+        debug {
+            // CI 会注入固定签名密钥（TETHRLINK_KEYSTORE_PATH），这样每次发布的
+            // debug APK 签名一致，后续版本可以覆盖安装并保留配对/PSK，不会因为
+            // 每次 runner 生成不同 debug keystore 而必须卸载重装丢掉数据。
+            val envKeystore = System.getenv("TETHRLINK_KEYSTORE_PATH")
+            if (!envKeystore.isNullOrBlank() && file(envKeystore).exists()) {
+                signingConfig = signingConfigs.getByName("release")
+            }
+        }
         release {
             signingConfig     = signingConfigs.getByName("release")
             isMinifyEnabled   = true

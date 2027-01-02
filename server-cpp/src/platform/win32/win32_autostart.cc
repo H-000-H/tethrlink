@@ -289,9 +289,10 @@ namespace tethrlink::win32
                 {
                     if (ec || !entry.is_directory(ec))
                         continue;
+                    // 与 win32_crypto.cc 的 load_psk 保持一致：Windows 只认自己的
+                    // Roaming 配置目录，不读取可能来自 Linux 同步的 ~/.config/psk。
                     const std::filesystem::path candidates[] = {
                         entry.path() / L"AppData" / L"Roaming" / L"tethrlink" / L"psk",
-                        entry.path() / L".config" / L"tethrlink" / L"psk",
                     };
                     for (const auto &p : candidates)
                     {

@@ -298,7 +298,10 @@ namespace tethrlink::win32
         {
             const std::string fresh = random_base64_psk();
             if (write_saved_psk(fresh))
+            {
                 cfg.psk = fresh;
+                emit_log("未找到 %APPDATA%\\tethrlink\\psk，已生成 Windows 独立密钥（忽略 ~/.config/tethrlink/psk 跨平台同步文件）");
+            }
         }
 
         MirrorServer server(cfg);

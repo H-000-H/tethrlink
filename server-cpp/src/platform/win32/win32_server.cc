@@ -582,6 +582,7 @@ namespace tethrlink::win32
 
     MirrorServer::MirrorServer(MirrorServerConfig cfg) : cfg_(std::move(cfg))
     {
+        input_enabled_.store(cfg_.touch_enabled, std::memory_order_relaxed);
         // 上次可能停在 --screen-off 的背光 0 状态；worker 重新拉起时先恢复，
         // 避免重启/升级后把用户留在黑屏里。
         (void)Win32Backlight::restore_dimmed_screen();
@@ -607,11 +608,44 @@ namespace tethrlink::win32
         bool privacy_changed = false;
         bool privacy_now = false;
         bool connected = false;
+        bool touch_changed = false;
+        bool touch_now = false;
         {
             std::lock_guard<std::mutex> lock(cfg_mu_);
             privacy_changed = cfg_.privacy_mode != cfg.privacy_mode;
             privacy_now = cfg.privacy_mode;
+            touch_changed = cfg_.touch_enabled != cfg.touch_enabled;
+            touch_now = cfg.touch_enabled;
             cfg_ = cfg;
+            input_enabled_.store(touch_now, std::memory_order_relaxed);
+        }
+        if (touch_changed)
+        {
+            const bool negotiated =
+                session_input_negotiated_.load(std::memory_order_relaxed);
+            {
+                std::lock_guard<std::mutex> lock(state_mu_);
+                connected = state_.connected;
+                if (connected)
+                    state_.input_active = touch_now && negotiated;
+            }
+            if (!connected)
+            {
+                emit_log(touch_now ? "输入控制已设为允许（客户端连接后生效）"
+                                   : "输入控制已设为禁止（客户端连接后不接收输入）");
+            }
+            else if (!touch_now)
+            {
+                emit_log("输入控制 → 关（客户端触控/鼠标/键盘已立即停用，仅保留视频流）");
+            }
+            else if (negotiated)
+            {
+                emit_log("输入控制 → 开（客户端触控/鼠标/键盘已立即恢复）");
+            }
+            else
+            {
+                emit_log("输入控制 → 开（当前会话握手时未协商输入，下次连接生效）");
+            }
         }
         if (privacy_changed)
         {
@@ -1166,6 +1200,7 @@ namespace tethrlink::win32
         const auto req_caps = ext::parse_capabilities(ext_hdr, ext_payload);
         const bool want_input =
             cfg.touch_enabled && req_caps.has_value() && req_caps->wants_pointer_input();
+        session_input_negotiated_.store(want_input, std::memory_order_relaxed);
         const auto flags = ext::parse_requested_flags(ext_hdr, ext_payload);
         const bool want_mirror = (flags & 0x01) != 0;
         const bool client_adapt = (flags & 0x02) != 0;
@@ -1605,8 +1640,14 @@ namespace tethrlink::win32
         // 避免触控/鼠标绕行 VPN TCP 中继产生卡顿。
         if (want_input && udp_tunnel != nullptr)
         {
-            udp_tunnel->set_on_input([&input_injector](std::span<const std::uint8_t> raw_frames,
-                                                       std::uint16_t state_extra) {
+            udp_tunnel->set_on_input([this, &input_injector](
+                                         std::span<const std::uint8_t> raw_frames,
+                                         std::uint16_t state_extra) {
+                if (!input_enabled_.load(std::memory_order_relaxed))
+                {
+                    input_injector.release_all();
+                    return;
+                }
                 std::size_t off = 0;
                 bool touch_open = false;
                 while (off + 2 <= raw_frames.size())
@@ -1746,7 +1787,7 @@ namespace tethrlink::win32
             state_.client_name = hello.device_name;
             state_.resolution = std::format("{}×{}", out_w, out_h);
             state_.codec_name = (use_codec == proto::CodecPref::H265) ? "H.265" : "H.264";
-            state_.input_active = want_input;
+            state_.input_active = want_input && input_enabled_.load(std::memory_order_relaxed);
             state_.fps = 0;
             state_.dropped = 0;
             state_.overflows = 0;
@@ -1760,10 +1801,26 @@ namespace tethrlink::win32
             rx_buf.reserve(8192);
             std::array<std::uint8_t, 4096> chunk{};
             bool touch_open = false;
+            bool input_released = false;
 
             while (!stop_.load(std::memory_order_acquire)
                    && !session_stop.load(std::memory_order_acquire))
             {
+                const bool live_input =
+                    want_input && input_enabled_.load(std::memory_order_relaxed);
+                if (!live_input)
+                {
+                    if (!input_released)
+                    {
+                        input_injector.release_all();
+                        touch_open = false;
+                        input_released = true;
+                    }
+                }
+                else
+                {
+                    input_released = false;
+                }
                 WSAPOLLFD pfd{};
                 pfd.fd = conn;
                 pfd.events = POLLRDNORM;
@@ -1815,23 +1872,23 @@ namespace tethrlink::win32
                     switch (type)
                     {
                     case proto::InputType::PointerMotion:
-                        if (want_input && plen == 8)
+                        if (live_input && plen == 8)
                             (void)input_injector.move_to(be_f32(payload), be_f32(payload + 4));
                         break;
                     case proto::InputType::PointerButton:
-                        if (want_input && plen == 2)
+                        if (live_input && plen == 2)
                             (void)input_injector.button(payload[0], payload[1] != 0);
                         break;
                     case proto::InputType::PointerAxis:
-                        if (want_input && plen == 8)
+                        if (live_input && plen == 8)
                             input_injector.axis(be_f32(payload), be_f32(payload + 4));
                         break;
                     case proto::InputType::PointerWheel:
-                        if (want_input && plen == 8)
+                        if (live_input && plen == 8)
                             input_injector.wheel(be_f32(payload), be_f32(payload + 4));
                         break;
                     case proto::InputType::Touch:
-                        if (want_input && plen == 10)
+                        if (live_input && plen == 10)
                         {
                             if (input_injector.touch_event(payload[0], payload[1],
                                                            be_f32(payload + 2), be_f32(payload + 6),
@@ -1842,7 +1899,7 @@ namespace tethrlink::win32
                         }
                         break;
                     case proto::InputType::Keyboard:
-                        if (want_input)
+                        if (live_input)
                         {
                             if (auto cp = input::decode_keyboard(
                                     std::span<const std::uint8_t>(payload, plen));
@@ -1853,7 +1910,7 @@ namespace tethrlink::win32
                         }
                         break;
                     case proto::InputType::KeyHid:
-                        if (want_input)
+                        if (live_input)
                         {
                             if (auto hid = input::decode_key_hid(
                                     std::span<const std::uint8_t>(payload, plen));
@@ -1865,7 +1922,7 @@ namespace tethrlink::win32
                         }
                         break;
                     case proto::InputType::TextInput:
-                        if (want_input && plen > 0)
+                        if (live_input && plen > 0)
                         {
                             (void)input_injector.input_text(
                                 std::string_view(reinterpret_cast<const char *>(payload), plen));
@@ -1904,7 +1961,7 @@ namespace tethrlink::win32
                         }
                         break;
                     case proto::InputType::InputBatch: {
-                        if (!want_input)
+                        if (!live_input)
                             break;
                         std::size_t boff = 0;
                         bool btouch = false;
@@ -2453,6 +2510,7 @@ namespace tethrlink::win32
         end_privacy_session();
         encoder.shutdown();
         capture.shutdown();
+        session_input_negotiated_.store(false, std::memory_order_relaxed);
         {
             std::lock_guard<std::mutex> lock(state_mu_);
             state_.connected = false;

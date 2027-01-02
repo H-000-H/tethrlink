@@ -53,6 +53,14 @@ namespace tethrlink::control
         virtual void set_privacy(bool on) = 0;
 
         /**
+     * 允许/禁止客户端指针、键盘与触控输入。
+     * 与 privacy 一样必须通知后端：Linux 的 handshake 之前完全没读
+     * cfg.touch_enabled，导致界面开关只是改配置，连接仍然能注入输入。
+     * 后端需要更新握手配置，并让当前活跃会话立即停止/恢复注入。
+     */
+        virtual void set_touch_enabled(bool on) = 0;
+
+        /**
      * 当前会话真实在跑的帧率。配置里写的是"下次生效的目标"，两者在
      * 会话中途改配置时会不同 —— 界面必须能区分，否则用户改完滑块
      * 看不见任何变化，只能得出"限制不了帧数"的结论。
