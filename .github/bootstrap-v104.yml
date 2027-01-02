@@ -3,8 +3,7 @@ on:
   push:
     branches: [main]
     paths:
-      - '.github/bootstrap-v104.yml'
-      - '.github/v104.patch.xz.b64'
+      - '.github/bootstrap-trigger'
 permissions:
   contents: write
   actions: write
@@ -19,10 +18,10 @@ jobs:
       - name: Apply source patch and commit
         run: |
           set -euo pipefail
-          base64 -d .github/v104.patch.xz.b64 | xz -d > /tmp/v104.patch
+          cat .github/p1 .github/p2 .github/p3 .github/p4 .github/p5 .github/p6 .github/p7 .github/p8 | base64 -d | xz -d > /tmp/v104.patch
           git apply --index --whitespace=nowarn /tmp/v104.patch
-          rm -f .github/bootstrap-v104.yml .github/v104.patch.xz.b64
-          git rm -q --cached .github/bootstrap-v104.yml .github/v104.patch.xz.b64 || true
+          rm -f .github/bootstrap-v104.yml .github/bootstrap-trigger .github/v104.patch.xz.b64 .github/p1 .github/p2 .github/p3 .github/p4 .github/p5 .github/p6 .github/p7 .github/p8
+          git rm -q --cached .github/bootstrap-v104.yml .github/bootstrap-trigger .github/v104.patch.xz.b64 .github/p1 .github/p2 .github/p3 .github/p4 .github/p5 .github/p6 .github/p7 .github/p8 || true
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git add -A
