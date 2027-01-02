@@ -4,6 +4,7 @@
 
 #include "core/control.hh"
 #include "ui/page_helpers.hh"
+#include "ui/pages_client.hh"
 #include "ui/qrcode.hh"
 #include "ui/server_theme.hh"
 #include "ui/server_widgets.hh"
@@ -140,16 +141,24 @@ namespace tl
         {
             auto *brandHost = new QWidget;
             auto *bh = new QHBoxLayout(brandHost);
-            bh->setContentsMargins(8, 0, 4, 22);
+            bh->setContentsMargins(8, 0, 4, 18);
             auto *bt = new QLabel(QStringLiteral("TethrLink"), brandHost);
             bt->setObjectName(QStringLiteral("brandTitle"));
             bh->addWidget(bt, 1);
             bh->addWidget(
-                new ui::Chip(QStringLiteral("服务端"), ui::Chip::Tone::Neutral, brandHost), 0,
+                new ui::Chip(QStringLiteral("桌面端"), ui::Chip::Tone::Neutral, brandHost), 0,
                 Qt::AlignVCenter);
             sv->addWidget(brandHost);
         }
 
+        auto addSideCap = [side, sv](const QString &text, int topPad) {
+            auto *cap = new QLabel(text, side);
+            cap->setObjectName(QStringLiteral("statCaption"));
+            cap->setContentsMargins(10, topPad, 8, 4);
+            sv->addWidget(cap);
+        };
+
+        addSideCap(QStringLiteral("本机共享"), 0);
         const ui::Icon dummyIcons[] = {ui::Icon::Overview, ui::Icon::Display, ui::Icon::Input,
                                        ui::Icon::Key, ui::Icon::Pulse};
         for (int i = 0; i < 5; ++i)
@@ -158,6 +167,14 @@ namespace tl
             sv->addWidget(b);
             nav_.append(b);
             connect(b, &QAbstractButton::clicked, this, [this, i] { switchSection(i); });
+        }
+
+        addSideCap(QStringLiteral("远程控制"), 14);
+        {
+            auto *cb = new ui::NavButton(ui::Icon::Play, QStringLiteral("远控电脑"), side);
+            sv->addWidget(cb);
+            nav_.append(cb);
+            connect(cb, &QAbstractButton::clicked, this, [this] { switchSection(5); });
         }
         sv->addStretch(1);
 
@@ -216,9 +233,25 @@ namespace tl
         buildInputPage();
         buildPairingPage();
         buildDiagPage();
+        buildClientPage();
 
         switchSection(0);
         refreshPairing();
+    }
+
+    void ServerWindow::buildClientPage()
+    {
+        clientPage_ = new ClientWorkspace(stack_);
+        connect(clientPage_, &ClientWorkspace::logLine, this,
+                [this](const QString &line) { appendLog(line); });
+        stack_->addWidget(clientPage_);
+    }
+
+    void ServerWindow::connectRemote(const QString &host, quint16 port, const QByteArray &psk)
+    {
+        switchSection(5);
+        if (clientPage_)
+            clientPage_->connectTo(host, port, psk);
     }
 
     void ServerWindow::updateThemeBtnText()

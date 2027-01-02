@@ -1,6 +1,6 @@
 #pragma once
 
-#include "core/crypto.hh"
+#include "client/crypto.hh"
 
 #include <QByteArray>
 #include <QObject>

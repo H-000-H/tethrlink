@@ -1,4 +1,4 @@
-#include "core/clipboard.hh"
+#include "client/clipboard.hh"
 
 #include <QClipboard>
 #include <QDebug>

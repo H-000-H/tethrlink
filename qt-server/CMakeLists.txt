@@ -41,11 +41,30 @@ set(QT_COMMON_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../qt-common"
     CACHE PATH "公共 Qt 组件源码根目录")
 
 find_package(Qt6 REQUIRED COMPONENTS Core Widgets Network)
+find_package(Qt6 QUIET COMPONENTS Multimedia)
+
+# 客户端视频解码与加密依赖：
+#   · Linux / Unix：OpenSSL::Crypto + FFmpeg（支持 H.264 / H.265 / AV1 / JPEG）
+#   · Windows：零外部依赖（CNG bcrypt + Media Foundation H.264/HEVC + Qt JPEG；
+#     若显式传入 FFMPEG_ROOT 也可启用 FFmpeg）。
+set(TL_HAVE_FFMPEG FALSE)
 if(NOT WIN32)
-    find_package(PkgConfig QUIET)
-    if(PkgConfig_FOUND)
-        # 二维码：有 libqrencode 就本地生成，没有也不阻断构建（控件会显示占位文案）
-        pkg_check_modules(QRENCODE IMPORTED_TARGET libqrencode)
+    find_package(OpenSSL REQUIRED)
+    find_package(PkgConfig REQUIRED)
+    pkg_check_modules(QRENCODE IMPORTED_TARGET libqrencode)
+    pkg_check_modules(FFMPEG REQUIRED IMPORTED_TARGET
+        libavcodec libavformat libavutil libswscale)
+    set(TL_HAVE_FFMPEG TRUE)
+else()
+    set(FFMPEG_ROOT "" CACHE PATH "可选 FFmpeg 安装根目录（留空则使用 Windows Media Foundation）")
+    if(FFMPEG_ROOT)
+        find_path(AVCODEC_INCLUDE_DIR libavcodec/avcodec.h HINTS "${FFMPEG_ROOT}/include")
+        find_library(AVCODEC_LIBRARY NAMES avcodec HINTS "${FFMPEG_ROOT}/lib")
+        find_library(AVUTIL_LIBRARY NAMES avutil HINTS "${FFMPEG_ROOT}/lib")
+        find_library(SWSCALE_LIBRARY NAMES swscale HINTS "${FFMPEG_ROOT}/lib")
+        if(AVCODEC_INCLUDE_DIR AND AVCODEC_LIBRARY AND AVUTIL_LIBRARY AND SWSCALE_LIBRARY)
+            set(TL_HAVE_FFMPEG TRUE)
+        endif()
     endif()
 endif()
 
@@ -85,6 +104,24 @@ add_executable(tethrlink-server ${TL_GUI_FLAG}
     src/mainwindow.hh
     src/core/control.cc
     src/core/control.hh
+    src/client/clipboard.cc
+    src/client/clipboard.hh
+    src/client/crypto.cc
+    src/client/crypto.hh
+    src/client/decoder.cc
+    src/client/decoder.hh
+    src/client/netcheck.cc
+    src/client/netcheck.hh
+    src/client/p2p.cc
+    src/client/p2p.hh
+    src/client/protocol.cc
+    src/client/protocol.hh
+    src/client/rudp.cc
+    src/client/rudp.hh
+    src/client/session.cc
+    src/client/session.hh
+    src/client/udptransport.cc
+    src/client/udptransport.hh
     src/ui/qrcode.cc
     src/ui/qrcode.hh
     src/ui/qrcodegen.cc
@@ -92,6 +129,10 @@ add_executable(tethrlink-server ${TL_GUI_FLAG}
     src/ui/page_helpers.hh
     src/ui/pages_primary.cc
     src/ui/pages_control.cc
+    src/ui/pages_client.cc
+    src/ui/pages_client.hh
+    src/ui/streamview.cc
+    src/ui/streamview.hh
     src/ui/server_theme.cc
     src/ui/server_theme.hh
     src/ui/server_widgets.cc
@@ -111,6 +152,24 @@ target_link_libraries(tethrlink-server PRIVATE
     log_component
     Qt6::Core Qt6::Widgets Qt6::Network
 )
+
+if(Qt6Multimedia_FOUND)
+    target_link_libraries(tethrlink-server PRIVATE Qt6::Multimedia)
+    target_compile_definitions(tethrlink-server PRIVATE TETHRLINK_HAVE_MULTIMEDIA=1)
+endif()
+
+if(WIN32)
+    target_link_libraries(tethrlink-server PRIVATE bcrypt mfplat mfuuid ole32)
+    if(TL_HAVE_FFMPEG)
+        target_include_directories(tethrlink-server PRIVATE "${AVCODEC_INCLUDE_DIR}")
+        target_link_libraries(tethrlink-server PRIVATE
+            "${AVCODEC_LIBRARY}" "${AVUTIL_LIBRARY}" "${SWSCALE_LIBRARY}")
+        target_compile_definitions(tethrlink-server PRIVATE TETHRLINK_HAVE_FFMPEG=1)
+    endif()
+else()
+    target_link_libraries(tethrlink-server PRIVATE OpenSSL::Crypto PkgConfig::FFMPEG)
+    target_compile_definitions(tethrlink-server PRIVATE TETHRLINK_HAVE_FFMPEG=1)
+endif()
 
 if (QRENCODE_FOUND)
     target_link_libraries(tethrlink-server PRIVATE PkgConfig::QRENCODE)

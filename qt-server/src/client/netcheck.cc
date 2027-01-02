@@ -1,4 +1,4 @@
-#include "core/netcheck.hh"
+#include "client/netcheck.hh"
 
 #include <QNetworkAddressEntry>
 #include <QNetworkInterface>

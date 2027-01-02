@@ -7,7 +7,6 @@ on:
     paths:
       - 'server-cpp/**'
       - 'qt-server/**'
-      - 'qt-client/**'
       - 'qt-common/**'
       - 'packaging/**'
       - '.github/workflows/build-linux-packages.yml'

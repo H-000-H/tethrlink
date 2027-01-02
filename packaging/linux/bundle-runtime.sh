@@ -5,7 +5,7 @@
 # 目标机器无需再装 qt6/gstreamer/ffmpeg 等“奇怪的东西”。
 #
 # 用法：packaging/linux/bundle-runtime.sh <stage 目录>
-# 约定 stage 目录里已有 usr/bin/tethrlink-core|tethrlink-server|tethrlink-qt。
+# 约定 stage 目录里已有 usr/bin/tethrlink-core|tethrlink-server。
 set -euo pipefail
 
 stage="${1:?用法: bundle-runtime.sh <stage>}"
@@ -20,7 +20,7 @@ rm -rf "$opt"
 mkdir -p "$opt/bin" "$opt/lib" "$opt/qtplugins" "$opt/gst" "$opt/libexec/gstreamer-1.0"
 
 # ── 1. 收二进制并生成 /usr/bin 包装脚本 ──────────────────────────────────────
-for name in tethrlink-core tethrlink-server tethrlink-qt; do
+for name in tethrlink-core tethrlink-server; do
     bin="$stage/usr/bin/$name"
     [[ -f "$bin" ]] || continue
     cp -a "$bin" "$opt/bin/$name"

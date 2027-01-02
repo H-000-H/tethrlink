@@ -19,6 +19,10 @@
 #include "platform/win32/win32_control.hh"
 #include "platform/win32/win32_server.hh"
 
+#ifndef TETHRLINK_VERSION
+#define TETHRLINK_VERSION "0.0.0"
+#endif
+
 namespace
 {
     tethrlink::win32::MirrorServer *g_server = nullptr;
@@ -46,7 +50,8 @@ namespace
         std::println("  --codec=h264|h265    首选编码器（默认 h264）");
         std::println("  --psk=SECRET         共享密钥（至少 16 字节，亦可设 TETHRLINK_PSK）");
         std::println("  --no-udp             关闭 UDP 直推，强制走 TCP");
-        std::println("  --install-autostart  安装开机自启动（系统服务，锁屏/登录界面可运行并输入密码）");
+        std::println(
+            "  --install-autostart  安装开机自启动（系统服务，锁屏/登录界面可运行并输入密码）");
         std::println("  --uninstall-autostart 卸载开机自启动");
         std::println("  --autostart-status   查看开机自启动状态");
         std::println("  --screen-off         只关闭内屏背光并保持服务在线（不会让主机睡眠）");
@@ -64,6 +69,11 @@ int main(int argc, char **argv)
     if (argc >= 2)
     {
         const std::string_view a1(argv[1]);
+        if (a1 == "--version" || a1 == "-v")
+        {
+            std::println("TethrLink Core {}", TETHRLINK_VERSION);
+            return 0;
+        }
         if (a1 == "--service")
             return tethrlink::win32::service_run();
         if (a1 == "--install-autostart")
@@ -168,6 +178,6 @@ int main(int argc, char **argv)
     g_server = nullptr;
     (void)timeEndPeriod(1);
     return rc;
-}
+}  // namespace int main(intargc,char**argv)
 
 #endif  // _WIN32

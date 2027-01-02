@@ -19,6 +19,7 @@ class QLabel;
 
 namespace tl
 {
+    class ClientWorkspace;
     class Control;
 
     namespace ui
@@ -39,6 +40,7 @@ namespace tl
         explicit ServerWindow(QWidget *parent = nullptr);
 
         void setSection(int index) { switchSection(index); }
+        void connectRemote(const QString &host, quint16 port, const QByteArray &psk = {});
         void toggleService();
         void appendExternalLog(const QString &line) { appendLog(line); }
         void setUpdaterBusy(bool busy);
@@ -56,6 +58,7 @@ namespace tl
         void buildInputPage();
         void buildPairingPage();
         void buildDiagPage();
+        void buildClientPage();
         void switchSection(int index);
         void setRunning(bool on);
         void refreshPairing();
@@ -133,6 +136,7 @@ namespace tl
         QPlainTextEdit *log_ = nullptr;
 
         Control *control_ = nullptr;
+        ClientWorkspace *clientPage_ = nullptr;
         bool running_ = false;
         bool autoStarted_ = false;
         bool connected_ = false;

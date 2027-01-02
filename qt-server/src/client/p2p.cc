@@ -1,4 +1,4 @@
-#include "core/p2p.hh"
+#include "client/p2p.hh"
 
 #include <QDateTime>
 #include <QNetworkInterface>

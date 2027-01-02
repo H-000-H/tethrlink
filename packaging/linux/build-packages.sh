@@ -29,8 +29,8 @@ stage="$root/packaging/linux/stage"
 rm -rf "$stage"
 mkdir -p "$stage"
 
-echo "== 构建三端 (CC=$cc_bin CXX=$cxx_bin) =="
-for entry in "server-cpp:tethrlink-server" "qt-server:tethrlink-server" "qt-client:tethrlink-qt"; do
+echo "== 构建桌面端与核心 (CC=$cc_bin CXX=$cxx_bin) =="
+for entry in "server-cpp:tethrlink-server" "qt-server:tethrlink-server"; do
     d="${entry%%:*}"
     target="${entry##*:}"
     bdir="$root/$d/build"
@@ -55,7 +55,7 @@ bash "$root/packaging/linux/bundle-runtime.sh" "$stage"
 tar_stage="$root/packaging/linux/stage-tar"
 rm -rf "$tar_stage"
 mkdir -p "$tar_stage"
-cp -f "$stage/opt/tethrlink/bin/tethrlink-core" "$stage/opt/tethrlink/bin/tethrlink-server" "$stage/opt/tethrlink/bin/tethrlink-qt" "$tar_stage/"
+cp -f "$stage/opt/tethrlink/bin/tethrlink-core" "$stage/opt/tethrlink/bin/tethrlink-server" "$tar_stage/"
 tar -C "$tar_stage" -czf "$out_dir/tethrlink-linux-x64.tar.gz" .
 rm -rf "$tar_stage"
 echo "生成：$out_dir/tethrlink-linux-x64.tar.gz"
@@ -79,8 +79,8 @@ Maintainer: TethrLink <noreply@example.com>
 Depends: $depends
 Description: TethrLink - 把平板当作第二块显示器
  GNOME/Wayland 下新建虚拟屏，编码后通过 TCP/UDP 推到客户端；支持输入注入、
- 音频回传与跨设备剪贴板。包含服务端界面（tethrlink-server）、C++ 后端
- （tethrlink-core）与桌面客户端（tethrlink-qt）。
+ 音频回传与跨设备剪贴板。包含统一桌面端（tethrlink-server，集成服务端与远控客户端）
+ 与 C++ 后端核心（tethrlink-core）。
 EOF
 
 chmod 0755 "$stage/DEBIAN"
@@ -108,8 +108,8 @@ AutoProv:       no
 Requires:       glibc, mesa-libGL, mesa-libEGL, libva, pipewire-libs
 
 %description
-GNOME/Wayland 下新建虚拟屏，编码后推到平板客户端；支持输入注入、音频回传与跨设备剪贴板。
-包含服务端界面（tethrlink-server）、C++ 后端（tethrlink-core）与桌面客户端（tethrlink-qt）。
+GNOME/Wayland 下新建虚拟屏，编码后推到平板或桌面客户端；支持输入注入、音频回传与跨设备剪贴板。
+包含统一桌面端（tethrlink-server，集成服务端与远控客户端）与 C++ 后端核心（tethrlink-core）。
 
 %prep
 # 预编译二进制打包，无需 prep
@@ -126,11 +126,8 @@ cp -a "$stage"/usr "$stage"/opt %{buildroot}/
 /opt/tethrlink
 /usr/bin/tethrlink-core
 /usr/bin/tethrlink-server
-/usr/bin/tethrlink-qt
 /usr/share/applications/tethrlink-server.desktop
-/usr/share/applications/tethrlink.desktop
 /usr/share/icons/hicolor/scalable/apps/tethrlink-server.svg
-/usr/share/icons/hicolor/scalable/apps/tethrlink-qt.svg
 
 %changelog
 * Wed Dec 30 2026 TethrLink <noreply@example.com> - $ver-1

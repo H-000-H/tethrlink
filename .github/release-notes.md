@@ -10,6 +10,10 @@
 
 ### What's new in __TAG__
 
+- **Unified desktop app: Remote-control client integrated into `TethrLink Server`**
+  - Merged the standalone Qt desktop client (`qt-client`) directly into `tethrlink-server` (new **Remote Control → Remote PC** sidebar workspace) with a single cross-platform binary on both Linux (OpenSSL + FFmpeg) and Windows (zero-dependency CNG + Media Foundation H.264/HEVC).
+  - Fixed fixed-width 64-byte `TLHELO` handshake framing, safe teardown on exit, UDP packet-loss keyframe recovery (`keyframeNeeded` → `requestKeyframe`), and Windows `tethrlink-core.exe --version` reporting.
+
 - **Android: Auto-enable privacy screen on connect**
   - Added a new **"Auto privacy screen on connect"** switch in Settings → Overview → Behaviour (default off). When enabled, the client automatically requests host privacy mode as soon as the encrypted session connects, and host display restores automatically on disconnect.
 
@@ -39,11 +43,11 @@
 
 | Platform | File | Notes |
 |---|---|---|
-| Linux Debian / Ubuntu | `tethrlink-__VER__-linux-amd64.deb` | Server + Qt UI + desktop client |
-| Linux Fedora / RHEL | `tethrlink-__VER__-linux-x86_64.rpm` | Server + Qt UI + desktop client |
-| Linux Arch | `tethrlink-__VER__-linux-x86_64.pkg.tar.zst` | Server + Qt UI + desktop client |
+| Linux Debian / Ubuntu | `tethrlink-__VER__-linux-amd64.deb` | Server + integrated desktop remote-control UI |
+| Linux Fedora / RHEL | `tethrlink-__VER__-linux-x86_64.rpm` | Server + integrated desktop remote-control UI |
+| Linux Arch | `tethrlink-__VER__-linux-x86_64.pkg.tar.zst` | Server + integrated desktop remote-control UI |
 | Linux (self-update) | `tethrlink-__VER__-linux-x64.tar.gz` | Slim binaries archive used by server self-update |
-| Windows x64 | `tethrlink-__VER__-windows-x64.exe` | Single-file NSIS installer (`tethrlink-server.exe` + `tethrlink-core.exe`) |
+| Windows x64 | `tethrlink-__VER__-windows-x64.exe` | Single-file NSIS installer (`tethrlink-server.exe` with integrated client + `tethrlink-core.exe`) |
 | Android | `tethrlink-__VER__-android.apk` | Tablet client (arm64-v8a) |
 
 ### Installation
@@ -63,6 +67,10 @@
 **TethrLink __TAG__**：低延迟跨平台扩展屏 / 镜像投屏套件。把 Android 平板或另一台电脑变成 Linux（GNOME Wayland）/ Windows 主机的第二块屏幕，画面、声音、鼠标、原生多点触控、键盘 / 输入法、剪贴板和系统控制双向打通。
 
 ### __TAG__ 本次改进
+
+- **桌面端一体化：远控客户端直接集成进 `TethrLink 服务端`**
+  - 将原独立 Qt 桌面客户端（`qt-client`）直接合入 `tethrlink-server`（侧栏新增「远程控制 → 远控电脑」工作区），Linux（OpenSSL + FFmpeg）与 Windows（零外部依赖 CNG + Media Foundation H.264/HEVC）统一单应用维护。
+  - 修复桌面端 `TLHELO` 固定 64 字节名称握手帧、退出析构崩溃、UDP 丢帧关键帧请求恢复（`keyframeNeeded` → `requestKeyframe`），以及 Windows `tethrlink-core.exe --version` 输出。
 
 - **安卓新增「连接后自动开启隐私屏」功能键**
   - 在设置页「概览」→「行为」分组新增 **「连接后自动开启隐私屏」** 开关（默认关闭）。开启后进入投屏即自动请求熄灭电脑屏幕（画面与声音继续），断开后自动恢复。
@@ -93,11 +101,11 @@
 
 | 平台 | 文件 | 说明 |
 |---|---|---|
-| Linux Debian / Ubuntu | `tethrlink-__VER__-linux-amd64.deb` | 服务端 + Qt 界面 + 桌面客户端 |
-| Linux Fedora / RHEL | `tethrlink-__VER__-linux-x86_64.rpm` | 服务端 + Qt 界面 + 桌面客户端 |
-| Linux Arch | `tethrlink-__VER__-linux-x86_64.pkg.tar.zst` | 服务端 + Qt 界面 + 桌面客户端 |
+| Linux Debian / Ubuntu | `tethrlink-__VER__-linux-amd64.deb` | 服务端 + 集成远控客户端 Qt 界面 |
+| Linux Fedora / RHEL | `tethrlink-__VER__-linux-x86_64.rpm` | 服务端 + 集成远控客户端 Qt 界面 |
+| Linux Arch | `tethrlink-__VER__-linux-x86_64.pkg.tar.zst` | 服务端 + 集成远控客户端 Qt 界面 |
 | Linux 自升级包 | `tethrlink-__VER__-linux-x64.tar.gz` | 服务端自升级用精简可执行文件 |
-| Windows x64 | `tethrlink-__VER__-windows-x64.exe` | 单文件安装包（`tethrlink-server.exe` + `tethrlink-core.exe`） |
+| Windows x64 | `tethrlink-__VER__-windows-x64.exe` | 单文件安装包（集成远控 `tethrlink-server.exe` + `tethrlink-core.exe`） |
 | Android | `tethrlink-__VER__-android.apk` | 平板客户端（arm64-v8a） |
 
 ### 安装提示

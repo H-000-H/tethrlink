@@ -7,7 +7,6 @@ on:
     paths:
       - 'server-cpp/**'
       - 'qt-server/**'
-      - 'qt-client/src/ui/**'
       - 'qt-common/**'
       - '.github/workflows/build-windows.yml'
 

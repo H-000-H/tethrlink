@@ -1,10 +1,14 @@
-#include "core/session.hh"
+#include "client/session.hh"
 
+#ifdef TETHRLINK_HAVE_MULTIMEDIA
 #include <QAudioDevice>
 #include <QAudioFormat>
+#include <QMediaDevices>
+#endif
+#include <QHostInfo>
 #include <QJsonDocument>
 #include <QJsonObject>
-#include <QMediaDevices>
+#include <QNetworkProxy>
 #include <QRandomGenerator>
 #include <QtEndian>
 #include <cmath>
@@ -13,6 +17,9 @@ namespace tl
 {
     namespace
     {
+        constexpr quint16 kFingerprintPort = 8767;
+        constexpr int kFingerprintTimeoutMs = 900;
+
         QByteArray randomBytes(int n)
         {
             QByteArray out(n, '\0');
@@ -39,19 +46,57 @@ namespace tl
         connect(&extTimer_, &QTimer::timeout, this, [this] {
             if (sock_.state() != QAbstractSocket::ConnectedState)
                 return;
-            // 必须与 hello 分两次写：服务端第一条 recv 的缓冲是 94 字节，
-            // 挤在一起会被整块吞掉，扩展块永远读不到 → TLREJ_
             sock_.write(proto::buildExtension({opt_.caps, opt_.fps, opt_.mirror, opt_.bitrateKbps,
                                                opt_.width, opt_.height, opt_.codecPref,
                                                clientNonce_, opt_.connect}));
             sock_.flush();
-            emit logLine(QStringLiteral("扩展块已发送（cap_len=79，tag=%1）")
+            emit logLine(QStringLiteral("[客户端] 扩展块已发送（tag=%1）")
                              .arg(QString::fromLatin1(proto::kClientTag)));
         });
 
         connect(&sock_, &QTcpSocket::connected, this, &Session::onConnected);
         connect(&sock_, &QTcpSocket::readyRead, this, &Session::onReadyRead);
         connect(&sock_, &QTcpSocket::errorOccurred, this, &Session::onSocketError);
+
+        connect(&audioSock_, &QTcpSocket::connected, this, &Session::onAudioConnected);
+        connect(&audioSock_, &QTcpSocket::readyRead, this, &Session::onAudioReadyRead);
+
+        fpSock_.setProxy(QNetworkProxy(QNetworkProxy::NoProxy));
+        fpTimer_.setSingleShot(true);
+        connect(&fpSock_, &QUdpSocket::readyRead, this, [this] {
+            while (fpSock_.hasPendingDatagrams())
+            {
+                QByteArray buf(int(fpSock_.pendingDatagramSize()), '\0');
+                fpSock_.readDatagram(buf.data(), buf.size());
+                if (!probingFp_)
+                    continue;
+                const auto doc = QJsonDocument::fromJson(buf);
+                if (!doc.isObject())
+                    continue;
+                const QString hex = doc.object().value(QStringLiteral("connect")).toString();
+                if (hex.size() == proto::kConnectLen * 2)
+                {
+                    opt_.connect = QByteArray::fromHex(hex.toLatin1());
+                    probingFp_ = false;
+                    fpTimer_.stop();
+                    emit logLine(QStringLiteral("[客户端] 已获取目标机器指纹（UDP 8767）"));
+                    beginTcpConnect();
+                    return;
+                }
+            }
+        });
+        connect(&fpTimer_, &QTimer::timeout, this, [this] {
+            if (!probingFp_)
+                return;
+            probingFp_ = false;
+            if (opt_.connect.size() != proto::kConnectLen)
+            {
+                setState(State::Error,
+                         QStringLiteral("取不到 %1 的机器指纹（UDP 8767 无应答）").arg(opt_.host));
+                return;
+            }
+            beginTcpConnect();
+        });
 
         heartbeat_.setInterval(10'000);
         connect(&heartbeat_, &QTimer::timeout, this, [this] {
@@ -62,15 +107,12 @@ namespace tl
         clipboard_ = std::make_unique<ClipboardSync>(this);
         connect(clipboard_.get(), &ClipboardSync::logLine, this, &Session::logLine);
 
-        // UDP 直连：帧从这里进来时，TCP 那条流只当备用（服务端仍在往里
-        // 写，客户端只是不再读它来喂解码器 —— 见 onUdpFrame 的注释）。
         udp_ = std::make_unique<UdpTransport>(this);
         connect(udp_.get(), &UdpTransport::logLine, this, &Session::logLine);
         connect(udp_.get(), &UdpTransport::frameReady, this, &Session::onUdpFrame);
+        connect(udp_.get(), &UdpTransport::keyframeNeeded, this, &Session::requestKeyframe);
         connect(udp_.get(), &UdpTransport::lost, this, [this] {
-            // UDP 断了就退回 TCP：服务端同一时间只往一处写，所以这个
-            // 回调目前是"彻底断开"的同义词，不是"切换回 TCP"。
-            emit logLine(QStringLiteral("UDP 链路静默超时，会话中断"));
+            emit logLine(QStringLiteral("[客户端] UDP 链路静默超时，会话中断"));
             setState(State::Error, QStringLiteral("UDP 链路已断"));
         });
 
@@ -111,7 +153,7 @@ namespace tl
         state_ = s;
         emit stateChanged(s, detail);
         if (!detail.isEmpty())
-            emit logLine(detail);
+            emit logLine(QStringLiteral("[客户端] ") + detail);
     }
 
     void Session::start(const SessionOptions &opt)
@@ -124,37 +166,75 @@ namespace tl
         codec_ = 0;
 
         if (opt_.deviceName.isEmpty())
-            opt_.deviceName = QStringLiteral("Qt-Client");
+            opt_.deviceName = QStringLiteral("TethrLink-Desktop");
         clientNonce_ = randomBytes(proto::kNonceLen);
 
         setState(State::Connecting, QStringLiteral("连接 %1:%2 …").arg(opt_.host).arg(opt_.port));
+        if (opt_.connect.size() != proto::kConnectLen)
+            probeFingerprintAndConnect();
+        else
+            beginTcpConnect();
+    }
+
+    void Session::probeFingerprintAndConnect()
+    {
+        QHostAddress addr(opt_.host);
+        if (addr.isNull())
+        {
+            const QHostInfo info = QHostInfo::fromName(opt_.host);
+            for (const QHostAddress &a : info.addresses())
+            {
+                if (a.protocol() == QAbstractSocket::IPv4Protocol)
+                {
+                    addr = a;
+                    break;
+                }
+            }
+        }
+        if (addr.isNull())
+        {
+            setState(State::Error, QStringLiteral("无法解析目标地址：%1").arg(opt_.host));
+            return;
+        }
+        if (fpSock_.state() == QAbstractSocket::UnconnectedState)
+            (void)fpSock_.bind(QHostAddress::AnyIPv4, 0);
+        probingFp_ = true;
+        fpSock_.writeDatagram(QByteArrayLiteral("TLDISC"), addr, kFingerprintPort);
+        fpTimer_.start(kFingerprintTimeoutMs);
+    }
+
+    void Session::beginTcpConnect()
+    {
+        sock_.setSocketOption(QAbstractSocket::LowDelayOption, 1);
         sock_.connectToHost(opt_.host, opt_.port);
     }
 
     void Session::stop()
     {
+        probingFp_ = false;
+        fpTimer_.stop();
         heartbeat_.stop();
         extTimer_.stop();
         if (sock_.state() != QAbstractSocket::UnconnectedState)
             sock_.abort();
         if (audioSock_.state() != QAbstractSocket::UnconnectedState)
             audioSock_.abort();
-        // 剪贴板随会话一起收：断开后还把本地剪贴板往一个死连接推没有意义
         if (clipboard_)
             clipboard_->stop();
-        // UDP 要先停：它一停就不再往上层丢帧，避免 stop() 之后还摸到
-        // 已经 reset 的 verifier_。
         if (udp_)
             udp_->stop();
+#ifdef TETHRLINK_HAVE_MULTIMEDIA
         if (audioSink_)
         {
             audioSink_->stop();
             audioSink_.reset();
             audioDev_ = nullptr;
         }
+#endif
         cryptor_.reset();
         verifier_.reset();
         audioVerifier_.reset();
+        audioRx_.clear();
         udpOpen_ = false;
         if (state_ != State::Idle)
             setState(State::Idle, QStringLiteral("已断开"));
@@ -162,28 +242,82 @@ namespace tl
 
     void Session::onConnected()
     {
+        sock_.setSocketOption(QAbstractSocket::LowDelayOption, 1);
         QByteArray devId(16, '\0');
         for (int i = 0; i < 16; ++i)
             devId[i] = char(QRandomGenerator::global()->bounded(256));
 
-        sock_.write(
-            proto::buildHello({devId, opt_.screen.width(), opt_.screen.height(), opt_.deviceName}));
+        // 固定 94 字节 TLHELO + TLX1 扩展块一次写出（对齐 Android HelloMessage.kt，零 120ms 等待）。
+        QByteArray hello =
+            proto::buildHello({devId, opt_.screen.width(), opt_.screen.height(), opt_.deviceName});
+        hello += proto::buildExtension({opt_.caps, opt_.fps, opt_.mirror, opt_.bitrateKbps,
+                                        opt_.width, opt_.height, opt_.codecPref, clientNonce_,
+                                        opt_.connect});
+        sock_.write(hello);
         sock_.flush();
-        setState(State::Handshaking, QStringLiteral("握手：已发送 TLHELO (%1×%2)")
+        setState(State::Handshaking, QStringLiteral("握手：已发送 TLHELO+TLX1 (%1×%2)")
                                          .arg(opt_.screen.width())
                                          .arg(opt_.screen.height()));
-        extTimer_.start(120);
     }
 
     void Session::onSocketError()
     {
-        if (state_ == State::Idle)
-            return;
-        // 主动 abort（例如"要求仅 UDP 但打洞失败"）并不是网络出错，
-        // 不该让 Qt 的原始错误串盖掉我们刚给出的、说得清原因的那句。
-        if (state_ == State::Error)
+        if (state_ == State::Idle || state_ == State::Error)
             return;
         setState(State::Error, QStringLiteral("连接错误：%1").arg(sock_.errorString()));
+    }
+
+    void Session::onAudioConnected()
+    {
+        // 5 字节魔数 TLAU1 + 16 字节客户端随机数（与服务端 audio_server.cc 对齐）
+        audioSock_.write(QByteArrayLiteral("TLAU1") + audioNonce_);
+        audioSock_.flush();
+    }
+
+    void Session::onAudioReadyRead()
+    {
+        audioRx_ += audioSock_.readAll();
+        if (!audioVerifier_)
+        {
+            if (audioRx_.size() < 16)
+                return;
+            const QByteArray nonce = audioRx_.left(16);
+            audioRx_.remove(0, 16);
+            const auto keys = crypto::derive(opt_.psk, audioNonce_, nonce);
+            audioVerifier_ = std::make_unique<crypto::Verifier>(keys);
+
+#ifdef TETHRLINK_HAVE_MULTIMEDIA
+            QAudioFormat fmt;
+            fmt.setSampleRate(48000);
+            fmt.setChannelCount(2);
+            fmt.setSampleFormat(QAudioFormat::Int16);
+            const QAudioDevice dev = QMediaDevices::defaultAudioOutput();
+            if (!dev.isNull())
+            {
+                audioSink_ = std::make_unique<QAudioSink>(dev, fmt);
+                audioDev_ = audioSink_->start();
+            }
+#endif
+        }
+        while (audioRx_.size() >= 4)
+        {
+            const quint32 len =
+                qFromBigEndian<quint32>(reinterpret_cast<const uchar *>(audioRx_.constData()));
+            if (audioRx_.size() < int(4 + len))
+                break;
+            const QByteArray body = audioRx_.mid(4, int(len));
+            audioRx_.remove(0, int(4 + len));
+            if (body.size() < crypto::kIvLen + crypto::kTagLen)
+                continue;
+            QByteArray pcm;
+            if (audioVerifier_->open(body.left(12), body.mid(12, 16), body.mid(28), &pcm))
+            {
+#ifdef TETHRLINK_HAVE_MULTIMEDIA
+                if (audioDev_)
+                    audioDev_->write(pcm);
+#endif
+            }
+        }
     }
 
     void Session::onReadyRead()
@@ -194,9 +328,6 @@ namespace tl
 
         if (state_ != State::Streaming)
         {
-            // 用 handshake_ 而不是 chunk：parseReply 会把应答头和坐标行
-            // 就地摘掉，多出来的字节（首帧）就留在 handshake_ 里。用
-            // chunk 会把这些字节漏掉。
             handshake_ += chunk;
             QByteArray magic;
             auto reply = proto::parseReply(handshake_, &magic);
@@ -217,12 +348,10 @@ namespace tl
                 return;
             }
 
-            // 应答尾部回显的 connect 必须和我们发出去的一致：不一致说明
-            // 应答者不是广播里那台机器（中间人 / 连错机器），直接失败。
             if (reply->serverConnect != opt_.connect)
             {
                 setState(State::Error,
-                         QStringLiteral("connect 校验失败：应答方不是广播里的那台机器"));
+                         QStringLiteral("connect 校验失败：应答方与目标机器指纹不符"));
                 sock_.abort();
                 return;
             }
@@ -230,8 +359,8 @@ namespace tl
             streamSize_ = QSize(reply->width, reply->height);
             codec_ = reply->codec;
 
-            auto keys = crypto::derive(opt_.psk, clientNonce_, reply->serverNonce);
-            keys_ = keys;  // UDP 那条路要自己封包，得留一份
+            const auto keys = crypto::derive(opt_.psk, clientNonce_, reply->serverNonce);
+            keys_ = keys;
             verifier_ = std::make_unique<crypto::Verifier>(keys);
             cryptor_ = std::make_unique<crypto::Cryptor>(keys);
 
@@ -246,69 +375,25 @@ namespace tl
                          .arg(reply->inputNegotiated ? QStringLiteral("，输入已协商") :
                                                        QStringLiteral("，仅视频")));
 
-            // 音频通道：独立端口，失败不影响视频
+#ifdef TETHRLINK_HAVE_MULTIMEDIA
             const quint16 audioPort = quint16(opt_.port + 3);
             audioNonce_ = randomBytes(16);
+            audioRx_.clear();
+            audioVerifier_.reset();
             audioSock_.abort();
             audioSock_.connectToHost(opt_.host, audioPort);
-            connect(&audioSock_, &QTcpSocket::connected, this, [this] {
-                audioSock_.write(QByteArray("TLAU1", 4) + audioNonce_);
-                audioSock_.flush();
-            });
-            connect(&audioSock_, &QTcpSocket::readyRead, this, [this] {
-                audioRx_ += audioSock_.readAll();
-                if (!audioVerifier_)
-                {
-                    if (audioRx_.size() < 16)
-                        return;
-                    QByteArray nonce = audioRx_.left(16);
-                    audioRx_.remove(0, 16);
-                    auto keys = crypto::derive(opt_.psk, audioNonce_, nonce);
-                    audioVerifier_ = std::make_unique<crypto::Verifier>(keys);
+#endif
 
-                    QAudioFormat fmt;
-                    fmt.setSampleRate(48000);
-                    fmt.setChannelCount(2);
-                    fmt.setSampleFormat(QAudioFormat::Int16);
-                    const QAudioDevice dev = QMediaDevices::defaultAudioOutput();
-                    if (!dev.isNull())
-                    {
-                        audioSink_ = std::make_unique<QAudioSink>(dev, fmt);
-                        audioDev_ = audioSink_->start();
-                    }
-                }
-                while (audioRx_.size() >= 4)
-                {
-                    const quint32 len = qFromBigEndian<quint32>(
-                        reinterpret_cast<const uchar *>(audioRx_.constData()));
-                    if (audioRx_.size() < int(4 + len))
-                        break;
-                    QByteArray body = audioRx_.mid(4, int(len));
-                    audioRx_.remove(0, int(4 + len));
-                    if (body.size() < crypto::kIvLen + crypto::kTagLen) [[unlikely]]
-                        continue;
-                    QByteArray pcm;
-                    if (audioVerifier_->open(body.left(12), body.mid(12, 16), body.mid(28), &pcm)
-                        && audioDev_)
-                        audioDev_->write(pcm);
-                }
-            });
-
-            // 剪贴板通道：+2 端口，连不上只影响剪贴板
             if (opt_.clipboard)
                 clipboard_->start(opt_.host, quint16(opt_.port + 2), opt_.psk);
 
             heartbeat_.start();
 
-            // 画面传输决策，三种取值见 SessionOptions::Transport。
-            // UdpOnly 要特别小心：它在打洞失败时必须把会话掐掉，否则
-            // 用户会以为"选了 UDP"而实际在看 TCP —— 那比报错更误导。
             const bool wantUdp = (opt_.transport != SessionOptions::Transport::TcpOnly);
             if (wantUdp)
             {
                 if (reply->udpCoordinate.isEmpty())
                 {
-                    // 服务端没开 UDP 侧（TETHRLINK_UDP=0）或 STUN 全灭。
                     const QString why = QStringLiteral("服务端未提供 UDP 坐标");
                     if (opt_.transport == SessionOptions::Transport::UdpOnly)
                     {
@@ -316,7 +401,7 @@ namespace tl
                         sock_.abort();
                         return;
                     }
-                    emit logLine(QStringLiteral("%1，走 TCP").arg(why));
+                    emit logLine(QStringLiteral("[客户端] %1，走 TCP").arg(why));
                 }
                 else if (!tryUdp(reply->udpCoordinate))
                 {
@@ -326,81 +411,101 @@ namespace tl
                         sock_.abort();
                         return;
                     }
-                    // PreferUdp：已退回 TCP，tryUdp 内部打过日志了
                 }
             }
             else
             {
-                emit logLine(QStringLiteral("已按设置强制走 TCP（跳过打洞）"));
+                emit logLine(QStringLiteral("[客户端] 已按设置强制走 TCP"));
             }
 
-            // 注意 handshake_ 此刻已经不含应答头、也不含坐标行 ——
-            // parseReply 是就地摘掉的，剩下的正好是可能已经跟进来的首帧。
             if (!handshake_.isEmpty())
             {
                 rx_ += handshake_;
                 handshake_.clear();
-                onReadyRead();  // 应答后面可能已经跟了首帧
+                onReadyRead();
             }
             return;
         }
 
-        // UDP 直连生效时，服务端把帧全写进 UDP 了，这条 TCP 流里不再有
-        // 帧（只有服务端空闲时可能残留几次写入）。继续解析它只会把
-        // 无关字节当帧长度读。输入/音频/剪贴板都另走连接，不受影响。
-        // 但这条流仍然有意义：服务端停止时会写一个控制帧。所以要在这里
-        // 攒够 5 字节判一次，而不是直接 return —— 直接丢掉的话，UDP 模式下
-        // 服务端停了界面只会停在最后一帧，要等 UDP 静默超时才回连接页。
         if (udpOpen_)
         {
             rx_ += chunk;
-            if (rx_.size() >= 5)
+            while (rx_.size() >= 5)
             {
                 const quint32 magic =
                     qFromBigEndian<quint32>(reinterpret_cast<const uchar *>(rx_.constData()));
                 if (magic == proto::kPauseFrameMagic)
                 {
-                    setState(State::Idle, (quint8(rx_.at(4)) == proto::kPauseSubtypeStopped) ?
+                    const quint8 subtype = quint8(rx_.at(4));
+                    if (subtype == proto::kControlSubtypePrivacy)
+                    {
+                        if (rx_.size() < 6)
+                            return;
+                        const bool on = quint8(rx_.at(5)) != 0;
+                        rx_.remove(0, 6);
+                        emit privacyChanged(on);
+                        continue;
+                    }
+                    if (subtype == proto::kControlSubtypeNotice)
+                    {
+                        if (rx_.size() < 6)
+                            return;
+                        rx_.remove(0, 6);
+                        continue;
+                    }
+                    if (subtype == proto::kControlSubtypeFallback)
+                    {
+                        if (rx_.size() < 6)
+                            return;
+                        rx_.remove(0, 6);
+                        udp_->stop();
+                        udpOpen_ = false;
+                        emit logLine(QStringLiteral("[客户端] 服务端通知 UDP 中断，无损切回 TCP"));
+                        break;
+                    }
+                    setState(State::Idle, (subtype == proto::kPauseSubtypeStopped) ?
                                               QStringLiteral("服务端已停止投屏") :
                                               QStringLiteral("服务端已结束会话"));
                     sock_.abort();
                     return;
                 }
-                // 不是已知信令：这条流本该是空的，留着只会越攒越多，
-                // 截到 4 字节继续等下一个前缀。
                 if (rx_.size() > 4)
                     rx_.remove(0, int(rx_.size()) - 4);
+                else
+                    return;
             }
-            return;
+            if (udpOpen_)
+                return;
+        }
+        else
+        {
+            rx_ += chunk;
         }
 
-        rx_ += chunk;
         while (rx_.size() >= 4)
         {
             const quint32 len =
                 qFromBigEndian<quint32>(reinterpret_cast<const uchar *>(rx_.constData()));
-            // 控制帧：服务端主动结束会话。它必然落在下面的"长度异常"分支里
-            // （0xFFFFFFFF 远超合帧上限），所以必须先于那一步判断，否则用户
-            // 点停止时界面报的是"帧长度异常，断开"。
-            if (len == proto::kPauseFrameMagic) [[unlikely]]
+            if (len == proto::kPauseFrameMagic)
             {
                 if (rx_.size() < 5)
-                    break;  // 子类型字节还没到，等下一次
+                    break;
                 const quint8 subtype = quint8(rx_.at(4));
-                /**
-     * 隐私模式状态：`0xFFFFFFFF | 2 | value`，共 6 个字节。
-     *
-     * 它不是"会话结束" —— 吃掉这 6 个字节接着解析下一帧。原来这里只有
-     * "停止"一种子类型，任何 0xFFFFFFFF 都 abort，于是 PC 端一动隐私开关，
-     * 桌面客户端就把自己断了。
-     */
                 if (subtype == proto::kControlSubtypePrivacy)
                 {
                     if (rx_.size() < 6)
-                        break;  // 值字节还没到
+                        break;
                     const bool on = quint8(rx_.at(5)) != 0;
                     rx_.remove(0, 6);
-                    qInfo("tethrlink: 隐私模式 → %s", on ? "开" : "关");
+                    emit privacyChanged(on);
+                    continue;
+                }
+                if (subtype == proto::kControlSubtypeNotice
+                    || subtype == proto::kControlSubtypeFallback)
+                {
+                    if (rx_.size() < 6)
+                        break;
+                    rx_.remove(0, 6);
                     continue;
                 }
                 setState(State::Idle, (subtype == proto::kPauseSubtypeStopped) ?
@@ -410,7 +515,6 @@ namespace tl
                 return;
             }
             if (len < quint32(crypto::kIvLen + crypto::kTagLen) || len > 32u * 1024u * 1024u)
-                [[unlikely]]
             {
                 setState(State::Error, QStringLiteral("帧长度异常（%1），断开").arg(len));
                 sock_.abort();
@@ -418,13 +522,12 @@ namespace tl
             }
             if (rx_.size() < int(4 + len))
                 break;
-            QByteArray body = rx_.mid(4, int(len));
+            const QByteArray body = rx_.mid(4, int(len));
             rx_.remove(0, int(4 + len));
 
             QByteArray plain;
             if (!verifier_->open(body.left(12), body.mid(12, 16), body.mid(28), &plain))
-                [[unlikely]]
-                continue;  // 单帧失败只丢这一帧，不断连接
+                continue;
             emit frameReady(plain, codec_);
         }
     }
@@ -432,46 +535,39 @@ namespace tl
     bool Session::tryUdp(const QByteArray &coordinate)
     {
         const auto coord = p2p::PeerInfo::decode(coordinate);
-
-        // 候选端点按「该先试哪个」排。注意**不能**因为"没有公网坐标"
-        // 就整体放弃：USB 共享 / 同一 Wi-Fi / Tailscale 这些场景下服务端
-        // 压根不需要公网映射，报上来的内网地址才是正路，而且直连比绕
-        // 网关的映射更快。
         QList<p2p::Endpoint> candidates;
         if (coord)
         {
-            // 内网优先：同网段时直连不经过 NAT，延迟最低。
             for (const QString &s : coord->localAddrs)
             {
                 const QHostAddress a(s);
                 if (a.isNull() || !p2p::isSameSubnet(a))
-                    continue;  // 试了也是超时，白白拖慢握手
+                    continue;
                 candidates.append(p2p::Endpoint{a, coord->localPort});
             }
             if (coord->external.valid())
                 candidates.append(coord->external);
-
-            if (coord->external.valid())
-                emit logLine(QStringLiteral("服务端公网映射：%1（%2）")
-                                 .arg(coord->external.toString(),
-                                      coord->stable ? QStringLiteral("稳定") :
-                                                      QStringLiteral("可能不稳定")));
+        }
+        const QHostAddress direct(opt_.host);
+        if (!direct.isNull())
+        {
+            const p2p::Endpoint ep{direct, opt_.port};
+            bool exists = false;
+            for (const auto &c : candidates)
+            {
+                if (c.addr == ep.addr && c.port == ep.port)
+                {
+                    exists = true;
+                    break;
+                }
+            }
+            if (!exists)
+                candidates.append(ep);
         }
 
-        // 兜里再留一手：坐标解析失败时，直接用握手连上的那个地址试
-        // UDP 同端口。同网段场景下这一条就够 —— 服务端的 UDP 侧与 TCP
-        // 绑的是同一个端口号，这是协议里的约定（见 server_core 的
-        // probe_udp_socket）。
         if (candidates.isEmpty())
         {
-            const QHostAddress direct(opt_.host);
-            if (!direct.isNull())
-                candidates.append(p2p::Endpoint{direct, opt_.port});
-        }
-
-        if (candidates.isEmpty())
-        {
-            emit logLine(QStringLiteral("没有可用的 UDP 端点，走 TCP"));
+            emit logLine(QStringLiteral("[客户端] 没有可用的 UDP 端点，走 TCP"));
             return false;
         }
 
@@ -479,48 +575,44 @@ namespace tl
         {
             if (!udp_->bindLocal())
             {
-                emit logLine(QStringLiteral("UDP 本地绑定失败，继续走 TCP"));
+                emit logLine(QStringLiteral("[客户端] UDP 本地绑定失败，继续走 TCP"));
                 return false;
             }
             udp_->setKeys(keys_);
             udp_->setPeer(hole);
 
-            // 直连场景不说"打洞"：那会让人以为必须穿透 NAT 才能用 UDP，
-            // 而实际同网段是最常见、也是最快的情况。
-            const bool direct = p2p::isSameSubnet(hole.addr);
-            emit logLine(direct ? QStringLiteral("尝试 UDP 直连 → %1 …").arg(hole.toString()) :
-                                  QStringLiteral("尝试 UDP 打洞 → %1 …").arg(hole.toString()));
+            const bool directNet = p2p::isSameSubnet(hole.addr);
+            emit logLine(directNet ?
+                             QStringLiteral("[客户端] 尝试 UDP 直连 → %1 …").arg(hole.toString()) :
+                             QStringLiteral("[客户端] 尝试 UDP 打洞 → %1 …").arg(hole.toString()));
             if (!udp_->punch(hole))
             {
-                emit logLine(QStringLiteral("→ %1 没通").arg(hole.toString()));
+                emit logLine(QStringLiteral("[客户端] → %1 未通").arg(hole.toString()));
                 continue;
             }
 
             udp_->start();
             udpOpen_ = true;
-            setState(State::Streaming, QStringLiteral("已切换 UDP 直连 %1（%2×%3）")
+            setState(State::Streaming, QStringLiteral("UDP 直连 %1（%2×%3）")
                                            .arg(hole.toString())
                                            .arg(streamSize_.width())
                                            .arg(streamSize_.height()));
             return true;
         }
 
-        emit logLine(QStringLiteral("UDP 打洞未成功，改用 TCP 传画面"));
+        emit logLine(QStringLiteral("[客户端] UDP 打洞未成功，改用 TCP 传画面"));
         return false;
     }
 
     void Session::onUdpFrame(const QByteArray &payload)
     {
-        // tlstream 发出来的 payload 已经是 iv|tag|ct（AES-256-CTR + HMAC），
-        // 与 TCP 路径上 len(4) 之后的 body 完全同构 —— 所以这里用同一个
-        // verifier_ 解，解出来的明文直接进解码器。
-        if (!verifier_ || payload.size() < crypto::kIvLen + crypto::kTagLen) [[unlikely]]
+        if (!verifier_ || payload.size() < crypto::kIvLen + crypto::kTagLen)
             return;
         QByteArray plain;
         if (!verifier_->open(payload.left(crypto::kIvLen),
                              payload.mid(crypto::kIvLen, crypto::kTagLen),
                              payload.mid(crypto::kIvLen + crypto::kTagLen), &plain))
-            return;  // 单帧失败只丢这一帧
+            return;
         emit frameReady(plain, codec_);
     }
 
@@ -572,7 +664,7 @@ namespace tl
         QByteArray p(8, '\0');
         p[0] = char(usage);
         p[1] = char(pressed ? 1 : 0);
-        p[2] = 0;  // 修饰掩码：客户端把修饰键也当独立 usage 发，这里留 0
+        p[2] = 0;
         sendInput(proto::KeyHid, p);
     }
 
@@ -580,29 +672,37 @@ namespace tl
     {
         if (usages.isEmpty())
             return;
-        int delay = 0;
+        int delayMs = 0;
         for (uint8_t u : usages)
         {
-            QTimer::singleShot(delay, this, [this, u] { keyHid(u, true); });
-            delay += 15;
+            QTimer::singleShot(delayMs, this, [this, u] { keyHid(u, true); });
+            delayMs += 15;
         }
         for (int i = usages.size() - 1; i >= 0; --i)
         {
             const uint8_t u = usages.at(i);
-            QTimer::singleShot(delay, this, [this, u] { keyHid(u, false); });
-            delay += 15;
+            QTimer::singleShot(delayMs, this, [this, u] { keyHid(u, false); });
+            delayMs += 15;
         }
     }
 
     void Session::setAudioRoute(int mode)
     {
-        QByteArray p(1, char(mode));
-        sendInput(proto::AudioRoute, p);
+        sendInput(proto::AudioRoute, QByteArray(1, char(mode)));
+    }
+
+    void Session::setPrivacy(bool on)
+    {
+        sendInput(proto::Privacy, QByteArray(1, char(on ? 1 : 0)));
+    }
+
+    void Session::requestKeyframe()
+    {
+        sendInput(proto::RequestKeyframe, QByteArray(1, char(1)));
     }
 
     void Session::requestPower(int action)
     {
-        QByteArray p(1, char(action));
-        sendInput(proto::Power, p);
+        sendInput(proto::Power, QByteArray(1, char(action)));
     }
 }  // namespace tl

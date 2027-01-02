@@ -1,6 +1,6 @@
 # TethrLink
 
-低延迟跨平台无线/有线扩展屏与镜像投屏套件：**Linux（GNOME Wayland）与 Windows 单进程服务端 + Android 平板主力客户端 + Qt 桌面客户端**。
+低延迟跨平台无线/有线扩展屏与镜像投屏套件：**Linux（GNOME Wayland）与 Windows 单进程服务端 + 集成远程控制客户端的一体化 Qt 桌面端 + Android 平板主力客户端**。
 
 核心特性：
 - **单进程零拷贝推流**：
@@ -21,10 +21,9 @@ tethrlink/
 │   ├── src/proto/            #   二进制输入协议与 TLX1 能力扩展块
 │   ├── src/net/              #   多出口 STUN、TLU1 RUDP、SipHash-2-4、发现/剪贴板/音频服务
 │   └── src/core/             #   配置、加密鉴权、几何推导、硬件编码探测与线程调优
-├── qt-server/                # 服务端图形控制端 (Qt 6, tethrlink-server，支持 Linux & Windows)
+├── qt-server/                # 一体化 Qt 6 桌面端 (tethrlink-server，同时内置本机共享控制与远控客户端，支持 Linux & Windows)
 ├── android/android/          # Android 平板客户端 (Kotlin + Jetpack Compose + libopus JNI)
-├── qt-client/                # Qt 桌面客户端 (Linux / Windows)
-├── qt-common/                # Qt 公共组件（日志、页面基类等）
+├── qt-common/                # Qt 公共组件（日志等）
 └── .github/workflows/        # Linux & Windows 自动编译与便携包构建工作流
 ```
 
@@ -97,14 +96,14 @@ tethrlink-core probe          # 探测硬件编码器与显示设备
 
 | 库 / 组件 | 使用位置 | 用途 |
 |---|---|---|
-| Qt 6（Core / Widgets / Network / Multimedia） | `qt-server/`、`qt-client/` | 桌面控制界面与桌面客户端 GUI |
-| OpenSSL 3（`libcrypto`） | `server-cpp/`、`qt-client/` | AES-128-GCM / AES-CTR+HMAC 帧加密、HKDF 会话密钥派生 |
+| Qt 6（Core / Widgets / Network / Multimedia） | `qt-server/` | 一体化桌面端 GUI（本机共享 + 远控客户端） |
+| OpenSSL 3（`libcrypto`） | `server-cpp/`、`qt-server/`（Linux） | AES-128-GCM / AES-CTR+HMAC 帧加密、HKDF 会话密钥派生（Windows 改用系统 CNG） |
 | GStreamer 1.0 + PipeWire | `server-cpp/`（Linux） | 采集、缩放与硬件编码管线 |
 | libei（`libei-1.0`） | `server-cpp/`（Linux） | Wayland EIS 原生指针 / 触控 / 滚动注入 |
 | libxcb + xcb-xfixes | `server-cpp/`（Linux） | X11/XWayland 剪贴板事件驱动同步 |
 | Cairo | `server-cpp/`（Linux） | 点击反馈叠层渲染 |
 | libopus | 服务端音频、Android 客户端 | 音频 Opus 编解码（Android 端使用项目内置的 `arm64-v8a` 静态库） |
-| FFmpeg（`libavcodec` / `libavformat` / `libavutil` / `libswscale`） | `qt-client/` | 桌面客户端视频解码 |
+| FFmpeg（`libavcodec` / `libavformat` / `libavutil` / `libswscale`） | `qt-server/`（Linux；Windows 默认用系统 Media Foundation） | 桌面远控客户端视频解码 |
 | libqrencode（可选） | `qt-server/` | 二维码生成（未安装时使用项目内编码器） |
 | Android SDK / NDK、Kotlin、Jetpack Compose / AndroidX | `android/android/` | Android 平板客户端界面与硬件解码（MediaCodec） |
 
@@ -116,7 +115,6 @@ tethrlink-core probe          # 探测硬件编码器与显示设备
 | [`STYLE.md`](STYLE.md) | **C++23 编码规范**：排版、RAII、`pse::Result`、预计算查表与「禁止轮询」铁律 |
 | [`CHANGELOG.md`](CHANGELOG.md) | **版本变更记录**：按里程碑整理的核心演进 |
 | [`android/README.md`](android/README.md) | Android 客户端构建、接入模式、P2P 状态看板与源码结构 |
-| [`qt-client/README.md`](qt-client/README.md) | Qt 桌面客户端（Linux / Windows）构建与功能说明 |
 
 ## 许可
 

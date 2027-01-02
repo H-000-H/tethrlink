@@ -41,20 +41,14 @@ namespace
                 return QDir::cleanPath(path);
         return {};
 #else
-        // 包管理器装的位置：/usr/bin（deb/rpm）与 /usr/local/bin（脚本装）。
-        const QStringList installed = {
+        // 优先使用同目录的 tethrlink-core（无论是 /usr/bin、/usr/local/bin、~/.local/bin
+        // 还是解压目录），避免被旧版系统路径遮蔽；随后回退到常见系统目录与开发树。
+        const QStringList candidates = {
+            appDir + QStringLiteral("/tethrlink-core"),
             QStringLiteral("/usr/bin/tethrlink-core"),
             QStringLiteral("/usr/local/bin/tethrlink-core"),
-        };
-        for (const QString &path : installed)
-            if (QFileInfo(path).isExecutable())
-                return path;
-
-        // 开发树：qt-server/build/xxx 与 server-cpp/build/tethrlink-core 同级
-        const QStringList candidates = {
-            appDir + "/../../server-cpp/build/tethrlink-core",
-            appDir + "/../server-cpp/build/tethrlink-core",
-            appDir + "/tethrlink-core",
+            appDir + QStringLiteral("/../../server-cpp/build/tethrlink-core"),
+            appDir + QStringLiteral("/../server-cpp/build/tethrlink-core"),
         };
         for (const QString &path : candidates)
             if (QFileInfo(path).isExecutable())

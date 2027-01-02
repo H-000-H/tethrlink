@@ -1,8 +1,8 @@
 #pragma once
 
-#include "core/crypto.hh"
-#include "core/p2p.hh"
-#include "core/rudp.hh"
+#include "client/crypto.hh"
+#include "client/p2p.hh"
+#include "client/rudp.hh"
 
 #include <QByteArray>
 #include <QElapsedTimer>
@@ -54,6 +54,7 @@ namespace tl
     signals:
         void frameReady(const QByteArray &payload);
         void logLine(const QString &line);
+        void keyframeNeeded();
         void lost();
 
     private:

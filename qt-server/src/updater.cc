@@ -541,7 +541,6 @@ namespace tl
         const QString binBase = isTar ? extractDir : extractDir + QStringLiteral("/usr/bin");
         const QString srcCore = binBase + QStringLiteral("/tethrlink-core");
         const QString srcServer = binBase + QStringLiteral("/tethrlink-server");
-        const QString srcQt = binBase + QStringLiteral("/tethrlink-qt");
         if (!QFile::exists(srcCore) || !QFile::exists(srcServer))
         {
             error = QStringLiteral("安装包内缺少 tethrlink-core 或 tethrlink-server");
@@ -565,9 +564,6 @@ namespace tl
                          QStringLiteral("tethrlink-core")});
         items.push_back({srcServer, dir + QStringLiteral("/tethrlink-server"),
                          QStringLiteral("tethrlink-server")});
-        if (QFile::exists(srcQt))
-            items.push_back({srcQt, dir + QStringLiteral("/tethrlink-qt"),
-                             QStringLiteral("tethrlink-qt")});
 
         const bool writable = QFileInfo(dir).isWritable();
         struct Backup

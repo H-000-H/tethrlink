@@ -9,13 +9,13 @@ set -euo pipefail
 
 root="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 here="$root/packaging/deb"
-ver="0.9.5"
+ver="$(tr -d '[:space:]' < "$root/VERSION" 2>/dev/null || echo 1.0.4)"
 arch="amd64"
 out="$here/tethrlink_${ver}_${arch}.deb"
 stage="$here/stage"
 
-echo "== 构建三端 =="
-for d in server-cpp qt-server qt-client; do
+echo "== 构建桌面端与核心 =="
+for d in server-cpp qt-server; do
     cmake -S "$root/$d" -B "$root/$d/build" \
         -DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_PREFIX=/usr >/dev/null
     cmake --build "$root/$d/build" -j"$(nproc)" >/dev/null
@@ -27,7 +27,6 @@ rm -rf "$stage"
 mkdir -p "$stage/DEBIAN"
 DESTDIR="$stage" cmake --install "$root/server-cpp/build" >/dev/null
 DESTDIR="$stage" cmake --install "$root/qt-server/build" >/dev/null
-DESTDIR="$stage" cmake --install "$root/qt-client/build" >/dev/null
 
 cat > "$stage/DEBIAN/control" <<EOF
 Package: tethrlink
@@ -44,8 +43,8 @@ Recommends: gstreamer1.0-plugins-base, gstreamer1.0-plugins-good,
  gstreamer1.0-plugins-bad, gstreamer1.0-libav
 Description: TethrLink - 把平板当作第二块显示器
  GNOME/Wayland 下新建虚拟屏，编码后通过 TCP 推到客户端；支持输入注入、
- 音频回传与跨设备剪贴板。包含服务端界面（tethrlink-server）、C++ 后端
- （tethrlink-core）与桌面客户端（tethrlink-qt）。
+ 音频回传与跨设备剪贴板。包含统一桌面端（tethrlink-server，集成服务端与远控客户端）
+ 与 C++ 后端核心（tethrlink-core）。
  .
  需要 GNOME 会话提供 org.gnome.Mutter.ScreenCast / RemoteDesktop。
 EOF

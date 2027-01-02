@@ -1,4 +1,4 @@
-#include "core/udptransport.hh"
+#include "client/udptransport.hh"
 
 #include <QCoreApplication>
 #include <QEventLoop>
@@ -161,7 +161,10 @@ namespace tl
                 for (const auto &f : frames)
                     emit frameReady(f);
                 if (needKey)
-                    emit logLine(QStringLiteral("丢帧，等待下一个关键帧"));
+                {
+                    emit keyframeNeeded();
+                    emit logLine(QStringLiteral("丢帧，已请求补发关键帧"));
+                }
                 silentRounds_ = 0;
             }
             else if (buf.startsWith(QByteArrayLiteral("TLP2P")))
