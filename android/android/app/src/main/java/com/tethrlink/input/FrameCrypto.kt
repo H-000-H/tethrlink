@@ -62,8 +62,11 @@ class FrameCrypto(
     private val macTl: ThreadLocal<Mac> = ThreadLocal.withInitial { Mac.getInstance("HmacSHA256") }
     /** GCM 用 AES-128：取 enc 密钥前 16 字节（与服务端 EVP_aes_128_gcm 一致）。 */
     private lateinit var gcmKey: SecretKeySpec
-    private val random: SecureRandom by lazy { SecureRandom() }
+    /** 每会话一次性随机 4 字节盐（配合严格单调 64 位 inputIv/v5Iv，避免每输入包加锁调 SecureRandom）。 */
+    private val sessionSalt = ByteArray(4).also { SecureRandom().nextBytes(it) }
+    private val iv12Tl: ThreadLocal<ByteArray> = ThreadLocal.withInitial { ByteArray(IV_LEN) }
     private val iv16Tl: ThreadLocal<ByteArray> = ThreadLocal.withInitial { ByteArray(16) }
+    private val aad1Tl: ThreadLocal<ByteArray> = ThreadLocal.withInitial { ByteArray(1) }
     private val gcmScratchTl: ThreadLocal<ByteArray> = ThreadLocal.withInitial { ByteArray(64 * 1024) }
 
     /**
@@ -141,17 +144,25 @@ class FrameCrypto(
      */
     fun seal(type: Int, payload: ByteArray): ByteArray {
         inputIv += 1
-        val iv = ByteArray(IV_LEN)
-        for (i in 0 until 8) iv[i] = ((inputIv ushr (8 * (7 - i))) and 0xFF).toByte()
-        // 低 4 字节随机盐：不同会话的 IV 空间因此不重叠
-        val salt = ByteArray(4).also { random.nextBytes(it) }
-        System.arraycopy(salt, 0, iv, 8, 4)
+        val iv = iv12Tl.get()!!
+        val seq = inputIv
+        iv[0] = ((seq ushr 56) and 0xFFL).toByte()
+        iv[1] = ((seq ushr 48) and 0xFFL).toByte()
+        iv[2] = ((seq ushr 40) and 0xFFL).toByte()
+        iv[3] = ((seq ushr 32) and 0xFFL).toByte()
+        iv[4] = ((seq ushr 24) and 0xFFL).toByte()
+        iv[5] = ((seq ushr 16) and 0xFFL).toByte()
+        iv[6] = ((seq ushr 8) and 0xFFL).toByte()
+        iv[7] = (seq and 0xFFL).toByte()
+        System.arraycopy(sessionSalt, 0, iv, 8, 4)
 
         if (useGcm) {
             // AES-128-GCM：type 作为 AAD 参与认证（对应服务端 open_typed_frame 的 AAD）
-            val cipher = cipherTl.get()
+            val cipher = cipherTl.get()!!
             cipher.init(Cipher.ENCRYPT_MODE, gcmKey, GCMParameterSpec(128, iv))
-            cipher.updateAAD(byteArrayOf(type.toByte()))
+            val aad = aad1Tl.get()!!
+            aad[0] = type.toByte()
+            cipher.updateAAD(aad)
             val ctAndTag = cipher.doFinal(payload)          // 密文 ‖ tag(16)
             val ctLen = ctAndTag.size - TAG_LEN
             val bodyLen = IV_LEN + TAG_LEN + ctLen
@@ -163,27 +174,26 @@ class FrameCrypto(
             System.arraycopy(ctAndTag, 0, out, 2 + IV_LEN + TAG_LEN, ctLen)
             return out
         }
-        val cipher = cipherTl.get()
-        val iv16 = iv16Tl.get()
+        val cipher = cipherTl.get()!!
+        val iv16 = iv16Tl.get()!!
         System.arraycopy(iv, 0, iv16, 0, IV_LEN)
         cipher.init(Cipher.ENCRYPT_MODE, encKey, IvParameterSpec(iv16))
         val ct = cipher.doFinal(payload)
 
-        val mac = macTl.get()
+        val mac = macTl.get()!!
         mac.init(macKey)
         mac.update(iv)
         mac.update(type.toByte())
         mac.update(ct)
         val fullTag = mac.doFinal()
-        val tag = fullTag.copyOf(TAG_LEN)
 
-        // 一次分配拼完 type|len|iv|tag|ct，比 3 次拼接省两次整帧拷贝
+        // 一次分配拼完 type|len|iv|tag|ct，省掉额外 copyOf(TAG_LEN) 与三次拼接
         val bodyLen = IV_LEN + TAG_LEN + ct.size
         val out = ByteArray(2 + bodyLen)
         out[0] = type.toByte()
         out[1] = bodyLen.toByte()
         System.arraycopy(iv, 0, out, 2, IV_LEN)
-        System.arraycopy(tag, 0, out, 2 + IV_LEN, TAG_LEN)
+        System.arraycopy(fullTag, 0, out, 2 + IV_LEN, TAG_LEN)
         System.arraycopy(ct, 0, out, 2 + IV_LEN + TAG_LEN, ct.size)
         return out
     }
@@ -205,19 +215,26 @@ class FrameCrypto(
      */
     fun sealV5(payload: ByteArray): ByteArray {
         v5Iv += 1
-        val iv = ByteArray(IV_LEN)
-        for (i in 0 until 8) iv[i] = ((v5Iv ushr (8 * (7 - i))) and 0xFF).toByte()
-        val salt = ByteArray(4).also { random.nextBytes(it) }
-        System.arraycopy(salt, 0, iv, 8, 4)
+        val iv = iv12Tl.get()!!
+        val seq = v5Iv
+        iv[0] = ((seq ushr 56) and 0xFFL).toByte()
+        iv[1] = ((seq ushr 48) and 0xFFL).toByte()
+        iv[2] = ((seq ushr 40) and 0xFFL).toByte()
+        iv[3] = ((seq ushr 32) and 0xFFL).toByte()
+        iv[4] = ((seq ushr 24) and 0xFFL).toByte()
+        iv[5] = ((seq ushr 16) and 0xFFL).toByte()
+        iv[6] = ((seq ushr 8) and 0xFFL).toByte()
+        iv[7] = (seq and 0xFFL).toByte()
+        System.arraycopy(sessionSalt, 0, iv, 8, 4)
 
-        val cipher = cipherTl.get()
-        val iv16 = iv16Tl.get()
+        val cipher = cipherTl.get()!!
+        val iv16 = iv16Tl.get()!!
         System.arraycopy(iv, 0, iv16, 0, IV_LEN)
         cipher.init(Cipher.ENCRYPT_MODE, encKey, IvParameterSpec(iv16))
         val ct = cipher.doFinal(payload)
 
         // 标签覆盖 iv ‖ ct，与服务端 open_frame_body 一致。
-        val mac = macTl.get()
+        val mac = macTl.get()!!
         mac.init(macKey)
         mac.update(iv)
         mac.update(ct)

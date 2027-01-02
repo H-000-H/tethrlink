@@ -15,6 +15,7 @@
 #include <atomic>
 #include <condition_variable>
 #include <cstdint>
+#include <deque>
 #include <functional>
 #include <memory>
 #include <mutex>
@@ -84,12 +85,14 @@ namespace tethrlink::win32
     private:
         [[nodiscard]] auto send_frame(std::span<const std::uint8_t> payload) -> bool;
         [[nodiscard]] auto send_raw(std::span<const std::uint8_t> packet) -> bool;
-        [[nodiscard]] auto send_raw_to(std::span<const std::uint8_t> packet,
-                                      const sockaddr_in &dst) -> bool;
+        [[nodiscard]] auto send_raw_to(std::span<const std::uint8_t> packet, const sockaddr_in &dst)
+            -> bool;
         [[nodiscard]] auto current_peer() const noexcept -> sockaddr_in;
         void migrate_peer(const sockaddr_in &src);
         void log_line(const std::string &msg);
         void handle_nack(const net::RudpPacket &pkt);
+        void process_nack(std::uint32_t base, const net::NackRequest &req);
+        void nack_loop();
         void recv_loop();
         void heartbeat_loop();
         void trigger_fallback() noexcept;
@@ -97,6 +100,12 @@ namespace tethrlink::win32
         void wake_all() noexcept;
 
         static constexpr std::size_t kFecGroupChunks = 8;
+
+        struct NackJob
+        {
+            std::uint32_t base = 0;
+            net::NackRequest req;
+        };
 
         struct alignas(64) RingSlot
         {
@@ -108,10 +117,10 @@ namespace tethrlink::win32
         };
 
         SOCKET udp_sock_ = INVALID_SOCKET;
-        mutable std::mutex peer_mu_;
         std::mutex log_mu_;
         std::function<void(const std::string &)> on_log_;
-        sockaddr_in peer_{};
+        /** 无锁打包对端 IPv4:port（(uint64_t(s_addr) << 16) | sin_port），消除每包加锁。 */
+        std::atomic<std::uint64_t> peer_packed_{0};
         SOCKET tcp_sock_ = INVALID_SOCKET;
         net::RudpCodec codec_;
         bool fec_enabled_ = false;
@@ -150,6 +159,12 @@ namespace tethrlink::win32
         std::atomic<std::uint64_t> resends_{0};
         std::atomic<std::uint64_t> pings_{0};
 
+        std::mutex nack_mu_;
+        std::condition_variable nack_cv_;
+        std::deque<NackJob> nack_jobs_;
+        std::thread nack_thread_;
+
+        std::atomic<int> last_rtt_p95_ms_{0};
         std::thread recv_thread_;
         std::thread hb_thread_;
     };

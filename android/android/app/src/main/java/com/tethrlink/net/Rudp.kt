@@ -76,6 +76,34 @@ object Rudp {
             ((b[off + 6].toLong() and 0xFFL) shl 48) or
             ((b[off + 7].toLong() and 0xFFL) shl 56)
 
+    private fun storeLe64(b: ByteArray, off: Int, v: Long) {
+        b[off] = (v and 0xFFL).toByte()
+        b[off + 1] = ((v ushr 8) and 0xFFL).toByte()
+        b[off + 2] = ((v ushr 16) and 0xFFL).toByte()
+        b[off + 3] = ((v ushr 24) and 0xFFL).toByte()
+        b[off + 4] = ((v ushr 32) and 0xFFL).toByte()
+        b[off + 5] = ((v ushr 40) and 0xFFL).toByte()
+        b[off + 6] = ((v ushr 48) and 0xFFL).toByte()
+        b[off + 7] = ((v ushr 56) and 0xFFL).toByte()
+    }
+
+    /** 64 位字宽异或：`buf[dstOff..+len) ^= buf[srcOff..+len)`，比逐字节循环减少 87% 循环与边界检查。 */
+    internal fun xorBytesInPlace(buf: ByteArray, dstOff: Int, srcOff: Int, len: Int) {
+        var i = 0
+        val vecEnd = len and 7.inv()
+        while (i < vecEnd) {
+            val d = dstOff + i
+            val s = srcOff + i
+            storeLe64(buf, d, loadLe64(buf, d) xor loadLe64(buf, s))
+            i += 8
+        }
+        while (i < len) {
+            val d = dstOff + i
+            buf[d] = (buf[d].toInt() xor buf[srcOff + i].toInt()).toByte()
+            i++
+        }
+    }
+
     /**
      * 标准 SipHash-2-4（Aumasson-Bernstein），与 C++ `tethrlink::net::siphash24` 逐字节一致。
      * 纯 Kotlin 寄存器运算，零 JNI / 零对象分配（~15ns/包）。
@@ -274,16 +302,16 @@ object Rudp {
             return out
         }
 
-        /** 单次分配直接构造并签名 NACK 数据报，省去中间 body 数组分配与二次拷贝。 */
-        fun sealNack(
+        /** 单次分配直接构造并签名 NACK 数据报，位图 O(missing) 遍历缺片，省去扫描全部已收片。 */
+        fun sealNackBits(
             seq: Int,
             base: Int,
             wantFrame: Int,
             missingCount: Int,
-            got: BooleanArray,
-            total: Int = got.size,
+            gotBits: LongArray,
+            total: Int,
         ): ByteArray {
-            val bodyLen = 6 + 2 * missingCount
+            val bodyLen = 6 + (missingCount shl 1)
             val out = ByteArray(HEADER_LEN + bodyLen + MAC_LEN)
             System.arraycopy(MAGIC_BYTES, 0, out, 0, 4)
             out[4] = (T_NACK and 0xFF).toByte()
@@ -297,9 +325,16 @@ object Rudp {
             put32(out, HEADER_LEN, wantFrame)
             put16(out, HEADER_LEN + 4, missingCount)
             var off = HEADER_LEN + 6
-            for (idx in 0 until total) {
-                if (!got[idx]) {
-                    put16(out, off, idx)
+            val words = (total + 63) ushr 6
+            for (w in 0 until words) {
+                val validBits = minOf(64, total - (w shl 6))
+                val validMask = if (validBits == 64) -1L else ((1L shl validBits) - 1L)
+                var missing = gotBits[w].inv() and validMask
+                val baseIdx = w shl 6
+                while (missing != 0L) {
+                    val bit = java.lang.Long.numberOfTrailingZeros(missing)
+                    missing = missing and (missing - 1L)
+                    put16(out, off, baseIdx + bit)
                     off += 2
                 }
             }
@@ -383,7 +418,8 @@ object Rudp {
             var frame: Int = 0
             var base: Int = 0
             var total: Int = 0
-            var got = BooleanArray(64)
+            /** 64 位位图追踪已收片（1 个 Long 覆盖 64 片，省 8 倍内存，支持硬件 tzcnt 跳跃扫描）。 */
+            var gotBits = LongArray(4)
             var chunkLens = IntArray(64)
             var fecGroups: ArrayList<FecGroup>? = null
             var missingCount = 0
@@ -396,16 +432,40 @@ object Rudp {
             var lastChunkLen = 0
             var buf: ByteArray? = null
 
+            fun isGot(idx: Int): Boolean =
+                (gotBits[idx ushr 6] and (1L shl (idx and 63))) != 0L
+
+            fun markGot(idx: Int) {
+                val w = idx ushr 6
+                gotBits[w] = gotBits[w] or (1L shl (idx and 63))
+            }
+
+            fun advanceFirstMissing() {
+                var fm = firstMissing
+                while (fm < total) {
+                    val w = fm ushr 6
+                    val bit = fm and 63
+                    val word = gotBits[w] ushr bit
+                    val tz = java.lang.Long.numberOfTrailingZeros(word.inv())
+                    val step = minOf(tz, 64 - bit)
+                    fm += step
+                    if (bit + step < 64) break
+                }
+                firstMissing = if (fm > total) total else fm
+            }
+
             fun reset(frameNo: Int, baseSeq: Int, totalChunks: Int, now: Long) {
                 frame = frameNo
                 base = baseSeq
                 total = totalChunks
-                if (got.size < totalChunks) {
-                    val cap = maxOf(totalChunks, got.size * 2)
-                    got = BooleanArray(cap)
-                    chunkLens = IntArray(cap)
+                val needWords = (totalChunks + 63) ushr 6
+                if (gotBits.size < needWords) {
+                    gotBits = LongArray(maxOf(needWords, gotBits.size shl 1))
                 } else {
-                    java.util.Arrays.fill(got, 0, totalChunks, false)
+                    java.util.Arrays.fill(gotBits, 0, needWords, 0L)
+                }
+                if (chunkLens.size < totalChunks) {
+                    chunkLens = IntArray(maxOf(totalChunks, chunkLens.size shl 1))
                 }
                 fecGroups?.clear()
                 missingCount = totalChunks
@@ -523,22 +583,22 @@ object Rudp {
             fecRecovered = 0
         }
 
-        /** 根据心跳 RTT 与抖动（RTTVAR）动态调整整帧放弃阈值与 NACK 重试间隔。 */
+        /** 根据心跳 RTT 与抖动（RTTVAR）动态调整整帧放弃阈值与 NACK 重试间隔（位移替代除法）。 */
         fun updateRtt(rttMs: Long) {
             if (rttMs < 0) return
             if (srttMs < 0) {
                 srttMs = rttMs
-                rttVarMs = rttMs / 2L
+                rttVarMs = rttMs ushr 1
             } else {
                 val diff = kotlin.math.abs(rttMs - srttMs)
-                rttVarMs = (rttVarMs * 3L + diff) / 4L
-                srttMs = (srttMs * 3L + rttMs) / 4L
+                rttVarMs = (rttVarMs * 3L + diff) ushr 2
+                srttMs = (srttMs * 3L + rttMs) ushr 2
             }
             // 局域网（srtt≈2ms）维持 260ms 极速超时；高延迟中继（如 400ms DERP）自动放宽到
-            // ~2*RTT+抖动，避免 NACK 补片还没飞回来整帧就作废引发 0 帧 IDR 风暴。
-            frameDeadlineMs = (srttMs * 2L + rttVarMs * 4L + 160L).coerceIn(260L, MAX_FRAME_DEADLINE_MS)
+            // ~2*RTT+4*RTTVAR+160ms，避免 NACK 补片还没飞回来整帧就作废引发 0 帧 IDR 风暴。
+            frameDeadlineMs = ((srttMs shl 1) + (rttVarMs shl 2) + 160L).coerceIn(260L, MAX_FRAME_DEADLINE_MS)
             // NACK 重试间隔随 RTT 自适应：局域网 20ms，400ms 中继约 220ms，避免单次丢包连发 20 份重复 NACK。
-            nackRetryMs = (srttMs / 2L + 20L).coerceIn(NACK_RETRY_MS, 250L)
+            nackRetryMs = ((srttMs ushr 1) + 20L).coerceIn(NACK_RETRY_MS, 250L)
         }
 
         /**
@@ -582,7 +642,19 @@ object Rudp {
             out: MutableList<Assembled>,
         ) {
             if (!codec.openInto(datagram, len, pktScratch)) return
-            val pkt = pktScratch
+            feedVerifiedPacket(pktScratch, now, needKeyframe, out)
+        }
+
+        /**
+         * 免二次验签快路径：供外层已完成 `openInto` MAC 校验的收包线程直接喂入，
+         * 将 60~120fps 视频流的每包验签开销直接砍半！
+         */
+        fun feedVerifiedPacket(
+            pkt: Packet,
+            now: Long,
+            needKeyframe: BooleanArray?,
+            out: MutableList<Assembled>,
+        ) {
             val isFec = pkt.type == T_FEC
             if ((pkt.type != T_DATA && !isFec) || pkt.total == 0 || pkt.index >= pkt.total) {
                 return
@@ -615,7 +687,7 @@ object Rudp {
                 target = acquireFrame(pkt.frame, pkt.base, pkt.total, now).also {
                     insertFrameSorted(it)
                 }
-            } else if (target.total != pkt.total || (!isFec && target.got[pkt.index])) {
+            } else if (target.total != pkt.total || (!isFec && target.isGot(pkt.index))) {
                 return
             }
 
@@ -657,11 +729,9 @@ object Rudp {
                 if (pkt.index == pkt.total - 1) target.lastChunkLen = pkt.payloadLen
                 if ((pkt.flags and FLAG_LAST) != 0 || pkt.index == pkt.total - 1) target.sawLast = true
                 if (pkt.index > target.maxIndex) target.maxIndex = pkt.index
-                target.got[pkt.index] = true
+                target.markGot(pkt.index)
                 target.missingCount -= 1
-                while (target.firstMissing < target.total && target.got[target.firstMissing]) {
-                    target.firstMissing++
-                }
+                if (pkt.index == target.firstMissing) target.advanceFirstMissing()
                 target.lastAt = now
                 if (target.fecGroups?.isNotEmpty() == true) {
                     tryRecoverFec(target, now)
@@ -678,13 +748,31 @@ object Rudp {
             while (i >= 0) {
                 val g = groups[i]
                 val end = minOf(target.total, g.start + g.count)
+                val span = end - g.start
                 var missCount = 0
                 var missIdx = -1
-                for (k in g.start until end) {
-                    if (!target.got[k]) {
-                        missCount++
-                        missIdx = k
-                        if (missCount > 1) break
+                // 快路径：组内全部片落在同一 64 位字（8 片标准 FEC 组 100% 命中），
+                // 3 条位运算指令直接求出缺片数与唯一缺片索引。
+                val w0 = g.start ushr 6
+                val b0 = g.start and 63
+                if (span in 1..64 && b0 + span <= 64) {
+                    val mask = if (span == 64) -1L else ((1L shl span) - 1L)
+                    val missMask = (target.gotBits[w0] ushr b0).inv() and mask
+                    if (missMask == 0L) {
+                        missCount = 0
+                    } else if ((missMask and (missMask - 1L)) == 0L) {
+                        missCount = 1
+                        missIdx = g.start + java.lang.Long.numberOfTrailingZeros(missMask)
+                    } else {
+                        missCount = 2
+                    }
+                } else {
+                    for (k in g.start until end) {
+                        if (!target.isGot(k)) {
+                            missCount++
+                            missIdx = k
+                            if (missCount > 1) break
+                        }
                     }
                 }
                 if (missCount == 0) {
@@ -703,15 +791,13 @@ object Rudp {
                         }
                         val dstBase = missIdx * MAX_CHUNK
                         val limit = minOf(missLen, g.parity.size)
-                        // 缓存顺序扫描：先整段拷入 parity，再按片 k 顺序线性异或（消除内层跨片跳行缓存未命中）。
+                        // 缓存顺序扫描 + 64 位字宽异或（8 字节/轮，省掉 87% 循环与越界检查）。
                         System.arraycopy(g.parity, 0, tbuf, dstBase, limit)
                         for (k in g.start until end) {
                             if (k == missIdx) continue
                             val srcBase = k * MAX_CHUNK
                             val chunkLim = minOf(limit, target.chunkLens[k])
-                            for (b in 0 until chunkLim) {
-                                tbuf[dstBase + b] = (tbuf[dstBase + b].toInt() xor tbuf[srcBase + b].toInt()).toByte()
-                            }
+                            xorBytesInPlace(tbuf, dstBase, srcBase, chunkLim)
                         }
                         target.chunkLens[missIdx] = limit
                         if (missIdx == target.total - 1) {
@@ -719,11 +805,9 @@ object Rudp {
                             target.sawLast = true
                         }
                         if (missIdx > target.maxIndex) target.maxIndex = missIdx
-                        target.got[missIdx] = true
+                        target.markGot(missIdx)
                         target.missingCount -= 1
-                        while (target.firstMissing < target.total && target.got[target.firstMissing]) {
-                            target.firstMissing++
-                        }
+                        if (missIdx == target.firstMissing) target.advanceFirstMissing()
                         target.lastAt = now
                         fecRecovered++
                     }
@@ -780,12 +864,12 @@ object Rudp {
                 if (now - target.lastNackAt < nackRetryMs) continue
                 target.lastNackAt = now
                 out.add(
-                    codec.sealNack(
+                    codec.sealNackBits(
                         nextCtlSeq++,
                         target.base,
                         target.frame,
                         target.missingCount,
-                        target.got,
+                        target.gotBits,
                         target.total,
                     )
                 )
@@ -928,7 +1012,7 @@ object Rudp {
                 val seq = nextSeq++
                 val dg = codec.seal(T_DATA, flags, seq, base, frame, i, total, payload, off, n)
                 @Suppress("SENSELESS_COMPARISON")
-                val slot = ring[seq % SEND_RING] ?: Slot().also { ring[seq % SEND_RING] = it }
+                val slot = ring[seq and (SEND_RING - 1)] ?: Slot().also { ring[seq and (SEND_RING - 1)] = it }
                 slot.bytes = dg
                 slot.frame = frame
                 slot.index = i
@@ -996,9 +1080,9 @@ object Rudp {
             val out = ArrayList<ByteArray>(count)
             for (i in 0 until count) {
                 val idx = get16(body, 6 + 2 * i)
-                // 该帧的首片 seq 已知（base），index 顺推即可定位缓冲槽
+                // 该帧的首片 seq 已知（base），index 顺推即可定位缓冲槽（位掩码替代取模且防负数溢出）
                 val s = pkt.base + idx
-                val slot = ring[s % SEND_RING] ?: continue
+                val slot = ring[s and (SEND_RING - 1)] ?: continue
                 if (slot.frame != wantFrame || slot.index != idx) continue
                 // 已出缓冲（槽被新片覆盖），只能等接收端超时
                 slot.bytes?.let { out.add(it) }

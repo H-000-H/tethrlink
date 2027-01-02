@@ -49,10 +49,12 @@ namespace tethrlink::net
     inline constexpr double kFrameDeadlineS = 0.4;
 
     /**
- * 发送环容量。必须是 2 的幂（取模用 & 而非 %），且要能覆盖
+ * 发送环容量。必须是 2 的幂（取模用 & kSendRingMask 而非 % 除法），且要能覆盖
  * deadline 内含大帧突发（1080p AV1/H.265 场景切换可达 ~300 片）的所有片。
  */
     inline constexpr std::size_t kSendRing = 8192;
+    inline constexpr std::size_t kSendRingMask = kSendRing - 1;
+    static_assert((kSendRing & kSendRingMask) == 0, "kSendRing 必须是 2 的幂");
 
     /** 半片头：一条报文的全部字段（不含载荷）。 */
     struct RudpHeader

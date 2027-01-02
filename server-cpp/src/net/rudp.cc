@@ -2,8 +2,15 @@
 
 #include "net/byte_order.hh"
 
+#include <bit>
 #include <cstring>
 #include <string>
+
+#if defined(__AVX2__) || defined(__SSE2__)
+#include <immintrin.h>
+#elif defined(__ARM_NEON) || defined(__aarch64__)
+#include <arm_neon.h>
+#endif
 
 namespace tethrlink::net
 {
@@ -59,8 +66,11 @@ namespace tethrlink::net
                 const std::uint64_t h =
                     siphash24(std::span<const std::uint8_t, 16>(keys.mac.data(), 16),
                               signed_part.subspan(0, auth_len));
-                for (std::size_t i = 0; i < 8; ++i)
-                    out[i] = static_cast<std::uint8_t>((h >> (i * 8U)) & 0xFFU);
+                if constexpr (std::endian::native == std::endian::little)
+                    std::memcpy(out, &h, 8);
+                else
+                    for (std::size_t i = 0; i < 8; ++i)
+                        out[i] = static_cast<std::uint8_t>((h >> (i << 3U)) & 0xFFU);
                 return;
             }
             const auto tag = crypto::data_tag(signed_part, keys);
@@ -81,10 +91,11 @@ namespace tethrlink::net
 
         const std::uint8_t *p = data.data();
         const std::size_t len = data.size();
-        const std::size_t full_blocks = len / 8U;
-        for (std::size_t i = 0; i < full_blocks; ++i)
+        const std::size_t full_blocks = len >> 3U;
+        const std::uint8_t *const end = p + (full_blocks << 3U);
+        for (; p < end; p += 8)
         {
-            const std::uint64_t m = load_le64(p + i * 8U);
+            const std::uint64_t m = load_le64(p);
             v3 ^= m;
             sipround(v0, v1, v2, v3);
             sipround(v0, v1, v2, v3);
@@ -92,7 +103,7 @@ namespace tethrlink::net
         }
 
         std::uint64_t b = static_cast<std::uint64_t>(len & 0xFFU) << 56;
-        const std::uint8_t *tail = p + full_blocks * 8U;
+        const std::uint8_t *tail = end;
         switch (len & 7U)
         {
         case 7: b |= static_cast<std::uint64_t>(tail[6]) << 48; [[fallthrough]];
@@ -118,9 +129,55 @@ namespace tethrlink::net
         return v0 ^ v1 ^ v2 ^ v3;
     }
 
-    void xor_bytes_fast(std::uint8_t *dst, const std::uint8_t *src, std::size_t len) noexcept
+    void xor_bytes_fast(std::uint8_t *__restrict dst, const std::uint8_t *__restrict src,
+                        std::size_t len) noexcept
     {
         std::size_t i = 0;
+#if defined(__AVX2__)
+        for (; i + 32U <= len; i += 32U)
+        {
+            const __m256i va = _mm256_loadu_si256(reinterpret_cast<const __m256i *>(dst + i));
+            const __m256i vb = _mm256_loadu_si256(reinterpret_cast<const __m256i *>(src + i));
+            _mm256_storeu_si256(reinterpret_cast<__m256i *>(dst + i), _mm256_xor_si256(va, vb));
+        }
+#elif defined(__SSE2__)
+        for (; i + 32U <= len; i += 32U)
+        {
+            const __m128i a0 = _mm_loadu_si128(reinterpret_cast<const __m128i *>(dst + i));
+            const __m128i b0 = _mm_loadu_si128(reinterpret_cast<const __m128i *>(src + i));
+            const __m128i a1 = _mm_loadu_si128(reinterpret_cast<const __m128i *>(dst + i + 16U));
+            const __m128i b1 = _mm_loadu_si128(reinterpret_cast<const __m128i *>(src + i + 16U));
+            _mm_storeu_si128(reinterpret_cast<__m128i *>(dst + i), _mm_xor_si128(a0, b0));
+            _mm_storeu_si128(reinterpret_cast<__m128i *>(dst + i + 16U), _mm_xor_si128(a1, b1));
+        }
+#elif defined(__ARM_NEON) || defined(__aarch64__)
+        for (; i + 32U <= len; i += 32U)
+        {
+            vst1q_u8(dst + i, veorq_u8(vld1q_u8(dst + i), vld1q_u8(src + i)));
+            vst1q_u8(dst + i + 16U, veorq_u8(vld1q_u8(dst + i + 16U), vld1q_u8(src + i + 16U)));
+        }
+#else
+        for (; i + 32U <= len; i += 32U)
+        {
+            std::uint64_t a0 = 0, b0 = 0, a1 = 0, b1 = 0, a2 = 0, b2 = 0, a3 = 0, b3 = 0;
+            std::memcpy(&a0, dst + i, 8U);
+            std::memcpy(&b0, src + i, 8U);
+            std::memcpy(&a1, dst + i + 8U, 8U);
+            std::memcpy(&b1, src + i + 8U, 8U);
+            std::memcpy(&a2, dst + i + 16U, 8U);
+            std::memcpy(&b2, src + i + 16U, 8U);
+            std::memcpy(&a3, dst + i + 24U, 8U);
+            std::memcpy(&b3, src + i + 24U, 8U);
+            a0 ^= b0;
+            a1 ^= b1;
+            a2 ^= b2;
+            a3 ^= b3;
+            std::memcpy(dst + i, &a0, 8U);
+            std::memcpy(dst + i + 8U, &a1, 8U);
+            std::memcpy(dst + i + 16U, &a2, 8U);
+            std::memcpy(dst + i + 24U, &a3, 8U);
+        }
+#endif
         for (; i + 8U <= len; i += 8U)
         {
             std::uint64_t a = 0;

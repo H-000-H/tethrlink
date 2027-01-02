@@ -18,6 +18,7 @@
 #include <chrono>
 #include <cstdio>
 #include <cstring>
+#include <mutex>
 #include <random>
 #include <string>
 #include <utility>
@@ -35,10 +36,10 @@ namespace tethrlink::net
                                               | static_cast<std::uint16_t>(d[off + 1]));
         }
 
-        /** 4 字节对齐后的长度。属性按 4 字节对齐填充（RFC 5389 §15）。 */
+        /** 4 字节对齐后的长度（位运算替代双取模，RFC 5389 §15）。 */
         [[nodiscard]] constexpr auto padded(std::size_t len) noexcept -> std::size_t
         {
-            return len + ((4 - (len % 4)) % 4);
+            return (len + 3U) & ~std::size_t{3U};
         }
 
         /**
@@ -73,9 +74,11 @@ namespace tethrlink::net
             return fd;
         }
 
-        /** 真实 DNS 解析。getaddrinfo 只问 A 记录。 */
+        /** 真实 DNS 解析：IPv4 字面量 O(1) 直解零系统调用，域名才走 getaddrinfo。 */
         [[nodiscard]] auto real_resolve_host(std::string_view host) -> std::optional<Ipv4>
         {
+            if (const auto lit = Ipv4::parse(host); lit.has_value())
+                return lit;
             struct addrinfo hints{};
             hints.ai_family = AF_INET;
             hints.ai_socktype = SOCK_DGRAM;
@@ -94,6 +97,32 @@ namespace tethrlink::net
             }
             ::freeaddrinfo(res);
             return out;
+        }
+
+        /** 进程内缓存 STUN 目标解析结果（10 分钟 TTL），避免每次会话建连同步卡在 16 次 DNS。 */
+        [[nodiscard]] auto cached_stun_targets() -> std::vector<std::pair<Ipv4, std::uint16_t>>
+        {
+            static std::mutex mu;
+            static std::vector<std::pair<Ipv4, std::uint16_t>> cached;
+            static std::chrono::steady_clock::time_point refreshed_at{};
+            const auto now = std::chrono::steady_clock::now();
+            {
+                std::lock_guard<std::mutex> lk(mu);
+                if (!cached.empty() && (now - refreshed_at) < std::chrono::minutes(10))
+                    return cached;
+            }
+            std::vector<std::pair<Ipv4, std::uint16_t>> fresh;
+            fresh.reserve(kStunServers.size());
+            for (const auto &[host, port] : kStunServers)
+                if (const auto ip = real_resolve_host(host); ip.has_value())
+                    fresh.emplace_back(*ip, port);
+            if (!fresh.empty())
+            {
+                std::lock_guard<std::mutex> lk(mu);
+                cached = fresh;
+                refreshed_at = now;
+            }
+            return fresh;
         }
 
         /** 真实 STUN 探测：发 Binding Request，收应答。 */
@@ -297,13 +326,11 @@ namespace tethrlink::net
         if (fd < 0 || total_timeout_s <= 0.0)
             return out;
 
-        // 在同一 UDP socket 上并发向多个运营商出口 STUN 发请求，用 poll() 事件驱动收齐。
+        // 在同一 UDP socket 上并发向缓存好的多出口 STUN 目标发请求，用 poll() 事件驱动批量收齐。
+        const auto targets = cached_stun_targets();
         int sent_count = 0;
-        for (const auto &[host, port] : kStunServers)
+        for (const auto &[ip, port] : targets)
         {
-            const auto ip = real_resolve_host(host);
-            if (!ip)
-                continue;
             std::array<std::uint8_t, 20> req{};
             put_be16(req.data(), kBindingRequest);
             put_be16(req.data() + 2, 0);
@@ -314,14 +341,14 @@ namespace tethrlink::net
             struct sockaddr_in dst{};
             dst.sin_family = AF_INET;
             dst.sin_port = htons(port);
-            dst.sin_addr.s_addr = htonl(ip->value);
+            dst.sin_addr.s_addr = htonl(ip.value);
             if (::sendto(fd, req.data(), req.size(), MSG_NOSIGNAL,
                          reinterpret_cast<const struct sockaddr *>(&dst), sizeof(dst))
                 == static_cast<ssize_t>(req.size()))
             {
                 ++sent_count;
                 if (first_target && first_target->empty())
-                    *first_target = Ipv4{ip->value}.to_string() + ":" + std::to_string(port);
+                    *first_target = ip.to_string() + ":" + std::to_string(port);
             }
         }
         if (sent_count == 0)
@@ -331,14 +358,14 @@ namespace tethrlink::net
             std::chrono::steady_clock::now() + std::chrono::duration<double>(total_timeout_s);
         std::array<std::uint8_t, 2048> buf{};
         int received = 0;
-        // 收到首个响应后再等一个静默窗收集其他出口（国内多出口节点 RTT 约 40~120ms），
-        // 400ms 足以收齐同时返回的多路公网映射；失效海外节点仍不拖满总超时。
-        constexpr auto kQuietWindow = std::chrono::milliseconds(400);
+        // 智能静默提前退出：拿到 >=2 个独立公网出口后静默 150ms 即收工，
+        // 单出口场景静默 280ms 即收工，比固定等 400ms 再压掉 120~250ms 握手延迟。
         auto quiet_deadline = hard_deadline;
         while (received < sent_count)
         {
             const auto now = std::chrono::steady_clock::now();
-            const auto deadline = received > 0 ? std::min(hard_deadline, quiet_deadline) : hard_deadline;
+            const auto deadline =
+                received > 0 ? std::min(hard_deadline, quiet_deadline) : hard_deadline;
             if (now >= deadline)
                 break;
             const auto rem_ms =
@@ -359,17 +386,23 @@ namespace tethrlink::net
             if ((pfd.revents & POLLIN) == 0)
                 continue;
 
-            const auto n = ::recv(fd, buf.data(), buf.size(), MSG_DONTWAIT);
-            if (n <= 0)
-                continue;
-            const auto parsed =
-                parse_stun(std::span<const std::uint8_t>(buf.data(), static_cast<std::size_t>(n)));
-            if (!parsed)
-                continue;
-            ++received;
-            quiet_deadline = std::chrono::steady_clock::now() + kQuietWindow;
-            if (std::find(out.begin(), out.end(), *parsed) == out.end())
-                out.push_back(*parsed);
+            // 单次 poll 唤醒把内核队列中同时回来的多路 STUN 应答一次性读干。
+            while (received < sent_count)
+            {
+                const auto n = ::recv(fd, buf.data(), buf.size(), MSG_DONTWAIT);
+                if (n <= 0)
+                    break;
+                const auto parsed = parse_stun(
+                    std::span<const std::uint8_t>(buf.data(), static_cast<std::size_t>(n)));
+                if (!parsed)
+                    continue;
+                ++received;
+                if (std::find(out.begin(), out.end(), *parsed) == out.end())
+                    out.push_back(*parsed);
+                const auto qwin = out.size() >= 2 ? std::chrono::milliseconds(150) :
+                                                    std::chrono::milliseconds(280);
+                quiet_deadline = std::chrono::steady_clock::now() + qwin;
+            }
         }
         return out;
     }

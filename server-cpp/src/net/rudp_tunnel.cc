@@ -356,7 +356,7 @@ namespace tethrlink::net
                 next_seq_ = (next_seq_ + 1) & 0xFFFFFFFF;
                 const std::uint8_t flags = (i + 1 == total) ? 0x01 : 0x00;
 
-                auto &slot = ring_[seq % kSendRing];
+                auto &slot = ring_[seq & kSendRingMask];
                 const std::uint64_t ver = slot.stamp.load(std::memory_order_relaxed);
                 slot.stamp.store(ver + 1, std::memory_order_relaxed);
                 std::atomic_thread_fence(std::memory_order_release);
@@ -437,15 +437,51 @@ namespace tethrlink::net
             {
                 const std::size_t stride = total >= 12 ? kFecGroupChunks : total;
                 std::array<std::uint8_t, kRudpMaxChunk> fec_buf{};
-                std::array<std::uint8_t, kRudpMaxDatagram> fec_pkt{};
+                std::array<std::array<std::uint8_t, kRudpMaxDatagram>, kSendBatch> fec_pkts{};
+                std::array<struct iovec, kSendBatch> fec_iov{};
+                std::array<struct mmsghdr, kSendBatch> fec_msgs{};
+                std::size_t fec_batch = 0;
+
+                const auto flush_fec_batch = [&]() {
+                    std::size_t done = 0;
+                    while (done < fec_batch)
+                    {
+                        const int sent =
+                            ::sendmmsg(udp_fd_, fec_msgs.data() + done,
+                                       static_cast<unsigned int>(fec_batch - done), MSG_NOSIGNAL);
+                        if (sent < 0)
+                        {
+                            if (errno == EINTR)
+                                continue;
+                            break;
+                        }
+                        if (sent == 0)
+                            break;
+                        for (int k = 0; k < sent; ++k)
+                        {
+                            bytes_sent_.fetch_add(
+                                fec_msgs[done + static_cast<std::size_t>(k)].msg_len,
+                                std::memory_order_relaxed);
+                        }
+                        done += static_cast<std::size_t>(sent);
+                    }
+                    fec_batch = 0;
+                };
+
                 for (std::size_t g_start = 0; g_start < total; g_start += stride)
                 {
                     const std::size_t g_count = std::min(stride, total - g_start);
                     if (g_count < 2)
                         continue;
-                    fec_buf.fill(0);
-                    std::uint16_t xor_len = 0;
-                    for (std::size_t k = 0; k < g_count; ++k)
+                    // 首片直接拷贝进 fec_buf（仅末片不足 kRudpMaxChunk 时清零尾部），
+                    // 省掉每组 1 次整块 memset(0) + 1 次整块 XOR 扫描。
+                    const std::size_t off0 = g_start * kRudpMaxChunk;
+                    const std::size_t n0 = std::min(kRudpMaxChunk, payload.size() - off0);
+                    std::memcpy(fec_buf.data(), payload.data() + off0, n0);
+                    if (n0 < kRudpMaxChunk)
+                        std::memset(fec_buf.data() + n0, 0, kRudpMaxChunk - n0);
+                    std::uint16_t xor_len = static_cast<std::uint16_t>(n0);
+                    for (std::size_t k = 1; k < g_count; ++k)
                     {
                         const std::size_t off = (g_start + k) * kRudpMaxChunk;
                         const std::size_t n = std::min(kRudpMaxChunk, payload.size() - off);
@@ -457,16 +493,24 @@ namespace tethrlink::net
                     const std::size_t plen = codec_.seal_into(
                         kTypeFec, static_cast<std::uint8_t>(g_count), fec_seq, base, frame,
                         static_cast<std::uint16_t>(g_start), static_cast<std::uint16_t>(total),
-                        std::span<const std::uint8_t>(fec_buf.data(), kRudpMaxChunk), fec_pkt,
-                        xor_len);
+                        std::span<const std::uint8_t>(fec_buf.data(), kRudpMaxChunk),
+                        fec_pkts[fec_batch], xor_len);
                     if (plen > 0)
                     {
-                        const auto st =
-                            send_raw(std::span<const std::uint8_t>(fec_pkt.data(), plen));
-                        if (st.is_ok())
-                            bytes_sent_.fetch_add(plen, std::memory_order_relaxed);
+                        fec_iov[fec_batch].iov_base = fec_pkts[fec_batch].data();
+                        fec_iov[fec_batch].iov_len = plen;
+                        std::memset(&fec_msgs[fec_batch], 0, sizeof(fec_msgs[fec_batch]));
+                        fec_msgs[fec_batch].msg_hdr.msg_name = const_cast<struct sockaddr *>(
+                            reinterpret_cast<const struct sockaddr *>(&sa));
+                        fec_msgs[fec_batch].msg_hdr.msg_namelen = sizeof(sa);
+                        fec_msgs[fec_batch].msg_hdr.msg_iov = &fec_iov[fec_batch];
+                        fec_msgs[fec_batch].msg_hdr.msg_iovlen = 1;
+                        if (++fec_batch == kSendBatch)
+                            flush_fec_batch();
                     }
                 }
+                if (fec_batch > 0)
+                    flush_fec_batch();
             }
         }
         frames_sent_.fetch_add(1, std::memory_order_relaxed);
@@ -510,7 +554,7 @@ namespace tethrlink::net
             {
                 const std::uint16_t idx = req.indices[i++];
                 const auto seq = (base + idx) & 0xFFFFFFFF;
-                const auto &slot = ring_[seq % kSendRing];
+                const auto &slot = ring_[seq & kSendRingMask];
 
                 const std::uint64_t v1 = slot.stamp.load(std::memory_order_acquire);
                 if ((v1 & 1ULL) != 0ULL || v1 == 0ULL)
@@ -582,8 +626,28 @@ namespace tethrlink::net
     void RudpTunnel::recv_loop()
     {
         core::tune_realtime_thread(-12, true);
-        // 收线程：poll(udp_fd_, wake_fd_) 事件驱动，stop() 毫秒级唤醒。
-        std::array<std::uint8_t, 2048> buf{};
+        // 收线程：poll(udp_fd_, wake_fd_) 事件驱动 + recvmmsg 批量排空（每次最多 32 包单次 syscall），
+        // 预计算大端 peer 地址避免每包字节序转换，PONG 用栈上 seal_into 零堆分配。
+        constexpr std::size_t kRecvBatch = 32;
+        std::array<std::array<std::uint8_t, 2048>, kRecvBatch> bufs{};
+        std::array<sockaddr_in, kRecvBatch> srcs{};
+        std::array<struct iovec, kRecvBatch> iovs{};
+        std::array<struct mmsghdr, kRecvBatch> msgs{};
+        std::array<std::uint8_t, 128> pong_buf{};
+        const auto peer_sa = to_sockaddr(peer_);
+        const std::uint32_t peer_ip_be = peer_sa.sin_addr.s_addr;
+        const std::uint16_t peer_port_be = peer_sa.sin_port;
+
+        for (std::size_t i = 0; i < kRecvBatch; ++i)
+        {
+            iovs[i].iov_base = bufs[i].data();
+            iovs[i].iov_len = bufs[i].size();
+            msgs[i].msg_hdr.msg_name = &srcs[i];
+            msgs[i].msg_hdr.msg_namelen = sizeof(sockaddr_in);
+            msgs[i].msg_hdr.msg_iov = &iovs[i];
+            msgs[i].msg_hdr.msg_iovlen = 1;
+        }
+
         while (!stop_.load(std::memory_order_acquire))
         {
             struct pollfd pfds[2]{};
@@ -603,95 +667,112 @@ namespace tethrlink::net
             if ((pfds[0].revents & POLLIN) == 0)
                 continue;
 
-            // 一次 poll 唤醒排空当前内核队列（最多 64 包），降低高频触控/NACK 时的 poll 次数。
-            for (int drained = 0; drained < 64 && !stop_.load(std::memory_order_relaxed); ++drained)
+            // 单次 recvmmsg 批量收包（最多 2 轮 × 32 包 = 64 包），大幅削减高频触控/NACK 系统调用开销。
+            for (int round = 0; round < 2 && !stop_.load(std::memory_order_relaxed); ++round)
             {
-                sockaddr_in src{};
-                socklen_t src_len = sizeof(src);
-                const auto n = ::recvfrom(udp_fd_, buf.data(), buf.size(), MSG_DONTWAIT,
-                                          reinterpret_cast<struct sockaddr *>(&src), &src_len);
-                if (n < 0)
+                for (std::size_t i = 0; i < kRecvBatch; ++i)
+                    msgs[i].msg_hdr.msg_namelen = sizeof(sockaddr_in);
+                const int got =
+                    ::recvmmsg(udp_fd_, msgs.data(), static_cast<unsigned int>(kRecvBatch),
+                               MSG_DONTWAIT, nullptr);
+                if (got < 0)
                 {
                     if (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR)
                         break;
                     return;
                 }
-                const bool src_match = (ntohl(src.sin_addr.s_addr) == peer_.address.value
-                                        && ntohs(src.sin_port) == peer_.port);
-                if (!src_match
-                    && (static_cast<std::size_t>(n) < kRudpMagic.size()
-                        || std::memcmp(buf.data(), kRudpMagic.data(), kRudpMagic.size()) != 0))
+                if (got == 0)
+                    break;
+                const std::int64_t batch_now_ms = now_ms();
+                for (int idx = 0; idx < got && !stop_.load(std::memory_order_relaxed); ++idx)
                 {
-                    continue;
-                }
-                const auto pkt = codec_.open(
-                    std::span<const std::uint8_t>(buf.data(), static_cast<std::size_t>(n)));
-                if (!pkt.has_value())
-                    continue;
-                last_recv_ms_.store(now_ms(), std::memory_order_relaxed);
-                heartbeat_fail_.store(0, std::memory_order_relaxed);
+                    const auto u = static_cast<std::size_t>(idx);
+                    const std::size_t n = msgs[u].msg_len;
+                    const auto &src = srcs[u];
+                    const bool src_match =
+                        (src.sin_addr.s_addr == peer_ip_be && src.sin_port == peer_port_be);
+                    if (!src_match
+                        && (n < kRudpMagic.size()
+                            || std::memcmp(bufs[u].data(), kRudpMagic.data(), kRudpMagic.size())
+                                   != 0))
+                    {
+                        continue;
+                    }
+                    const auto pkt = codec_.open(std::span<const std::uint8_t>(bufs[u].data(), n));
+                    if (!pkt.has_value())
+                        continue;
+                    last_recv_ms_.store(batch_now_ms, std::memory_order_relaxed);
+                    heartbeat_fail_.store(0, std::memory_order_relaxed);
 
-                switch (pkt->header.type)
-                {
-                case kTypePing: {
-                    const auto reply = codec_.seal(
-                        kTypePong, 0, pkt->header.seq, 0, 0, 0, 0,
-                        pkt->body.subspan(0, std::min<std::size_t>(pkt->body.size(), 64)));
-                    if (reply.has_value())
-                        (void)send_raw(*reply);
-                    pings_.fetch_add(1, std::memory_order_relaxed);
-                    peer_alive_.store(true, std::memory_order_relaxed);
-                    break;
-                }
-                case kTypeNack: (void)handle_nack(*pkt); break;
-                case kTypeKeyframe:
-                    if (on_keyframe_)
-                        on_keyframe_();
-                    break;
-                case kTypeLinkStats:
-                    if (pkt->body.size() >= 6)
+                    switch (pkt->header.type)
                     {
-                        const int rtt_p95 =
-                            (static_cast<int>(pkt->body[0]) << 8) | static_cast<int>(pkt->body[1]);
-                        const int drop_d =
-                            (static_cast<int>(pkt->body[2]) << 8) | static_cast<int>(pkt->body[3]);
-                        const int nack_d =
-                            (static_cast<int>(pkt->body[4]) << 8) | static_cast<int>(pkt->body[5]);
-                        last_rtt_p95_ms_.store(rtt_p95, std::memory_order_relaxed);
-                        if (on_link_stats_)
-                            on_link_stats_(rtt_p95, drop_d, nack_d);
-                    }
-                    break;
-                case kTypeInput: {
-                    const std::uint32_t seq = pkt->header.seq;
-                    const std::uint16_t state_extra = pkt->header.extra;
-                    const bool has_state_sync = (state_extra & 0x8000U) != 0U;
-                    // 严格单调序号过滤（seq > udp_input_max_seq_）：
-                    // 绝不乱序回放旧序号边沿包，彻底根除「TOUCH_DOWN 补发晚于 TOUCH_UP 到达」
-                    // 导致 Mutter / Chrome / XWayland 永久卡死幽灵触点的故障；
-                    // 丢掉的 TOUCH_UP / BUTTON_UP 由 state_extra 权威位图对账在毫秒级自动自愈。
-                    if (seq == 0 || seq <= udp_input_max_seq_)
+                    case kTypePing: {
+                        const std::size_t plen = codec_.seal_into(
+                            kTypePong, 0, pkt->header.seq, 0, 0, 0, 0,
+                            pkt->body.subspan(0, std::min<std::size_t>(pkt->body.size(), 64)),
+                            pong_buf);
+                        if (plen > 0)
+                        {
+                            (void)::sendto(udp_fd_, pong_buf.data(), plen, MSG_NOSIGNAL,
+                                           reinterpret_cast<const struct sockaddr *>(&peer_sa),
+                                           sizeof(peer_sa));
+                        }
+                        pings_.fetch_add(1, std::memory_order_relaxed);
+                        peer_alive_.store(true, std::memory_order_relaxed);
                         break;
-                    if (pkt->body.empty() && !has_state_sync)
+                    }
+                    case kTypeNack: (void)handle_nack(*pkt); break;
+                    case kTypeKeyframe:
+                        if (on_keyframe_)
+                            on_keyframe_();
                         break;
-                    udp_input_max_seq_ = seq;
-                    {
-                        std::lock_guard<std::mutex> lock(input_cb_mu_);
-                        if (on_input_)
-                            on_input_(pkt->body, state_extra);
+                    case kTypeLinkStats:
+                        if (pkt->body.size() >= 6)
+                        {
+                            const int rtt_p95 = (static_cast<int>(pkt->body[0]) << 8)
+                                              | static_cast<int>(pkt->body[1]);
+                            const int drop_d = (static_cast<int>(pkt->body[2]) << 8)
+                                             | static_cast<int>(pkt->body[3]);
+                            const int nack_d = (static_cast<int>(pkt->body[4]) << 8)
+                                             | static_cast<int>(pkt->body[5]);
+                            last_rtt_p95_ms_.store(rtt_p95, std::memory_order_relaxed);
+                            if (on_link_stats_)
+                                on_link_stats_(rtt_p95, drop_d, nack_d);
+                        }
+                        break;
+                    case kTypeInput: {
+                        const std::uint32_t seq = pkt->header.seq;
+                        const std::uint16_t state_extra = pkt->header.extra;
+                        const bool has_state_sync = (state_extra & 0x8000U) != 0U;
+                        // 严格单调序号过滤（seq > udp_input_max_seq_）：
+                        // 绝不乱序回放旧序号边沿包，彻底根除「TOUCH_DOWN 补发晚于 TOUCH_UP 到达」
+                        // 导致 Mutter / Chrome / XWayland 永久卡死幽灵触点的故障；
+                        // 丢掉的 TOUCH_UP / BUTTON_UP 由 state_extra 权威位图对账在毫秒级自动自愈。
+                        if (seq == 0 || seq <= udp_input_max_seq_)
+                            break;
+                        if (pkt->body.empty() && !has_state_sync)
+                            break;
+                        udp_input_max_seq_ = seq;
+                        {
+                            std::lock_guard<std::mutex> lock(input_cb_mu_);
+                            if (on_input_)
+                                on_input_(pkt->body, state_extra);
+                        }
+                        break;
                     }
+                    case kTypeBye:
+                        if (!fallback_.load(std::memory_order_acquire))
+                        {
+                            stop_.store(true, std::memory_order_release);
+                            peer_alive_.store(false, std::memory_order_relaxed);
+                            wake_waiters();
+                        }
+                        return;
+                    default: break;
+                    }
+                }
+                if (got < static_cast<int>(kRecvBatch))
                     break;
-                }
-                case kTypeBye:
-                    if (!fallback_.load(std::memory_order_acquire))
-                    {
-                        stop_.store(true, std::memory_order_release);
-                        peer_alive_.store(false, std::memory_order_relaxed);
-                        wake_waiters();
-                    }
-                    return;
-                default: break;
-                }
             }
         }
     }
@@ -716,7 +797,7 @@ namespace tethrlink::net
             // 局域网保持 6s 快速检测；高延迟中继（如 300~750ms DERP）按 RTT 放宽到
             // 最多 14s，避免一次中继抖动就把健康的 UDP 通道误判失联切回 TCP。
             const std::int64_t silent_limit = std::clamp<std::int64_t>(
-                std::max<std::int64_t>(6000, static_cast<std::int64_t>(rtt_p95) * 16), 6000, 14000);
+                std::max<std::int64_t>(6000, static_cast<std::int64_t>(rtt_p95) << 4), 6000, 14000);
             if (age > silent_limit)
             {
                 const int fail = heartbeat_fail_.fetch_add(1, std::memory_order_relaxed) + 1;

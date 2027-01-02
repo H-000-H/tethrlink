@@ -256,4 +256,41 @@ class RudpTest {
         val inputPkt = fast.seal(Rudp.T_INPUT, 1, 1, 0, 0, 0, 0, payload)
         assertTrue(classic.open(inputPkt, inputPkt.size) != null)
     }
+
+    @Test fun bitsetNackAndFecAcross64ChunkWordBoundary() {
+        val sender = Rudp.Sender(key)
+        val receiver = Rudp.Receiver(key)
+
+        // 72 chunks (crosses the 64-bit LongArray word boundary at index 63 -> 64)
+        val raw = ByteArray(Rudp.MAX_CHUNK * 71 + 777) { ((it * 19 + 7) and 0xFF).toByte() }
+        val pkts = sender.fragmentWithFec(raw, frame = 1, groupChunks = 8)
+        val dataCount = 72
+        assertEquals(dataCount + 9, pkts.size) // 72 DATA + 9 FEC groups
+
+        // Drop chunk 63 (last bit of word 0, recovered by FEC group 7: 56..63),
+        // and drop BOTH chunks 64 & 65 (first bits of word 1, so FEC group 8 cannot recover -> must NACK!)
+        for (i in 0 until pkts.size) {
+            if (i == 63 || i == 64 || i == 65) continue
+            assertTrue(receiver.feed(pkts[i], pkts[i].size, null).isEmpty())
+        }
+        // Chunk 63 must have been recovered via 64-bit bitset + 64-bit XOR FEC
+        assertEquals(1L, receiver.fecRecovered)
+
+        // NACK must report ONLY chunks 64 & 65 (and NOT 63 or any other chunk)
+        val nacks = receiver.pendingNacks(now = System.currentTimeMillis() + 50L)
+        assertEquals(1, nacks.size)
+        val resends = sender.onNack(nacks[0], nacks[0].size)
+        assertEquals(2, resends.size)
+
+        // Feeding chunk 64 lets FEC group 8 (64..71) recover chunk 65 immediately or feeding both completes frame!
+        val out = ArrayList<Rudp.Assembled>(1)
+        for (dg in resends) {
+            out.addAll(receiver.feed(dg, dg.size, null))
+        }
+        assertEquals(1, out.size)
+        assertEquals(raw.size, out[0].len)
+        for (i in raw.indices) {
+            assertEquals("mismatch at $i", raw[i], out[0].bytes[i])
+        }
+    }
 }

@@ -92,13 +92,14 @@ class UdpVideoTransport(
          * 多出口网络会从不同 STUN 目标得到多个公网映射，统一通过 TLX1 尾部上报，
          * 服务端在打洞等待窗内主动向所有端点发 UDP 探针。失败返回 null。
          */
-        fun probeOwnPublicEndpoint(timeoutMs: Int = 480): PreHandshakeProbe? {
-            val targets = listOf(
-                "106.12.251.193" to 3478,
-                "180.76.162.88" to 3478,
-                "111.206.174.2" to 3478,
-                "106.12.251.31" to 3478,
-                "106.13.248.6" to 3478,
+        fun probeOwnPublicEndpoint(timeoutMs: Int = 450): PreHandshakeProbe? {
+            // 直接使用原始 4 字节 IPv4 构造 InetAddress（零 DNS 查询、零正则字符串解析）。
+            val targets = arrayOf(
+                InetSocketAddress(InetAddress.getByAddress(byteArrayOf(106, 12, 251.toByte(), 193.toByte())), 3478),
+                InetSocketAddress(InetAddress.getByAddress(byteArrayOf(180.toByte(), 76, 162.toByte(), 88)), 3478),
+                InetSocketAddress(InetAddress.getByAddress(byteArrayOf(111, 206.toByte(), 174.toByte(), 2)), 3478),
+                InetSocketAddress(InetAddress.getByAddress(byteArrayOf(106, 12, 251.toByte(), 31)), 3478),
+                InetSocketAddress(InetAddress.getByAddress(byteArrayOf(106, 13, 248.toByte(), 6)), 3478),
             )
             val ch = try {
                 DatagramChannel.open().also { dc ->
@@ -115,12 +116,11 @@ class UdpVideoTransport(
                 val s = Selector.open()
                 sel = s
                 ch.register(s, SelectionKey.OP_READ)
-                for ((host, port) in targets) {
-                    val addr = runCatching { InetAddress.getByName(host) }.getOrNull() ?: continue
-                    val tid = ByteArray(12).also { java.security.SecureRandom().nextBytes(it) }
-                    runCatching {
-                        ch.send(ByteBuffer.wrap(stunRequest(tid)), InetSocketAddress(addr, port))
-                    }
+                val rng = java.security.SecureRandom()
+                val tid = ByteArray(12)
+                for (sa in targets) {
+                    rng.nextBytes(tid)
+                    runCatching { ch.send(ByteBuffer.wrap(stunRequest(tid)), sa) }
                 }
                 val buf = ByteArray(512)
                 val bb = ByteBuffer.wrap(buf)
@@ -145,7 +145,8 @@ class UdpVideoTransport(
                             val mapped = parseStunResponse(buf, n) ?: continue
                             if (found.none { it.second == mapped.second && it.first.contentEquals(mapped.first) }) {
                                 found.add(mapped)
-                                quietDeadline = System.currentTimeMillis() + 180L
+                                val qwin = if (found.size >= 2) 110L else 150L
+                                quietDeadline = System.currentTimeMillis() + qwin
                             }
                             if (found.size >= 4) break
                         }
@@ -278,7 +279,7 @@ class UdpVideoTransport(
             val rtt = nowMs - sent
             if (rtt < 0 || rtt > 10_000) return -1        // 明显失真，丢弃
             samples[head] = rtt
-            head = (head + 1) % CAP
+            head = (head + 1) and (CAP - 1)
             if (count < CAP) count++
             return rtt
         }
@@ -914,7 +915,7 @@ class UdpVideoTransport(
                 val idle = afterDrain - lastRecvAt
                 val silentLimit = maxOf(
                     SILENT_LIMIT_MS,
-                    lastRttMs.coerceIn(0L, 800L) * 8L,
+                    lastRttMs.coerceIn(0L, 800L) shl 3,
                 ).coerceAtMost(10_000L)
                 if (lastRecvAt > 0 && idle > silentLimit) {
                     if (++silentRounds >= 2) {
@@ -999,27 +1000,17 @@ class UdpVideoTransport(
         }
 
         // 常规路径只认 peer；在校园网 DNAT-无-SNAT 场景下，入站源地址可能是服务端内网 IP，
-        // 而出站 peer 是服务端公网映射 —— 首次验签通过后缓存回包源地址，后续 O(1) 放行（零重复验签）。
+        // 而出站 peer 是服务端公网映射 —— 首次验签通过后缓存回包源地址，后续 O(1) 零分配放行。
         val p = peer
-        if (p != null && (p.port != fromPort || !sameAddress(p.address, from))) {
-            val asymAddr = verifiedAsymAddr
-            val asymMatched = asymAddr != null && verifiedAsymPort == fromPort && sameAddress(asymAddr, from)
-            if (!asymMatched) {
-                val verifiedAsymmetric = startsWith(buf, RUDP_MAGIC) && runCatching {
-                    punchCodec.open(buf, len) != null
-                }.getOrDefault(false)
-                if (!verifiedAsymmetric) {
-                    rejectedDatagrams.incrementAndGet()
-                    return
-                }
-                verifiedAsymAddr = from
-                verifiedAsymPort = fromPort
-            }
-        }
+        val peerMatched = p != null && p.port == fromPort && sameAddress(p.address, from)
+        val asymAddr = verifiedAsymAddr
+        val asymMatched = !peerMatched && asymAddr != null && verifiedAsymPort == fromPort && sameAddress(asymAddr, from)
 
-        // 对端还在捅洞，回一个让它也能确认
+        // 对端还在捅洞，回一个让它也能确认（仅当来源已知或未连通时，避免无关来源干扰）。
         if (len >= POKE.size && startsWith(buf, POKE)) {
-            runCatching { ch.send(ByteBuffer.wrap(cachedExtendedPoke), InetSocketAddress(from, fromPort)) }
+            if (peerMatched || asymMatched || !opened) {
+                runCatching { ch.send(ByteBuffer.wrap(cachedExtendedPoke), InetSocketAddress(from, fromPort)) }
+            }
             return
         }
         if (!startsWith(buf, RUDP_MAGIC)) {
@@ -1027,26 +1018,23 @@ class UdpVideoTransport(
             return
         }
 
-        recvDatagrams.incrementAndGet()
-
-        // 先验 MAC 再更新任何会话状态：未验签通过的 "TLU1" 裸包不能置 opened / 刷新 lastRecvAt，
-        // 否则伪造包既能骗过打洞判定让会话卡死黑屏，又能一直阻止断线回退 TCP。
+        // 单次零分配验签：整条收包热路径只调用 1 次 openInto（原版先后 open + openInto + Receiver.openInto
+        // 最多重复验签 3 次！），验签通过后再缓存非对称源并直接喂入 Receiver.feedVerifiedPacket。
         if (len < Rudp.HEADER_LEN + Rudp.MAC_LEN || !punchCodec.openInto(buf, len, inputVerifyPkt)) {
             rejectedDatagrams.incrementAndGet()
             return
         }
+        if (!peerMatched && !asymMatched) {
+            verifiedAsymAddr = from
+            verifiedAsymPort = fromPort
+        }
+        recvDatagrams.incrementAndGet()
 
-        // 公网端点收敛：验签通过的包若来自公网 IPv4（服务端公网 NAT 映射），且与当前出站 peer 不同，
-        // 把出站 peer 也切到该已验证公网来源。这样上行 PING/NACK/输入与下行视频走同一条公网直连路径，
-        // 同时 peerEndpoint 反映真实承载对端，安卓 UI 据此显示 P2P 而非误报 VPN。
-        // 私网来源不迁移出站（保留校园网 DNAT-无-SNAT 撞 AP 隔离时“入站私网、出站公网”的正确行为）。
-        if (p == null || p.port != fromPort || !sameAddress(p.address, from)) {
+        val pkt = inputVerifyPkt
+
+        // 公网端点收敛：已连通（opened）后锁定第一个成功对端。
+        if (!peerMatched) {
             val fromHost = from.hostAddress
-            // 并行打洞时，任意一个我们主动发过 POKE 的候选回包都可信，直接把出站切到它；
-            // 非候选来源仅接受公网可路由地址（保留校园网 DNAT-无-SNAT 下“入站私网、出站公网”行为）。
-            // 已连通（opened）后锁定第一个成功对端：并行同时打了公网和 VPN/中继候选时，
-            // 后到的另一路 PONG 不能把出站 peer 从已确认的路径上切走，否则确认 PING 与首帧
-            // 会发错地址，服务端看到“单向可达”后降级 TCP。
             val isPunchedTarget = fromHost != null && "$fromHost:$fromPort" in punchedTargets
             val acceptSwitch = !opened && fromHost != null &&
                 (isPunchedTarget || isPublicRoutableIpv4(fromHost))
@@ -1061,78 +1049,64 @@ class UdpVideoTransport(
             }
         }
 
-        if (len > Rudp.TYPE_OFFSET &&
-            buf[Rudp.TYPE_OFFSET] == Rudp.T_PONG.toByte()
-        ) {
+        if (pkt.type == Rudp.T_PONG) {
             pongCount.incrementAndGet()
             if (punched) heartbeatPongs.incrementAndGet()
-            if (!opened && len >= Rudp.HEADER_LEN) {
-                // 收到服务端打洞 PONG：提取 seq 里的 reply_tag（0=src，1..k=客户端第 k 个外网映射），
-                // 立即回发一条带 base=reply_tag（及可选 FLAG_FAST_MAC）的签名 T_PING 让服务端精确锁定对端。
-                val okPong = runCatching { punchCodec.open(buf, len) }.getOrNull()
-                if (okPong != null && okPong.type == Rudp.T_PONG) {
-                    val replyTag = okPong.seq
-                    val confirmFlags = if (enableFastMac) Rudp.FLAG_FAST_MAC else 0
-                    val confirmPing = punchCodec.seal(
-                        Rudp.T_PING, confirmFlags, 1, replyTag, 0, 0, 0,
-                        pingPayload(System.nanoTime() / 1_000_000),
-                    )
-                    val fromHost = from.hostAddress
-                    if (!punched && fromHost != null) {
-                        val srcKey = "$fromHost:$fromPort"
-                        if (punchPongLogged.add(srcKey))
-                            onLog("收到打洞 PONG：$srcKey")
-                    }
-                    // 覆盖网/中继来源（Tailscale CGNAT 等）先不立刻确认：双向同时打洞后，
-                    // 服务端主动发来的公网 PONG 可能只晚几十~一两百毫秒；短暂等待让真实公网直连胜出。
-                    if (hasPublicPunchTarget && fromHost != null && isOverlayIpv4(fromHost)) {
-                        if (pendingGraceFrom == null) {
-                            pendingGraceFrom = from
-                            pendingGracePort = fromPort
-                            pendingGraceConfirm = confirmPing
-                            pendingGraceDeadlineMs = System.currentTimeMillis() + 250L
-                        }
-                        return
-                    }
-                    pendingGraceFrom = null
-                    pendingGraceConfirm = null
-                    peer = UdpEndpoint(from, fromPort)
-                    verifiedAsymAddr = from
-                    verifiedAsymPort = fromPort
-                    sendTo(confirmPing)
+            if (!opened) {
+                // 收到服务端打洞 PONG（已通过上方单次验签，直接复用 pkt，零二次验签/零对象分配）。
+                val replyTag = pkt.seq
+                val confirmFlags = if (enableFastMac) Rudp.FLAG_FAST_MAC else 0
+                val confirmPing = punchCodec.seal(
+                    Rudp.T_PING, confirmFlags, 1, replyTag, 0, 0, 0,
+                    pingPayload(System.nanoTime() / 1_000_000),
+                )
+                val fromHost = from.hostAddress
+                if (!punched && fromHost != null) {
+                    val srcKey = "$fromHost:$fromPort"
+                    if (punchPongLogged.add(srcKey))
+                        onLog("收到打洞 PONG：$srcKey")
                 }
+                if (hasPublicPunchTarget && fromHost != null && isOverlayIpv4(fromHost)) {
+                    if (pendingGraceFrom == null) {
+                        pendingGraceFrom = from
+                        pendingGracePort = fromPort
+                        pendingGraceConfirm = confirmPing
+                        pendingGraceDeadlineMs = System.currentTimeMillis() + 250L
+                    }
+                    return
+                }
+                pendingGraceFrom = null
+                pendingGraceConfirm = null
+                peer = UdpEndpoint(from, fromPort)
+                verifiedAsymAddr = from
+                verifiedAsymPort = fromPort
+                sendTo(confirmPing)
             }
-            if (punched && len >= Rudp.HEADER_LEN) {
-                val seq = Rudp.get32(buf, 6).toLong() and 0xFFFFFFFFL
+            if (punched) {
+                val seq = pkt.seq.toLong() and 0xFFFFFFFFL
                 val rtt = Rtt.markRecv(seq, System.nanoTime() / 1_000_000)
                 if (rtt >= 0) {
-                    // EWMA 平滑用于胶囊展示与静默阈值，避免单次偶发尖刺把 UI 从 19ms 拉到 176ms
-                    lastRttMs = if (lastRttMs <= 0L) rtt else (lastRttMs * 3L + rtt) / 4L
+                    // EWMA 平滑（位移替代 / 4L）
+                    lastRttMs = if (lastRttMs <= 0L) rtt else (lastRttMs * 3L + rtt) ushr 2
                     totalRttSum += rtt
                     totalRttN++
                     receiver.updateRtt(rtt)
                 }
             }
+            opened = true
+            lastRecvAt = nowMs
+            return
         }
 
-        if (len > Rudp.TYPE_OFFSET &&
-            buf[Rudp.TYPE_OFFSET] == Rudp.T_BYE.toByte()
-        ) {
-            val ok = try {
-                punchCodec.open(buf, len)?.type == Rudp.T_BYE
-            } catch (_: Exception) {
-                false
+        if (pkt.type == Rudp.T_BYE) {
+            if (!serverStopped) {
+                serverStopped = true
+                opened = false
+                running = false
+                onLog("收到服务端停止通知（RUDP BYE）")
+                onServerStopped()
             }
-            if (ok) {
-                if (!serverStopped) {
-                    serverStopped = true
-                    opened = false
-                    running = false
-                    onLog("收到服务端停止通知（RUDP BYE）")
-                    onServerStopped()
-                }
-                return
-            }
+            return
         }
 
         opened = true
@@ -1140,7 +1114,7 @@ class UdpVideoTransport(
 
         val needKey = BooleanArray(1)
         val prevCount = sink.size
-        receiver.feedInto(buf, len, nowMs, needKey, sink)
+        receiver.feedVerifiedPacket(pkt, nowMs, needKey, sink)
         if (needKey[0]) {
             droppedFrames.incrementAndGet()
             onNeedKeyframe()
@@ -1198,8 +1172,8 @@ class UdpVideoTransport(
         return true
     }
 
-    private fun sameAddress(a: InetAddress, b: InetAddress): Boolean =
-        a.address.contentEquals(b.address)
+    /** Inet4Address.equals 直接比内部 32 位 int 字段，零 ByteArray(4) 堆分配（旧 a.address 每包分配 2 次数组）。 */
+    private fun sameAddress(a: InetAddress, b: InetAddress): Boolean = a == b
 
     /**
      * 在当前已绑定的 UDP DatagramChannel 上并行探测客户端自身的多出口公网映射（<=280ms），
