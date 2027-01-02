@@ -22,6 +22,7 @@
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
+#include <format>
 #include <iostream>
 #include <mutex>
 #include <string>
@@ -221,16 +222,65 @@ namespace tethrlink::win32
             return out;
         }
 
+
+        auto write_all_handle(HANDLE h, const std::string &s) -> bool
+        {
+            std::size_t off = 0;
+            while (off < s.size())
+            {
+                DWORD written = 0;
+                const DWORD chunk = static_cast<DWORD>(
+                    std::min<std::size_t>(s.size() - off, 64 * 1024));
+                if (!WriteFile(h, s.data() + off, chunk, &written, nullptr) || written == 0)
+                    return false;
+                off += written;
+            }
+            return true;
+        }
+
+        auto read_line_handle(HANDLE h, std::string &pending, std::string &line) -> bool
+        {
+            for (;;)
+            {
+                const std::size_t nl = pending.find('\n');
+                if (nl != std::string::npos)
+                {
+                    line = pending.substr(0, nl);
+                    pending.erase(0, nl + 1);
+                    if (!line.empty() && line.back() == '\r')
+                        line.pop_back();
+                    return true;
+                }
+                char buf[4096];
+                DWORD n = 0;
+                if (!ReadFile(h, buf, sizeof(buf), &n, nullptr) || n == 0)
+                {
+                    if (!pending.empty())
+                    {
+                        line = std::move(pending);
+                        pending.clear();
+                        if (!line.empty() && line.back() == '\r')
+                            line.pop_back();
+                        return true;
+                    }
+                    return false;
+                }
+                pending.append(buf, n);
+                if (pending.size() > 1024 * 1024)
+                    pending.clear();
+            }
+        }
+
     }  // namespace
 
-    auto run_control_mode() -> int
+    auto run_control_mode_io(HANDLE in_h, HANDLE out_h) -> int
     {
         std::mutex out_mu;
         auto emit = [&](const std::string &line) {
             std::lock_guard<std::mutex> lock(out_mu);
-            std::fwrite(line.data(), 1, line.size(), stdout);
-            std::fputc('\n', stdout);
-            std::fflush(stdout);
+            std::string out = line;
+            out.push_back('\n');
+            (void)write_all_handle(out_h, out);
         };
 
         auto emit_log = [&](const std::string &msg) {
@@ -289,8 +339,9 @@ namespace tethrlink::win32
             }
         });
 
+        std::string in_pending;
         std::string line;
-        while (!quit.load(std::memory_order_acquire) && std::getline(std::cin, line))
+        while (!quit.load(std::memory_order_acquire) && read_line_handle(in_h, in_pending, line))
         {
             if (line.empty())
                 continue;
@@ -451,54 +502,16 @@ namespace tethrlink::win32
         return 0;
     }
 
-    namespace
-    {
-        auto bind_pipe_to_stdio(HANDLE pipe) -> bool
-        {
-            HANDLE h_in = nullptr;
-            HANDLE h_out = nullptr;
-            if (!DuplicateHandle(GetCurrentProcess(), pipe, GetCurrentProcess(), &h_in, 0, FALSE,
-                                 DUPLICATE_SAME_ACCESS)
-                || !DuplicateHandle(GetCurrentProcess(), pipe, GetCurrentProcess(), &h_out, 0, FALSE,
-                                    DUPLICATE_SAME_ACCESS))
-            {
-                if (h_in != nullptr)
-                    CloseHandle(h_in);
-                if (h_out != nullptr)
-                    CloseHandle(h_out);
-                return false;
-            }
-            const int fd_in = _open_osfhandle(reinterpret_cast<intptr_t>(h_in), _O_RDONLY | _O_BINARY);
-            const int fd_out =
-                _open_osfhandle(reinterpret_cast<intptr_t>(h_out), _O_WRONLY | _O_BINARY);
-            if (fd_in < 0 || fd_out < 0)
-            {
-                if (fd_in >= 0)
-                    _close(fd_in);
-                else
-                    CloseHandle(h_in);
-                if (fd_out >= 0)
-                    _close(fd_out);
-                else
-                    CloseHandle(h_out);
-                return false;
-            }
-            (void)_dup2(fd_in, 0);
-            (void)_dup2(fd_out, 1);
-            if (fd_in > 2)
-                _close(fd_in);
-            if (fd_out > 2)
-                _close(fd_out);
-            std::cin.clear();
-            return true;
-        }
-    }  // namespace
+
 
     auto run_control_relay_mode() -> int
     {
         const DWORD pid = GetCurrentProcessId();
-        const std::wstring pipe_name =
-            L"\\\\.\\pipe\\tethrlink-relay-" + std::to_wstring(pid);
+        // 双向各一条单向命名管道：GUI→worker（-in，服务端写/worker 读）、
+        // worker→GUI（-out，服务端读/worker 写）。避免单 duplex 管道上同步阻塞读写相互锁死。
+        const std::wstring base = L"\\\\.\\pipe\\tethrlink-relay-" + std::to_wstring(pid);
+        const std::wstring in_name = base + L"-in";
+        const std::wstring out_name = base + L"-out";
 
         PSECURITY_DESCRIPTOR sd = nullptr;
         if (ConvertStringSecurityDescriptorToSecurityDescriptorW(
@@ -509,14 +522,24 @@ namespace tethrlink::win32
         sa.nLength = sizeof(sa);
         sa.lpSecurityDescriptor = sd;
         sa.bInheritHandle = FALSE;
-        HANDLE pipe = CreateNamedPipeW(
-            pipe_name.c_str(), PIPE_ACCESS_DUPLEX,
+        HANDLE pipe_in = CreateNamedPipeW(
+            in_name.c_str(), PIPE_ACCESS_OUTBOUND,
+            PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT, 1, 64 * 1024, 64 * 1024, 0,
+            sd != nullptr ? &sa : nullptr);
+        HANDLE pipe_out = CreateNamedPipeW(
+            out_name.c_str(), PIPE_ACCESS_INBOUND,
             PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT, 1, 64 * 1024, 64 * 1024, 0,
             sd != nullptr ? &sa : nullptr);
         if (sd != nullptr)
             LocalFree(sd);
-        if (pipe == INVALID_HANDLE_VALUE)
+        if (pipe_in == INVALID_HANDLE_VALUE || pipe_out == INVALID_HANDLE_VALUE)
+        {
+            if (pipe_in != INVALID_HANDLE_VALUE)
+                CloseHandle(pipe_in);
+            if (pipe_out != INVALID_HANDLE_VALUE)
+                CloseHandle(pipe_out);
             return run_control_mode();
+        }
 
         bool service_ok = false;
         HANDLE svc = CreateFileW(L"\\\\.\\pipe\\TethrLinkServiceV1", GENERIC_READ | GENERIC_WRITE,
@@ -524,7 +547,7 @@ namespace tethrlink::win32
         if (svc != INVALID_HANDLE_VALUE)
         {
             const std::string req =
-                "SPAWN_CONTROL_WORKER " + std::string(pipe_name.begin(), pipe_name.end()) + "\n";
+                "SPAWN_CONTROL_WORKER " + std::string(in_name.begin(), in_name.end()) + "\n";
             DWORD written = 0;
             DWORD got = 0;
             char reply[128]{};
@@ -537,68 +560,132 @@ namespace tethrlink::win32
         if (!service_ok)
         {
             // 服务未安装/未运行：退回本进程直接跑（普通权限，仅旧行为兼容）。
-            CloseHandle(pipe);
+            CloseHandle(pipe_in);
+            CloseHandle(pipe_out);
             return run_control_mode();
         }
 
-        HANDLE ev = CreateEventW(nullptr, TRUE, FALSE, nullptr);
-        OVERLAPPED ov{};
-        ov.hEvent = ev;
-        BOOL ok = ConnectNamedPipe(pipe, &ov);
-        if (!ok && GetLastError() == ERROR_IO_PENDING)
-        {
-            if (WaitForSingleObject(ev, 8000) == WAIT_OBJECT_0)
-            {
-                DWORD transferred = 0;
-                ok = GetOverlappedResult(pipe, &ov, &transferred, FALSE);
-            }
-            else
-            {
-                (void)CancelIoEx(pipe, &ov);
-                ok = FALSE;
-            }
-        }
-        else if (!ok && GetLastError() == ERROR_PIPE_CONNECTED)
-        {
-            ok = TRUE;
-        }
-        if (ev != nullptr)
-            CloseHandle(ev);
+        // 服务端已同步拉起 worker，worker 会依次连接 -in（读）与 -out（写）两条管道。
+        const BOOL c_in = ConnectNamedPipe(pipe_in, nullptr);
+        const DWORD err_in = c_in ? 0u : GetLastError();
+        const BOOL c_out = (c_in || err_in == ERROR_PIPE_CONNECTED)
+                         ? ConnectNamedPipe(pipe_out, nullptr)
+                         : FALSE;
+        const DWORD err_out = c_out ? 0u : GetLastError();
+        const bool ok = (c_in || err_in == ERROR_PIPE_CONNECTED)
+                     && (c_out || err_out == ERROR_PIPE_CONNECTED);
 
-        if (!ok || !bind_pipe_to_stdio(pipe))
+        if (!ok)
         {
-            CloseHandle(pipe);
+            CloseHandle(pipe_in);
+            CloseHandle(pipe_out);
             return run_control_mode();
         }
-        CloseHandle(pipe);
-        return run_control_mode();
+
+        HANDLE hin = GetStdHandle(STD_INPUT_HANDLE);
+        HANDLE hout = GetStdHandle(STD_OUTPUT_HANDLE);
+        if (hin == nullptr || hin == INVALID_HANDLE_VALUE || hout == nullptr
+            || hout == INVALID_HANDLE_VALUE)
+        {
+            CloseHandle(pipe_in);
+            CloseHandle(pipe_out);
+            return run_control_mode();
+        }
+
+        // GUI stdin → -in 管道（worker 主线程读）
+        std::thread([pipe_in, hin] {
+            char buf[4096];
+            for (;;)
+            {
+                DWORD n = 0;
+                if (!ReadFile(hin, buf, sizeof(buf), &n, nullptr) || n == 0)
+                    break;
+                DWORD off = 0;
+                while (off < n)
+                {
+                    DWORD written = 0;
+                    if (!WriteFile(pipe_in, buf + off, n - off, &written, nullptr) || written == 0)
+                    {
+                        CloseHandle(pipe_in);
+                        return;
+                    }
+                    off += written;
+                }
+            }
+            // GUI 关闭/退出：关闭 -in 让 worker 读到 EOF 后自行收尾退出。
+            CloseHandle(pipe_in);
+        }).detach();
+
+        // -out 管道（worker 输出）→ GUI stdout
+        char buf[8192];
+        for (;;)
+        {
+            DWORD n = 0;
+            if (!ReadFile(pipe_out, buf, sizeof(buf), &n, nullptr) || n == 0)
+                break;
+            DWORD off = 0;
+            while (off < n)
+            {
+                DWORD written = 0;
+                if (!WriteFile(hout, buf + off, n - off, &written, nullptr) || written == 0)
+                {
+                    off = n;
+                    break;
+                }
+                off += written;
+            }
+            if (off < n)
+                break;
+        }
+        CloseHandle(pipe_out);
+        return 0;
     }
 
     auto run_control_pipe_worker(const std::wstring &pipe_name) -> int
     {
-        HANDLE pipe = INVALID_HANDLE_VALUE;
+        std::wstring in_name = pipe_name;
+        const std::wstring suffix = L"-in";
+        std::wstring out_name;
+        if (in_name.size() > suffix.size()
+            && in_name.compare(in_name.size() - suffix.size(), suffix.size(), suffix) == 0)
+            out_name = in_name.substr(0, in_name.size() - suffix.size()) + L"-out";
+        else
+            out_name = in_name + L"-out";
+
+        HANDLE h_in = INVALID_HANDLE_VALUE;
+        HANDLE h_out = INVALID_HANDLE_VALUE;
         for (int attempt = 0; attempt < 60; ++attempt)
         {
-            pipe = CreateFileW(pipe_name.c_str(), GENERIC_READ | GENERIC_WRITE, 0, nullptr,
-                               OPEN_EXISTING, 0, nullptr);
-            if (pipe != INVALID_HANDLE_VALUE)
+            if (h_in == INVALID_HANDLE_VALUE)
+                h_in = CreateFileW(in_name.c_str(), GENERIC_READ, 0, nullptr, OPEN_EXISTING, 0,
+                                   nullptr);
+            if (h_in != INVALID_HANDLE_VALUE && h_out == INVALID_HANDLE_VALUE)
+                h_out = CreateFileW(out_name.c_str(), GENERIC_WRITE, 0, nullptr, OPEN_EXISTING, 0,
+                                    nullptr);
+            if (h_in != INVALID_HANDLE_VALUE && h_out != INVALID_HANDLE_VALUE)
                 break;
-            const DWORD err = GetLastError();
-            if (err != ERROR_FILE_NOT_FOUND && err != ERROR_PIPE_BUSY)
-                return 1;
             Sleep(50);
         }
-        if (pipe == INVALID_HANDLE_VALUE)
-            return 1;
-        DWORD mode = PIPE_READMODE_BYTE;
-        (void)SetNamedPipeHandleState(pipe, &mode, nullptr, nullptr);
-        if (!bind_pipe_to_stdio(pipe))
+        if (h_in == INVALID_HANDLE_VALUE || h_out == INVALID_HANDLE_VALUE)
         {
-            CloseHandle(pipe);
+            if (h_in != INVALID_HANDLE_VALUE)
+                CloseHandle(h_in);
+            if (h_out != INVALID_HANDLE_VALUE)
+                CloseHandle(h_out);
             return 1;
         }
-        CloseHandle(pipe);
-        return run_control_mode();
+        DWORD mode = PIPE_READMODE_BYTE;
+        (void)SetNamedPipeHandleState(h_in, &mode, nullptr, nullptr);
+        const int rc = run_control_mode_io(h_in, h_out);
+        CloseHandle(h_in);
+        CloseHandle(h_out);
+        return rc;
+    }
+
+    auto run_control_mode() -> int
+    {
+        return run_control_mode_io(GetStdHandle(STD_INPUT_HANDLE),
+                                   GetStdHandle(STD_OUTPUT_HANDLE));
     }
 
 }  // namespace tethrlink::win32

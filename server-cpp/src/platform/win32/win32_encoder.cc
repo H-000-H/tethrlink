@@ -343,13 +343,14 @@ namespace tethrlink::win32
                 set_codec_ui4(capi, CODECAPI_AVEncMPVGOPSize,
                               static_cast<std::uint32_t>(std::max(1, cfg.fps) * 2));
                 // 兼顾 2.8K@60fps 核显低延迟编码速度与文字清晰度：
-                // QualityVsSpeed=25（QSV 对应均衡低延迟 TU4，单帧 <5ms），VBV 缓冲设为 ~256ms，
-                // 避免 VBV 过窄导致 Intel HEVC 丢帧/跳过输出，也防止单帧巨包冲垮 Tailscale UDP 队列。
+                // QualityVsSpeed=25（QSV 对应均衡低延迟 TU4，单帧 <5ms），默认 VBV 缓冲 ~384ms
+                // （48×kbps），给滚动/窗口切换留足码控余量改善默认显示观感，同时避免 VBV 过窄
+                // 导致 Intel HEVC 丢帧/跳过输出；快速滚动时再临时放大到 64×kbps 与 1.9×峰值。
                 set_codec_ui4(capi, CODECAPI_AVEncCommonQualityVsSpeed, 25u);
                 set_codec_ui4(capi, CODECAPI_AVEncCommonMaxBitRate,
-                              static_cast<std::uint32_t>(cfg.bitrate_kbps) * 1150u);
+                              static_cast<std::uint32_t>(cfg.bitrate_kbps) * 1300u);
                 set_codec_ui4(capi, CODECAPI_AVEncCommonBufferSize,
-                              static_cast<std::uint32_t>(cfg.bitrate_kbps) * 32u);
+                              static_cast<std::uint32_t>(cfg.bitrate_kbps) * 48u);
                 if (!hevc)
                     set_codec_bool(capi, CODECAPI_AVEncH264CABACEnable, true);
             }
@@ -424,6 +425,10 @@ namespace tethrlink::win32
                 set_codec_ui4(capi, CODECAPI_AVEncMPVDefaultBPictureCount, 0u);
                 set_codec_ui4(capi, CODECAPI_AVEncCommonMeanBitRate,
                               static_cast<std::uint32_t>(cfg.bitrate_kbps) * 1000u);
+                set_codec_ui4(capi, CODECAPI_AVEncCommonMaxBitRate,
+                              static_cast<std::uint32_t>(cfg.bitrate_kbps) * 1300u);
+                set_codec_ui4(capi, CODECAPI_AVEncCommonBufferSize,
+                              static_cast<std::uint32_t>(cfg.bitrate_kbps) * 48u);
                 set_codec_ui4(capi, CODECAPI_AVEncCommonQualityVsSpeed, 25u);
             }
 
@@ -706,9 +711,9 @@ namespace tethrlink::win32
                     set_codec_ui4(codec_api, CODECAPI_AVEncCommonMeanBitRate,
                                   static_cast<std::uint32_t>(live_kbps) * 1000u);
                     set_codec_ui4(codec_api, CODECAPI_AVEncCommonMaxBitRate,
-                                  static_cast<std::uint32_t>(live_kbps) * (boost ? 1800u : 1150u));
+                                  static_cast<std::uint32_t>(live_kbps) * (boost ? 1900u : 1300u));
                     set_codec_ui4(codec_api, CODECAPI_AVEncCommonBufferSize,
-                                  static_cast<std::uint32_t>(live_kbps) * (boost ? 48u : 32u));
+                                  static_cast<std::uint32_t>(live_kbps) * (boost ? 64u : 48u));
                     applied_boost = boost;
                 }
             }
