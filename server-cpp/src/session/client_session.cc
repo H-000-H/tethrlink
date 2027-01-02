@@ -351,14 +351,18 @@ namespace tethrlink::core
             if (is_wide && prev > 0)
             {
                 const std::int64_t gap = now - prev;
+                // 退避上限按链路延迟分档：真正的高延迟中继（RTT>=220ms）退到 1.4 秒，
+                // 像 Tailscale 直连（RTT 100ms 左右）只退到 700ms。直连丢一帧若退到 1.4 秒，
+                // 解码器等 IDR 的整段时间画面就停在上一帧，统计出来只剩 1 FPS。
+                const std::int64_t max_backoff = rtt_p95 >= 220 ? 1400 : 700;
                 if (gap < 1200)
                 {
                     // 连续请求退避：上一次 IDR 发出后不到 1.2 秒又来要关键帧，说明那张 IDR
                     // 大概率没被完整解码（拥塞丢包/发送队列积压）。继续每 350ms 重发一张
                     // 100KB+ 的 IDR 会把有效码率翻倍，把丢包链路彻底打死成死循环；
-                    // 逐步退避到 1.4 秒，让队列排空后再补关键帧。
+                    // 逐步退避，让队列排空后再补关键帧。
                     kf_gate->backoff_ms.store(
-                        std::min<std::int64_t>(1400, std::max(cooldown, min_cd) * 2),
+                        std::min<std::int64_t>(max_backoff, std::max(cooldown, min_cd) * 2),
                         std::memory_order_relaxed);
                 }
                 else if (gap > 2000)

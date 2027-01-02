@@ -359,7 +359,9 @@ namespace tethrlink::net
 
     auto RudpTunnel::write_tcp_all(const std::uint8_t *data, std::size_t len) -> bool
     {
-        // 阻塞写 + 部分写循环。TCP 写满时最多等 5s，stop() 通过 wake_fd_ 立刻打断。
+        // 阻塞写 + 部分写循环。TCP 写满时最多等 20s（与直连 TCP 视频路径一致），
+        // 避免平板切网/弱网短暂卡顿时直接把整条会话判死；stop() 通过 wake_fd_ 立刻打断。
+        constexpr std::int64_t kTcpWriteTimeoutMs = 20000;
         const auto start_ms = now_ms();
         std::size_t off = 0;
         while (off < len)
@@ -377,22 +379,25 @@ namespace tethrlink::net
             if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK))
             {
                 const auto elapsed = now_ms() - start_ms;
-                if (elapsed >= 5000)
+                if (elapsed >= kTcpWriteTimeoutMs)
                     return false;
                 struct pollfd pfds[2]{};
                 pfds[0].fd = tcp_fd_;
                 pfds[0].events = POLLOUT;
                 pfds[1].fd = wake_fd_;
                 pfds[1].events = POLLIN;
-                const int pr =
-                    ::poll(pfds, wake_fd_ >= 0 ? 2 : 1, static_cast<int>(5000 - elapsed));
+                const int pr = ::poll(
+                    pfds, wake_fd_ >= 0 ? 2 : 1,
+                    static_cast<int>(std::min<std::int64_t>(1000, kTcpWriteTimeoutMs - elapsed)));
                 if (pr < 0)
                 {
                     if (errno == EINTR)
                         continue;
                     return false;
                 }
-                if (pr == 0 || (wake_fd_ >= 0 && (pfds[1].revents & POLLIN) != 0))
+                if (pr == 0)
+                    continue;
+                if (wake_fd_ >= 0 && (pfds[1].revents & POLLIN) != 0)
                     return false;
                 if ((pfds[0].revents & (POLLERR | POLLHUP | POLLNVAL)) != 0)
                     return false;
@@ -625,7 +630,7 @@ namespace tethrlink::net
             const bool high_rtt = (rtt_p95 >= 40);
             // 中高延迟链路（RTT>=40ms）对 >=4 片帧加护，近期有 NACK 时对 >=2 片小帧
             // 也加护，单包丢失 0-RTT 本地恢复，避免等一个 RTT 重传造成队头阻塞。
-            if (total >= 12 || (high_rtt && total >= 4) || (total >= 2 && fec_hot_frames_ > 0))
+            if (total >= 12 || (high_rtt && total >= 2) || (total >= 2 && fec_hot_frames_ > 0))
             {
                 const std::size_t stride = total >= 12 ? kFecGroupChunks : total;
                 std::array<std::uint8_t, kRudpMaxChunk> fec_buf{};
@@ -703,6 +708,23 @@ namespace tethrlink::net
                 }
                 if (fec_batch > 0)
                     flush_fec_batch();
+            }
+        }
+        // 单分片小帧（静态桌面常见的重复 P 帧）没有 FEC 可保护：丢一个包就是整帧丢失，
+        // 客户端只能丢弃后续 P 帧并等下一张 IDR，116ms 链路上会周期性卡住 0.5~1.4 秒。
+        // 中高延迟或近期出现过 NACK 时，给这类小帧补发一份相同密文包（同一 seq/分片，
+        // 客户端按 frame+index 去重），让单包随机丢失可以零 RTT 自愈。
+        if (total == 1)
+        {
+            const int rtt_p95_dup = last_rtt_p95_ms_.load(std::memory_order_relaxed);
+            if (rtt_p95_dup >= 40 || fec_hot_frames_ > 0)
+            {
+                const auto &slot0 = ring_[base & kSendRingMask];
+                if (slot0.frame == frame && slot0.packet_len > 0)
+                {
+                    (void)::sendto(udp_fd_, slot0.packet.data(), slot0.packet_len, MSG_NOSIGNAL,
+                                   reinterpret_cast<const struct sockaddr *>(&sa), sizeof(sa));
+                }
             }
         }
         frames_sent_.fetch_add(1, std::memory_order_relaxed);

@@ -10,6 +10,13 @@
 
 ### What's new in __TAG__
 
+- **Fixed "1 FPS / red badge" freezes and spurious disconnects on direct-P2P overlay links**
+  - On wide / overlay links, single-chunk frames (typical for a static desktop) were not protected by FEC: one lost packet killed the whole frame, the decoder dropped every following P-frame and waited for a new IDR, so even ~1% random loss kept the picture nearly frozen at ~1 FPS while hammering the server with keyframe requests. Single-chunk frames are now sent twice on links with RTT ≥ 40 ms or recent NACKs (receiver deduplicates by frame+index; worst-case overhead ≤ ~0.6 Mbps), and 2–3 chunk frames now also get FEC parity, so isolated losses heal without a retransmission round trip.
+  - Keyframe backoff is now tiered by RTT: high-latency relays (≥ 220 ms) still back off up to 1.4 s, while direct overlay links (~100 ms) cap at 700 ms instead of freezing the picture for 1.4 s after every loss.
+
+- **Server no longer tears down sessions on brief TCP-fallback stalls**
+  - The TCP-fallback video write timeout used by the RUDP tunnel was only 5 s, so a short tablet network handoff or stall made the pipeline exit and the server end the session on its own. It now matches the 20 s direct-TCP timeout, and the session survives transient stalls.
+
 - **Wide-network stability: no more initial black screen / latency spikes / reconnect loops**
   - Adaptive sessions on wide / VPN-overlay links now start at the client-configured bitrate floor (e.g. 4000 kbps) instead of the link-derived maximum (~8.7 Mbps), and only probe upward slowly once stable. Previously the very first IDR saturated 3–5 Mbps Tailscale / hotspot paths, causing packet loss, 140 ms+ P95 jitter, black first frames and TCP fallback.
   - Repeated keyframe requests on wide links now back off (350 ms → 700 ms → 1.4 s) when the client asks again within 1.2 s of the last IDR, preventing IDR storms from doubling the effective bitrate and collapsing the link.
@@ -81,6 +88,13 @@
 **TethrLink __TAG__**：低延迟跨平台扩展屏 / 镜像投屏套件。把 Android 平板或另一台电脑变成 Linux（GNOME Wayland）/ Windows 主机的第二块屏幕，画面、声音、鼠标、原生多点触控、键盘 / 输入法、剪贴板和系统控制双向打通。
 
 ### __TAG__ 本次改进
+
+- **修复直连 P2P 单包丢失导致的「1 FPS 红点」卡死与短暂卡顿自断开会话**
+  - 覆盖网/广域链路上，单分片小帧（静态桌面下大量重复 P 帧都是单分片）没有 FEC 保护：丢一个包就是整帧丢失，客户端只能丢弃后续 P 帧等下一张 IDR，约 1% 的随机丢包就能让画面长期停在上一帧（徽标只显示 1 FPS 红点）并不断向服务端请求关键帧。现在 RTT ≥ 40ms 或近期出现过 NACK 时，单分片小帧会补发一份相同密文包（客户端按 frame+index 去重，最坏额外开销 ≤ 约 0.6 Mbps），2~3 分片帧也纳入 FEC 保护，孤立丢包无需等重传即可本地自愈。
+  - 关键帧退避按延迟分档：真正的高延迟中继（RTT ≥ 220ms）仍退避到 1.4 秒，Tailscale 直连（约 100ms）上限降到 700ms，丢一帧不再一冻就 1.4 秒。
+
+- **修复服务端在 TCP 回退短暂卡顿时自行断开会话**
+  - RUDP 隧道 TCP 回退的视频写超时只有 5 秒，平板切网/弱网短暂卡顿就会触发管线退出并由服务端主动结束会话（用户看到「服务器自己断开」）。现改为与直连 TCP 视频路径一致的 20 秒写超时，短暂卡顿不再把整条会话判死。
 
 - **跨网稳定性：修复刚连接黑屏、延迟飙高与反复重连**
   - 跨网/覆盖网（Tailscale、移动热点等）自适应会话改为按客户端配置的码率底线起步（如 4000 kbps），不再直接按链路推导上限（约 8.7 Mbps）起播；稳定后再由 ABR 逐步上探。此前首张 IDR 就会把 3~5 Mbps 的链路瞬间打满，引发丢包、P95 延迟 140ms+、首帧黑屏甚至回退 TCP 后断开。
