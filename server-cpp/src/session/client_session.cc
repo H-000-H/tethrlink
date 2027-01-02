@@ -312,11 +312,12 @@ namespace tethrlink::core
         auto trigger_keyframe = [this, last_kf_sent_ms, is_wide](bool log_tcp) {
             const auto now = detail::now_ms();
             const int rtt_p95 = client_rtt_p95_ms_.load(std::memory_order_relaxed);
-            // 跨网/弱网下最小关键帧间隔 1000ms，防止丢包抖动触发每秒 2~3 次 IDR 风暴，
-            // 把低码率预算全部吞光导致画面反复糊成马赛克。局域网保持 400ms 快速恢复。
-            const std::int64_t min_cd = is_wide ? 1000 : 400;
+            // 关键帧冷却必须远小于解码器的等待门限：之前跨网最小 1000ms、上浮到 2200ms，
+            // 导致 82ms 链路上一旦丢一帧就要等 1~2 秒才有 IDR，画面直接变成 PPT。
+            // 客户端本身有 250~350ms 请求节流，这里跨网 350ms / 局域网 400ms 足够防风暴。
+            const std::int64_t min_cd = is_wide ? 350 : 400;
             const std::int64_t cooldown =
-                std::clamp<std::int64_t>(static_cast<std::int64_t>(rtt_p95) * 3 / 2, min_cd, 2200);
+                std::clamp<std::int64_t>(static_cast<std::int64_t>(rtt_p95) * 3 / 4, min_cd, 900);
             auto prev = last_kf_sent_ms->load(std::memory_order_relaxed);
             if (prev > 0 && now - prev < cooldown)
                 return;

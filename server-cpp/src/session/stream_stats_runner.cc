@@ -54,14 +54,15 @@ namespace tethrlink::core
         int last_degrade_tick = -10;
         int prev_crtt = 0;
         // 与 Windows 端一致的底线保护：
-        // 广域/VPN/TCP 回退链路放宽到 600~2500 kbps，拥塞时真正让出带宽排空队列而不是锁死在 8000 kbps；
+        // 广域/VPN/TCP 回退链路尊重客户端配置的码率底线（默认 4000 kbps）；此前这里硬压到
+        // 2500 kbps，会让设置里的"码率底线 4000"名存实亡，并在 82ms 链路上连续砍 5 刀。
         // 局域网高分屏仍保留 10 Mbps（其余 6 Mbps）画质底线。
         const auto effective_floor_kbps = [&]() -> int {
             if (floor_kbps <= 0)
                 return 0;
             const bool tcp_fb = (tunnel_ptr != nullptr && tunnel_ptr->fallback_active());
             if (wide_field != 0 || tcp_fb)
-                return std::clamp(floor_kbps, 600, 2500);
+                return std::max(600, floor_kbps);
             return std::max(floor_kbps, out_width >= 2000 ? 10000 : 6000);
         };
         const auto degrade = [&](std::string &what, bool severe = false) -> bool {

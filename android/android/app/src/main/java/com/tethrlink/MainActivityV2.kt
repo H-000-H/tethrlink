@@ -857,9 +857,9 @@ class MainActivityV2 : AppCompatActivity() {
 
     internal fun requestKeyframeIfNeeded() {
         val now = System.currentTimeMillis()
-        // 高延迟/弱网自适应节流：避免 300ms 一次连发关键帧请求引发 IDR 风暴把画面压糊。
-        val rttP95 = com.tethrlink.net.UdpVideoTransport.Rtt.stats().p95.coerceAtLeast(0)
-        val cooldownMs = if (rttP95 >= 60) (rttP95 * 4L).coerceIn(900L, 1800L) else 350L
+        // 关键帧恢复速度优先：此前按 RTT 把冷却抬到 900~1800ms，丢一帧要等 1~2 秒才来 IDR，
+        // 82ms 链路上每丢一帧就冻结一次直接成 PPT；服务端已有 350ms 节流防 IDR 风暴。
+        val cooldownMs = 350L
         if (now - lastKeyframeReqAtMs < cooldownMs) return
         lastKeyframeReqAtMs = now
         if (inputOutputStream == null) return
@@ -2517,10 +2517,11 @@ class MainActivityV2 : AppCompatActivity() {
                     .putInt("p2p_last_fps", appFps)
                     .putInt("p2p_last_kbps", lastLinkStats?.kbps ?: 0)
                     .apply()
-                // 滞回切换中继微平滑：P95 >= 80ms 自动摊平突发成簇帧，P95 < 50ms 恢复 0ms 直出。
+                // 滞回切换中继微平滑：仅高延迟中继才加 1 帧缓冲；蜂窝/热点直连 80ms 很常见，
+                // 之前 80ms 就开启会把正常链路额外拖慢一帧并引入成簇抖动，门槛抬到 140/80ms。
                 if (dec != null) {
-                    if (r.p95 >= 80) dec.adaptiveJitterSmooth = true
-                    else if (r.p95 < 50) dec.adaptiveJitterSmooth = false
+                    if (r.p95 >= 140) dec.adaptiveJitterSmooth = true
+                    else if (r.p95 < 80) dec.adaptiveJitterSmooth = false
                 }
                 sendLinkStats(r.p95.toInt(), dropDelta, nackDelta)
             }

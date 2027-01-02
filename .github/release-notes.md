@@ -10,6 +10,11 @@
 
 ### What's new in __TAG__
 
+- **Fixed 82 ms-link keyframe freeze ("PPT" stutter) and P2P overlay mislabeling**
+  - Reduced server keyframe cooldown from 1000–2200 ms to 350–900 ms and client keyframe-request cooldown to 350 ms (keyframe-gate retry 400 ms), so a single lost frame no longer freezes the picture for 1–2 s on a normal cellular/overlay path; raster pacing (`adaptiveJitterSmooth`) now only activates above 140 ms RTT instead of 80 ms.
+  - Adaptive bitrate now honours the configured bitrate floor on wide/VPN links (previously clamped down to 2500 kbps even when the floor was 4000 kbps).
+  - Android link badge now treats Tailscale/virtual-overlay UDP with RTT ≤ 180 ms as direct P2P (`P2P 覆盖网直达`) instead of mislabeling 82 ms cellular direct paths as `DERP relay`, eliminating the badge flapping between P2P and VPN·UDP.
+
 - **Unified desktop app: Remote-control client integrated into `TethrLink Server`**
   - Merged the standalone Qt desktop client (`qt-client`) directly into `tethrlink-server` (new **Remote Control → Remote PC** sidebar workspace) with a single cross-platform binary on both Linux (OpenSSL + FFmpeg) and Windows (zero-dependency CNG + Media Foundation H.264/HEVC).
   - Fixed fixed-width 64-byte `TLHELO` handshake framing, safe teardown on exit, UDP packet-loss keyframe recovery (`keyframeNeeded` → `requestKeyframe`), and Windows `tethrlink-core.exe --version` reporting.
@@ -67,6 +72,11 @@
 **TethrLink __TAG__**：低延迟跨平台扩展屏 / 镜像投屏套件。把 Android 平板或另一台电脑变成 Linux（GNOME Wayland）/ Windows 主机的第二块屏幕，画面、声音、鼠标、原生多点触控、键盘 / 输入法、剪贴板和系统控制双向打通。
 
 ### __TAG__ 本次改进
+
+- **修复 82ms 链路关键帧冻结（卡成 PPT）与 P2P 覆盖网误标**
+  - 服务端关键帧冷却由 1000~2200ms 降回 350~900ms，客户端关键帧请求冷却固定 350ms（等待门限重试 400ms），蜂窝/组网正常 82ms 链路上丢一帧不再冻结 1~2 秒；画面微平滑（`adaptiveJitterSmooth`）门槛由 P95 80ms 提高到 140ms，避免正常高延迟直连被额外加帧缓冲。
+  - 自适应码率在广域/VPN 链路改为尊重客户端配置的码率底线（此前设置 4000 kbps 仍会被硬压到 2500 kbps）。
+  - 安卓链路徽标把 RTT ≤ 180ms 的 Tailscale/虚拟组网 UDP 判定为 `P2P 覆盖网直达`，不再把 82ms 的正常直连误标成 `DERP 中继`，消除徽标在 P2P 与 VPN·UDP 之间来回跳变。
 
 - **桌面端一体化：远控客户端直接集成进 `TethrLink 服务端`**
   - 将原独立 Qt 桌面客户端（`qt-client`）直接合入 `tethrlink-server`（侧栏新增「远程控制 → 远控电脑」工作区），Linux（OpenSSL + FFmpeg）与 Windows（零外部依赖 CNG + Media Foundation H.264/HEVC）统一单应用维护。

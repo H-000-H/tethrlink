@@ -187,9 +187,10 @@ internal fun MainActivityV2.describeActiveLink(): ActiveLinkStatus {
 
     val udpInputActive = canSendRealtimeInputOverUdp()
     val udpInputPkts = udp?.udpInputSentCount?.get() ?: 0L
-    // Tailscale/虚拟组网 IP 本身既可能是 DERP 中继（300ms+），也可能是 P2P 直达（~19ms）：
-    // 按实测链路 RTT 区分底层路径，避免直达时误标 VPN、中继时又误当成低延迟。
-    val overlayDirect = udpIsVpn && rttMs in 1..45
+    // Tailscale/虚拟组网 IP 本身既可能是 DERP 中继，也可能是 P2P 直达：
+    // 蜂窝/热点下直连 RTT 常见 60~150ms（82ms 属于正常直连），DERP 中继通常 200ms+。
+    // 之前用 45ms 当阈值，会把正常直连误标成 DERP，并随 RTT 波动在 P2P / VPN·UDP 之间来回跳变。
+    val overlayDirect = udpIsVpn && rttMs in 1..180
 
     val inputMode = when {
         udpInputActive && (!udpIsVpn || overlayDirect) ->
@@ -263,10 +264,10 @@ internal fun MainActivityV2.describeActiveLink(): ActiveLinkStatus {
     }
     return ActiveLinkStatus(
         badge = "VPN·UDP",
-        chipText = "VPN 隧道 UDP（DERP 中继）· ${udpHost ?: "--"}",
-        detailMode = "VPN 隧道内 UDP（经 DERP 中继转发，未建立直达 P2P）",
+        chipText = "VPN 隧道 UDP（疑似 DERP 中继）· ${udpHost ?: "--"}",
+        detailMode = "VPN 隧道内 UDP（延迟偏高，可能经 DERP 中继转发）",
         inputMode = inputMode,
-        color = if (rttMs in 0..45) COLOR_GOOD else COLOR_WARN,
+        color = COLOR_WARN,
         rttMs = rttMs,
         isP2pDirect = false,
     )

@@ -111,8 +111,8 @@ class StreamDecoder(
     private val minLeadNs: Long = if (smoothMode) frameDurNs * 2 else 0L
     /**
      * 高延迟/高抖动中继自动微平滑开关（由外层根据 RUDP RTT P95 动态切换）：
-     * 局域网（RTT < 50ms）保持关闭，0ms 额外延迟；
-     * 跨网段中继（RTT >= 80ms）自动开启 1 帧均匀步调（带 3 帧硬上限防延迟累积），
+     * 局域网 / 蜂窝直连（RTT P95 < 80ms）保持关闭，0ms 额外延迟；
+     * 高延迟中继（RTT P95 >= 140ms）自动开启 1 帧均匀步调（带 3 帧硬上限防延迟累积），
      * 防止成簇到达的帧堆在同一 VSync 被 SurfaceFlinger 丢弃造成肉眼卡顿。
      */
     @Volatile var adaptiveJitterSmooth: Boolean = false
@@ -431,7 +431,7 @@ class StreamDecoder(
         keyframeGateDrops++
         cntDropped.incrementAndGet()
         val now = System.currentTimeMillis()
-        if (now - lastKeyframeRetryMs >= 1000L) {
+        if (now - lastKeyframeRetryMs >= 400L) {
             lastKeyframeRetryMs = now
             onStillWaitingKeyframe?.invoke()
         }
