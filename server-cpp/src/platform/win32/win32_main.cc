@@ -49,6 +49,8 @@ namespace
         std::println("  --install-autostart  安装开机自启动（系统服务，锁屏/登录界面可运行并输入密码）");
         std::println("  --uninstall-autostart 卸载开机自启动");
         std::println("  --autostart-status   查看开机自启动状态");
+        std::println("  --screen-off         只关闭内屏背光并保持服务在线（不会让主机睡眠）");
+        std::println("  --screen-on          恢复由 --screen-off 保存的屏幕亮度");
     }
 
 }  // namespace
@@ -70,6 +72,10 @@ int main(int argc, char **argv)
             return tethrlink::win32::autostart_uninstall();
         if (a1 == "--autostart-status")
             return tethrlink::win32::autostart_status();
+        if (a1 == "--screen-off")
+            return tethrlink::win32::screen_off();
+        if (a1 == "--screen-on")
+            return tethrlink::win32::screen_on();
         if (a1 == "--autostart-install-elevated")
             return tethrlink::win32::autostart_install_elevated(false);
         if (a1 == "--autostart-uninstall-elevated")

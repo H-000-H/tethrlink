@@ -581,6 +581,9 @@ namespace tethrlink::win32
 
     MirrorServer::MirrorServer(MirrorServerConfig cfg) : cfg_(std::move(cfg))
     {
+        // 上次可能停在 --screen-off 的背光 0 状态；worker 重新拉起时先恢复，
+        // 避免重启/升级后把用户留在黑屏里。
+        (void)Win32Backlight::restore_dimmed_screen();
         state_.privacy = cfg_.privacy_mode;
         // 隐私模式下本机低层键盘钩子拦截物理键，Ctrl+P 作为本机退出隐私模式的紧急出口。
         backlight_.set_local_exit_handler([this] {
@@ -936,6 +939,7 @@ namespace tethrlink::win32
         // 兜底：无论会话线程是否已收尾，退出前都把物理显示器亮度恢复，
         // 并清掉隐私意图（与 Linux 停服务语义一致）。
         backlight_.restore();
+        (void)Win32Backlight::restore_dimmed_screen();
         {
             std::lock_guard<std::mutex> lock(cfg_mu_);
             cfg_.privacy_mode = false;
@@ -1496,6 +1500,10 @@ namespace tethrlink::win32
             }
             ~NotifierGuard() { clear(); }
         } privacy_guard{&privacy_mu_, &control_notifier_};
+
+        // 客户端已经通过握手；如果之前用 --screen-off 只关了背光，此时恢复亮度
+        // （如果同时开了隐私模式，下面 apply_privacy 会按隐私逻辑重新压到 0）。
+        (void)Win32Backlight::restore_dimmed_screen();
 
         // 会话开始时应用隐私意图，并把当前状态同步给客户端（平板端按钮靠它刷新）。
         bool want_privacy = false;

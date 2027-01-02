@@ -18,6 +18,9 @@ namespace tl
         explicit Control(QObject *parent = nullptr);
         ~Control() override;
 
+        /** 后端 tethrlink-core 的绝对路径（供 --screen-off 等一次性命令使用）。 */
+        static QString backendPath();
+
         void startBackend();
         bool running() const { return running_; }
 

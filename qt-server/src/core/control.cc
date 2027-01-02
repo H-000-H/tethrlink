@@ -66,6 +66,11 @@ namespace
 
 namespace tl
 {
+    QString Control::backendPath()
+    {
+        return findServerBin();
+    }
+
     Control::Control(QObject *parent) : QObject(parent)
     {
         connect(&proc_, &QProcess::readyReadStandardOutput, this, &Control::onStdout);

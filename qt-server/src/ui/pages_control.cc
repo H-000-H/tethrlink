@@ -14,6 +14,7 @@
 #include <QLabel>
 #include <QLineEdit>
 #include <QPlainTextEdit>
+#include <QProcess>
 #include <QPushButton>
 #include <QSettings>
 #include <QSpinBox>
@@ -64,6 +65,37 @@ namespace tl
             QStringLiteral("只是背光归零，画面照常送出；停止服务或退出程序会自动点亮。"),
             privacySwitch_);
         privacy->addRow(privacyRow_);
+#ifdef Q_OS_WIN
+        auto *screenOff = new QPushButton(QStringLiteral("关闭内屏"), privacy);
+        screenOff->setObjectName(QStringLiteral("ghost"));
+        screenOff->setCursor(Qt::PointingHandCursor);
+        screenOff->setToolTip(
+            QStringLiteral("只把内屏背光压到 0，不进入睡眠；平板连接时自动点亮，也可用恢复屏幕快捷方式。"));
+        privacy->addRow(new ui::ActionRow(
+            QStringLiteral("关闭内屏（保持在线）"),
+            QStringLiteral("只压背光到 0，不触发 Modern Standby；平板连接时自动点亮，恢复屏幕快捷方式也能点亮。"),
+            screenOff));
+        connect(screenOff, &QPushButton::clicked, this, [this] {
+            const QString bin = Control::backendPath();
+            if (bin.isEmpty())
+            {
+                appendLog(QStringLiteral("关闭显示器失败：未找到 tethrlink-core"));
+                return;
+            }
+            QProcess proc;
+            proc.setProgram(bin);
+            proc.setArguments({QStringLiteral("--screen-off")});
+            proc.setCreateProcessArgumentsModifier([](QProcess::CreateProcessArguments *args) {
+                args->flags |= 0x08000000; // CREATE_NO_WINDOW
+            });
+            if (!proc.startDetached())
+            {
+                appendLog(QStringLiteral("关闭显示器失败：无法启动 %1").arg(bin));
+                return;
+            }
+            appendLog(QStringLiteral("已关闭内屏背光；系统保持在线，投屏连接时自动点亮"));
+        });
+#endif
         v->addWidget(privacy);
 
         auto *session = new ui::Group(QStringLiteral("会话"),

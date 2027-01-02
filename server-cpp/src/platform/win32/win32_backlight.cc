@@ -38,6 +38,7 @@ namespace tethrlink::win32
         std::atomic<Win32Backlight *> g_owner{nullptr};
         std::atomic<bool> g_hook_ctrl_down{false};
         std::atomic<ULONGLONG> g_last_touch_inject_tick{0};
+        std::mutex g_screen_off_mu;
 
         auto query_windows_build(ULONG &build) -> bool
         {
@@ -216,6 +217,15 @@ namespace tethrlink::win32
             const bool ok = atk_call(handle, kAtkMethodDevs, kAtkTufKbBrightness, param, result);
             CloseHandle(handle);
             return ok && result == 1;
+        }
+
+        auto screen_off_state_path() -> std::wstring
+        {
+            wchar_t base[MAX_PATH]{};
+            const DWORD n = GetEnvironmentVariableW(L"ProgramData", base, MAX_PATH);
+            if (n == 0 || n >= MAX_PATH)
+                return L"C:\\ProgramData\\TethrLink\\screen_off.saved";
+            return std::wstring(base) + L"\\TethrLink\\screen_off.saved";
         }
 
         auto privacy_state_path() -> std::wstring
@@ -468,6 +478,130 @@ namespace tethrlink::win32
             return ok;
         }
     }  // namespace
+
+    namespace
+    {
+        auto load_saved_screen_off()
+            -> std::vector<std::pair<std::wstring, std::uint32_t>>
+        {
+            std::vector<std::pair<std::wstring, std::uint32_t>> saved;
+            std::ifstream f(wide_to_ascii(screen_off_state_path()), std::ios::binary);
+            if (!f)
+                return saved;
+            std::string line;
+            std::string pending_name;
+            while (std::getline(f, line))
+            {
+                if (!line.empty() && line.back() == '\r')
+                    line.pop_back();
+                if (line.starts_with("name="))
+                {
+                    pending_name = line.substr(5);
+                }
+                else if (line.starts_with("value=") && !pending_name.empty())
+                {
+                    try
+                    {
+                        const auto value =
+                            static_cast<std::uint32_t>(std::stoul(line.substr(6)));
+                        saved.emplace_back(ascii_to_wide(pending_name), value);
+                    }
+                    catch (...)
+                    {
+                    }
+                    pending_name.clear();
+                }
+            }
+            return saved;
+        }
+
+        void clear_saved_screen_off_file(const std::wstring &path) noexcept
+        {
+            // 目录 ACL 给普通用户 Write 但没有 Delete，DeleteFileW 可能失败；
+            // 先截断成 count=0，保证下次读取不会再拿到旧的原亮度。
+            std::ofstream f(wide_to_ascii(path), std::ios::binary | std::ios::trunc);
+            if (f)
+                f << "version=1\ncount=0\n";
+            (void)DeleteFileW(path.c_str());
+        }
+    }  // namespace
+
+    auto Win32Backlight::dim_screen_only() -> bool
+    {
+        std::lock_guard<std::mutex> lock(g_screen_off_mu);
+        std::vector<std::pair<std::wstring, std::uint32_t>> current;
+        if (!wmi_read_brightness(current) || current.empty())
+            return false;
+
+        bool all_zero = true;
+        for (const auto &[name, value] : current)
+        {
+            (void)name;
+            if (value != 0)
+            {
+                all_zero = false;
+                break;
+            }
+        }
+        const std::wstring path = screen_off_state_path();
+        // 已经把背光压到 0 且保存过原亮度：重复点击不做任何事，避免把 0 当成原亮度覆盖。
+        if (all_zero && !load_saved_screen_off().empty())
+            return true;
+
+        // 用户可能用亮度键手动恢复过；此时旧保存值已过时，按当前亮度重新保存。
+        clear_saved_screen_off_file(path);
+        const std::wstring dir = path.substr(0, path.find_last_of(L'\\'));
+        (void)CreateDirectoryW(dir.c_str(), nullptr);
+        {
+            std::ofstream f(wide_to_ascii(path), std::ios::binary | std::ios::trunc);
+            if (!f)
+                return false;
+            f << "version=1\ncount=" << current.size() << "\n";
+            for (const auto &[name, value] : current)
+                f << "name=" << wide_to_ascii(name) << "\nvalue=" << value << "\n";
+        }
+
+        bool any = false;
+        for (const auto &[name, value] : current)
+        {
+            (void)value;
+            if (wmi_set_brightness(name, 0))
+                any = true;
+        }
+        if (!any)
+        {
+            clear_saved_screen_off_file(path);
+            return false;
+        }
+        return true;
+    }
+
+    auto Win32Backlight::restore_dimmed_screen() -> bool
+    {
+        std::lock_guard<std::mutex> lock(g_screen_off_mu);
+        const std::wstring path = screen_off_state_path();
+        const auto saved = load_saved_screen_off();
+        if (saved.empty())
+        {
+            // 清掉可能残留的 count=0 文件；删除失败也无害。
+            std::ifstream probe(wide_to_ascii(path), std::ios::binary);
+            if (probe.good())
+            {
+                probe.close();
+                (void)DeleteFileW(path.c_str());
+            }
+            return true;
+        }
+        bool any = false;
+        for (const auto &[name, value] : saved)
+        {
+            if (wmi_set_brightness(name, value))
+                any = true;
+        }
+        if (any)
+            clear_saved_screen_off_file(path);
+        return any;
+    }
 
     void note_remote_touch_injection() noexcept
     {

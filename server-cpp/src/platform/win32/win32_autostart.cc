@@ -5,6 +5,7 @@
 #define WIN32_LEAN_AND_MEAN
 #endif
 #include <windows.h>
+#include <powerbase.h>
 #include <sddl.h>
 #include <shellapi.h>
 #include <tlhelp32.h>
@@ -26,6 +27,7 @@
 #include <vector>
 
 #include "platform/win32/win32_autostart.hh"
+#include "platform/win32/win32_backlight.hh"
 
 namespace tethrlink::win32
 {
@@ -39,7 +41,6 @@ namespace tethrlink::win32
         SERVICE_STATUS_HANDLE g_status_handle = nullptr;
         SERVICE_STATUS g_status{};
         HANDLE g_stop_event = nullptr;
-        HANDLE g_suspend_wake_timer = nullptr;
         HANDLE g_child_process = nullptr;
         DWORD g_child_pid = 0;
         DWORD g_child_session = 0xFFFFFFFFu;
@@ -625,25 +626,6 @@ namespace tethrlink::win32
                     (void)h;
                 }
                 return NO_ERROR;
-            case SERVICE_CONTROL_POWEREVENT:
-                // 电源键在 Modern Standby 机型上会无视“关闭显示器”设置而直接进入
-                // S0 低电量待机。进入待机前预订一个“仅唤醒 SoC、不点亮屏幕”的
-                // 唤醒定时器，待机后立即把系统拉回可联网工作态；屏幕继续保持熄灭，
-                // 服务端在远端连上后由会话的 ES_DISPLAY_REQUIRED 点亮显示。
-                if (event_type == PBT_APMSUSPEND && g_suspend_wake_timer)
-                {
-                    LARGE_INTEGER due{};
-                    due.QuadPart = -15000000LL; // 1.5 秒后唤醒 SoC
-                    const BOOL ok =
-                        SetWaitableTimer(g_suspend_wake_timer, &due, 0, nullptr, nullptr, TRUE);
-                    service_log(ok ? "power: 检测到进入待机，已预订 1.5s 唤醒系统（不点亮屏幕）"
-                                   : "power: 预订待机唤醒定时器失败");
-                }
-                else if (event_type == PBT_APMRESUMEAUTOMATIC || event_type == PBT_APMRESUMESUSPEND)
-                {
-                    service_log("power: 系统已从待机恢复");
-                }
-                return NO_ERROR;
             case SERVICE_CONTROL_INTERROGATE:
                 if (g_status_handle)
                     SetServiceStatus(g_status_handle, &g_status);
@@ -672,7 +654,6 @@ namespace tethrlink::win32
             enable_privilege(SE_TCB_NAME);
             enable_privilege(SE_ASSIGNPRIMARYTOKEN_NAME);
             g_stop_event = CreateEventW(nullptr, TRUE, FALSE, nullptr);
-            g_suspend_wake_timer = CreateWaitableTimerW(nullptr, FALSE, nullptr);
             ServiceKeepAwake keep_awake;
             service_log("service: 启动");
             service_log(keep_awake.active()
@@ -682,8 +663,7 @@ namespace tethrlink::win32
 
             g_status.dwCurrentState = SERVICE_RUNNING;
             g_status.dwControlsAccepted =
-                SERVICE_ACCEPT_STOP | SERVICE_ACCEPT_SHUTDOWN | SERVICE_ACCEPT_SESSIONCHANGE
-                | SERVICE_ACCEPT_POWEREVENT;
+                SERVICE_ACCEPT_STOP | SERVICE_ACCEPT_SHUTDOWN | SERVICE_ACCEPT_SESSIONCHANGE;
             g_status.dwWaitHint = 0;
             SetServiceStatus(g_status_handle, &g_status);
 
@@ -698,12 +678,6 @@ namespace tethrlink::win32
             {
                 CloseHandle(g_stop_event);
                 g_stop_event = nullptr;
-            }
-            if (g_suspend_wake_timer)
-            {
-                CancelWaitableTimer(g_suspend_wake_timer);
-                CloseHandle(g_suspend_wake_timer);
-                g_suspend_wake_timer = nullptr;
             }
         }
 
@@ -876,6 +850,33 @@ namespace tethrlink::win32
             return 1;
         }
         return 0;
+    }
+
+    int screen_off()
+    {
+        // 不能调用 SC_MONITORPOWER：Modern Standby 机型上关屏会直接进入 S0 待机
+        // （Kernel-Power 506），网络和服务都会停，反而连不上。这里只把 WMI 可控的
+        // 内屏背光压到 0，显示器在系统看来仍然点亮，所以不会触发 Modern Standby；
+        // 远端采集照常，客户端连上/服务重启或 --screen-on 时恢复原亮度。
+        if (Win32Backlight::dim_screen_only())
+        {
+            std::println("已关闭内屏背光（系统保持在线，不会进入睡眠）；"
+                         "平板连接或运行 --screen-on 可恢复亮度。");
+            return 0;
+        }
+        std::println("关闭屏幕失败：没有可用的 WMI 背光控制（外接显示器请直接关显示器电源）。");
+        return 1;
+    }
+
+    int screen_on()
+    {
+        if (Win32Backlight::restore_dimmed_screen())
+        {
+            std::println("已恢复屏幕亮度。");
+            return 0;
+        }
+        std::println("恢复屏幕亮度失败。");
+        return 1;
     }
 
     int autostart_install()

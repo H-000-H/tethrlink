@@ -64,6 +64,16 @@ namespace tethrlink::win32
         /** 无条件销毁隐私叠层、卸载输入钩子并恢复所有已拉黑的显示器。 */
         void restore() noexcept;
 
+        /**
+         * “只关显示器保持在线”：把 WMI 可控的内屏背光降到 0 并保存原亮度。
+         * 不调用 SC_MONITORPOWER（Modern Standby 机型上关屏即进入 S0 待机，
+         * 网络会断），也不创建遮罩/输入钩子；系统保持活动，远端采集照常。
+         */
+        [[nodiscard]] static auto dim_screen_only() -> bool;
+
+        /** 恢复 dim_screen_only 保存的原亮度；没有保存状态时返回 true。 */
+        [[nodiscard]] static auto restore_dimmed_screen() -> bool;
+
     private:
         struct SavedScreen
         {
