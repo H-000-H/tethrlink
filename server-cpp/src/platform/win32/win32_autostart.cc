@@ -48,6 +48,56 @@ namespace tethrlink::win32
         std::mutex g_child_mutex;
         std::mutex g_spawn_mutex;
 
+        // 常驻服务必须阻止系统空闲睡眠/Modern Standby：只允许息屏/锁屏，不允许
+        // Wi-Fi 被待机断开，否则平板在息屏后连不上，也无法把主机“唤醒”。
+        // PowerRequest 会显示在 powercfg /requests，便于排查；ES_SYSTEM_REQUIRED
+        // 作为兜底同时生效。注意不要加 ES_DISPLAY_REQUIRED，熄屏仍由系统正常控制。
+        struct ServiceKeepAwake
+        {
+            HANDLE request = nullptr;
+            bool execution_state = false;
+
+            ServiceKeepAwake() noexcept
+            {
+                REASON_CONTEXT ctx{};
+                ctx.Version = POWER_REQUEST_CONTEXT_VERSION;
+                ctx.Flags = POWER_REQUEST_CONTEXT_SIMPLE_STRING;
+                ctx.Reason.SimpleReasonString =
+                    const_cast<LPWSTR>(L"TethrLink 远程控制服务保持在线（允许息屏）");
+                request = PowerCreateRequest(&ctx);
+                if (request != nullptr && request != INVALID_HANDLE_VALUE)
+                {
+                    if (PowerSetRequest(request, PowerRequestSystemRequired) == FALSE)
+                    {
+                        CloseHandle(request);
+                        request = nullptr;
+                    }
+                }
+                else
+                {
+                    request = nullptr;
+                }
+                if (SetThreadExecutionState(ES_CONTINUOUS | ES_SYSTEM_REQUIRED) != 0)
+                    execution_state = true;
+            }
+
+            ~ServiceKeepAwake()
+            {
+                if (request != nullptr)
+                {
+                    (void)PowerClearRequest(request, PowerRequestSystemRequired);
+                    CloseHandle(request);
+                }
+                if (execution_state)
+                    (void)SetThreadExecutionState(ES_CONTINUOUS);
+            }
+
+            bool active() const noexcept
+            {
+                return request != nullptr || execution_state;
+            }
+        };
+
         std::wstring module_path()
         {
             wchar_t buf[MAX_PATH * 4]{};
@@ -602,7 +652,11 @@ namespace tethrlink::win32
             enable_privilege(SE_TCB_NAME);
             enable_privilege(SE_ASSIGNPRIMARYTOKEN_NAME);
             g_stop_event = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+            ServiceKeepAwake keep_awake;
             service_log("service: 启动");
+            service_log(keep_awake.active()
+                            ? "power: 已保持系统在线（允许息屏/锁屏，息屏后仍可远程连接）"
+                            : "power: 防休眠请求失败");
             std::thread(control_pipe_loop).detach();
 
             g_status.dwCurrentState = SERVICE_RUNNING;
