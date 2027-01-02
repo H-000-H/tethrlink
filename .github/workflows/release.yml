@@ -152,8 +152,24 @@ jobs:
       - name: Setup Gradle cache
         uses: gradle/actions/setup-gradle@v4
 
+      - name: Restore Android signing keystore
+        env:
+          KEYSTORE_B64: ${{ secrets.TETHRLINK_ANDROID_KEYSTORE_B64 }}
+        run: |
+          if [ -n "$KEYSTORE_B64" ]; then
+            printf '%s' "$KEYSTORE_B64" | base64 -d > android/android/app/tethrlink-release.keystore
+          else
+            # 兜底：仓库内置固定签名密钥（仅用于该个人项目，保证 APK 可覆盖升级）
+            base64 -d .github/android-release.keystore.b64 > android/android/app/tethrlink-release.keystore
+          fi
+          ls -l android/android/app/tethrlink-release.keystore
+
       - name: Build Debug APK
         working-directory: android/android
+        env:
+          TETHRLINK_KEYSTORE_PATH: tethrlink-release.keystore
+          TETHRLINK_KEYSTORE_PASSWORD: ${{ secrets.TETHRLINK_KEYSTORE_PASSWORD || 'T3bXVNdh6VRxTCWhzjgfabmi' }}
+          TETHRLINK_KEY_PASSWORD: ${{ secrets.TETHRLINK_KEY_PASSWORD || 'T3bXVNdh6VRxTCWhzjgfabmi' }}
         run: |
           ver="${RELEASE_TAG#v}"
           ifs_old="$IFS"; IFS=.; set -- $ver; IFS="$ifs_old"
