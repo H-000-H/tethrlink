@@ -94,6 +94,10 @@ namespace tethrlink::win32
                                             std::size_t dst_cap) -> bool;
 
         [[nodiscard]] auto has_last_frame() const noexcept -> bool { return has_last_frame_; }
+        /** 最近一帧 DXGI 脏矩形/移动矩形占当前屏比例（0..1），用于运动自适应码控。 */
+        [[nodiscard]] auto last_change_ratio() const noexcept -> float { return last_change_ratio_; }
+        /** 当前采集线程是否附着在锁屏/UAC 安全桌面。 */
+        [[nodiscard]] auto is_secure_desktop() const noexcept -> bool { return secure_desktop_; }
         /** 复制一份最新帧到池中全新 NV12 槽位（GPU 显存内拷贝 <0.05ms），避免把同一表面指针重复塞给 HEVC MFT。 */
         [[nodiscard]] auto clone_last_nv12() noexcept -> ID3D11Texture2D *;
 
@@ -108,6 +112,13 @@ namespace tethrlink::win32
         [[nodiscard]] auto create_duplication() -> Status;
         [[nodiscard]] auto create_video_processor() -> Status;
         void release_duplication() noexcept;
+
+        // 锁屏（Winlogon）与 UAC 授权运行在独立安全桌面：SYSTEM 后端保持同一进程与连接存活，
+        // 采集线程实时切到当前输入桌面（Default ↔ Winlogon/安全桌面）并释放/重建对应采集路径。
+        void sync_active_desktop(bool force = false) noexcept;
+        void release_desktop_attachment() noexcept;
+        [[nodiscard]] auto compute_frame_change_ratio(const DXGI_OUTDUPL_FRAME_INFO &fi) noexcept
+            -> float;
 
         // ── 安全桌面（锁屏/登录界面）GDI BitBlt 回退采集 ──
         // 锁屏/UAC 的 Winlogon 安全桌面上 DXGI Desktop Duplication 可能返回
@@ -180,6 +191,13 @@ namespace tethrlink::win32
         std::vector<std::uint8_t> gdi_bgra_;
         std::vector<std::uint8_t> gdi_nv12_;
         int access_lost_count_ = 0;
+        // 当前线程附着的桌面与模式（Default / Winlogon 等安全桌面）
+        HDESK attached_desktop_handle_ = nullptr;
+        std::wstring attached_desktop_;
+        bool secure_desktop_ = false;
+        ULONGLONG last_desktop_poll_ms_ = 0;
+        float last_change_ratio_ = 0.0F;
+        std::vector<std::uint8_t> metadata_buf_;
 
         // 光标状态（CPU 侧，GPU 上传与 CPU 回退合成共用）
         bool cursor_state_valid_ = false;

@@ -73,6 +73,9 @@ namespace tethrlink::win32
         /** 请求下一帧强制输出 IDR 关键帧。 */
         void request_keyframe() noexcept;
 
+        /** 快速滚动等大面积运动帧的瞬时 VBV 码率弹性开关（只调 MaxBitRate/BufferSize）。 */
+        void set_motion_boost(bool on) noexcept;
+
         [[nodiscard]] auto encoder_name() const -> std::string;
         [[nodiscard]] auto is_hardware() const noexcept -> bool;
         [[nodiscard]] auto is_hevc() const noexcept -> bool;

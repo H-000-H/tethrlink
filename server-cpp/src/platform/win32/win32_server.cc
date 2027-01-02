@@ -825,9 +825,12 @@ namespace tethrlink::win32
                 WSACleanup();
                 return 1;
             }
-            const BOOL reuse = TRUE;
-            (void)setsockopt(listen_s, SOL_SOCKET, SO_REUSEADDR,
-                             reinterpret_cast<const char *>(&reuse), sizeof(reuse));
+            // SO_EXCLUSIVEADDRUSE：Windows 上 SO_REUSEADDR 允许多个 socket 同时绑定同一端口
+            // （安全桌面 worker 与 Default 桌面 GUI 后端会互相抢 8765，客户端连到谁随机），
+            // 改用独占绑定确保任一时刻只有一个后端监听。
+            const BOOL exclusive = TRUE;
+            (void)setsockopt(listen_s, SOL_SOCKET, SO_EXCLUSIVEADDRUSE,
+                             reinterpret_cast<const char *>(&exclusive), sizeof(exclusive));
             if (bind(listen_s, reinterpret_cast<const sockaddr *>(&addr), sizeof(addr)) == 0
                 && listen(listen_s, 4) == 0)
             {
@@ -2107,6 +2110,12 @@ namespace tethrlink::win32
         std::int64_t last_static_encode_ms = 0;
         int consec_encode_err = 0;
         int consec_capture_err = 0;
+        // 运动自适应码控：DXGI 脏矩形占比 → EMA → 快速滚动时临时抬高 VBV 峰值/缓冲，
+        // 避免 CBR 低 VBV 下滚动帧残差大导致量化飙升一瞬模糊；停滑 160ms 后立即回落。
+        float motion_ema = 0.0F;
+        bool scroll_boost = false;
+        std::int64_t last_capture_ms = 0;
+        bool last_secure_logged = false;
 
         while (!stop_.load(std::memory_order_acquire)
                && !session_stop.load(std::memory_order_acquire))
@@ -2132,6 +2141,13 @@ namespace tethrlink::win32
             ID3D11Texture2D *nv12_tex = nullptr;
             std::int64_t pts_100ns = 0;
             const auto st = capture.acquire_nv12(frame_timeout_ms, &nv12_tex, pts_100ns);
+            const bool secure_now = capture.is_secure_desktop();
+            if (secure_now != last_secure_logged)
+            {
+                last_secure_logged = secure_now;
+                emit_log(secure_now ? "检测到锁屏/UAC 安全桌面，已切换采集与输入，会话保持"
+                                    : "已返回 Default 桌面，恢复 DXGI 采集");
+            }
             if (st == DxgiCapture::AcquireStatus::FrameReady)
             {
                 const auto cap_now = std::chrono::steady_clock::now();
@@ -2158,8 +2174,17 @@ namespace tethrlink::win32
                 }
                 consec_encode_err = 0;
                 consec_capture_err = 0;
+                const float change_ratio = capture.last_change_ratio();
+                motion_ema = motion_ema * 0.55F + change_ratio * 0.45F;
+                const bool want_boost = change_ratio >= 0.10F && motion_ema >= 0.16F;
+                if (want_boost != scroll_boost)
+                {
+                    scroll_boost = want_boost;
+                    encoder.set_motion_boost(scroll_boost);
+                }
+                last_capture_ms = now_ms();
                 static_refine_left = 3;
-                last_static_encode_ms = now_ms();
+                last_static_encode_ms = last_capture_ms;
                 continue;
             }
 
@@ -2167,6 +2192,12 @@ namespace tethrlink::win32
             {
                 consec_capture_err = 0;
                 const auto now = now_ms();
+                motion_ema *= 0.92F;
+                if (scroll_boost && now - last_capture_ms >= 160)
+                {
+                    scroll_boost = false;
+                    encoder.set_motion_boost(false);
+                }
                 // 1) 运动刚停下：间隔 50ms 拷贝最新帧到新 NV12 槽位补编 3 个轻量 P 帧锐化收敛
                 if (static_refine_left > 0 && capture.has_last_frame()
                     && (now - last_static_encode_ms) >= 50)
@@ -2229,9 +2260,15 @@ namespace tethrlink::win32
 
             if (st == DxgiCapture::AcquireStatus::AccessLost)
             {
-                // UAC / 全屏切换 / 锁屏：下次 acquire_nv12 自动重建 Duplication；
+                // UAC / 全屏切换 / 锁屏：下次 acquire_nv12 自动重建 Duplication 或切到安全桌面；
                 // 若持续拿不到桌面则退避，避免没有采到帧时忙等占满 CPU。
                 consec_capture_err = 0;
+                motion_ema = 0.0F;
+                if (scroll_boost)
+                {
+                    scroll_boost = false;
+                    encoder.set_motion_boost(false);
+                }
                 encoder.request_keyframe();
                 Sleep(50);
                 continue;

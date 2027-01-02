@@ -5,6 +5,7 @@
 #define WIN32_LEAN_AND_MEAN
 #endif
 #include <windows.h>
+#include <sddl.h>
 #include <shellapi.h>
 #include <tlhelp32.h>
 #include <userenv.h>
@@ -20,6 +21,8 @@
 #include <mutex>
 #include <print>
 #include <string>
+#include <string_view>
+#include <thread>
 #include <vector>
 
 #include "platform/win32/win32_autostart.hh"
@@ -39,9 +42,11 @@ namespace tethrlink::win32
         HANDLE g_child_process = nullptr;
         DWORD g_child_pid = 0;
         DWORD g_child_session = 0xFFFFFFFFu;
-        bool g_child_secure = false;
+        bool g_child_relay = false;
+        std::wstring g_child_pipe;
         bool g_child_valid = false;
         std::mutex g_child_mutex;
+        std::mutex g_spawn_mutex;
 
         std::wstring module_path()
         {
@@ -136,8 +141,9 @@ namespace tethrlink::win32
             return found;
         }
 
-        // 终止指定会话内同名进程（用于锁屏时释放被用户态后端占用的端口/桌面）。
-        void kill_session_processes(const wchar_t *exe_name, DWORD session, DWORD except_pid)
+        // 终止指定会话内同名进程（保留作兼容兜底；新锁屏/UAC 逻辑不再杀进程导致断线）。
+        [[maybe_unused]] void kill_session_processes(const wchar_t *exe_name, DWORD session,
+                                                     DWORD except_pid)
         {
             HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
             if (snap == INVALID_HANDLE_VALUE)
@@ -190,7 +196,7 @@ namespace tethrlink::win32
             return dup;
         }
 
-        HANDLE token_from_process(const wchar_t *exe_name, DWORD session)
+        [[maybe_unused]] HANDLE token_from_process(const wchar_t *exe_name, DWORD session)
         {
             DWORD pid = 0;
             if (!process_in_session_exists(exe_name, session, &pid))
@@ -301,7 +307,8 @@ namespace tethrlink::win32
             g_child_process = nullptr;
             g_child_pid = 0;
             g_child_session = 0xFFFFFFFFu;
-            g_child_secure = false;
+            g_child_relay = false;
+            g_child_pipe.clear();
             g_child_valid = false;
             return true;
         }
@@ -316,17 +323,25 @@ namespace tethrlink::win32
             CloseHandle(g_child_process);
             g_child_process = nullptr;
             g_child_pid = 0;
+            g_child_session = 0xFFFFFFFFu;
+            g_child_relay = false;
+            g_child_pipe.clear();
             g_child_valid = false;
             return false;
         }
 
-        bool spawn_child_once(DWORD session, bool secure)
+        // 统一在活动会话 Default 桌面以服务自身 LocalSystem 令牌启动后端：
+        //   · relay=true：界面进程（tethrlink-core control）中继请求的 SYSTEM worker，
+        //     通过命名管道把 worker 的 stdin/stdout 接回 GUI，具备 UIPI 穿透与安全桌面访问能力；
+        //   · relay=false：无界面时服务独立托管的后端（冷启动/登录界面也走同一 spawn）。
+        bool spawn_session_worker(DWORD session, const std::wstring &control_pipe, bool relay)
         {
+            std::lock_guard<std::mutex> spawn_lock(g_spawn_mutex);
             const std::wstring exe = module_path();
             if (exe.empty())
                 return false;
 
-            // 先停掉旧实例，释放监听端口，避免新实例绑定失败。
+            // 先停掉旧实例，释放独占监听端口，避免新实例绑定失败。
             {
                 std::lock_guard<std::mutex> lk(g_child_mutex);
                 kill_child_locked();
@@ -337,36 +352,27 @@ namespace tethrlink::win32
             void *env_block = nullptr;
             if (env_user_token)
                 (void)CreateEnvironmentBlock(&env_block, env_user_token, FALSE);
-
-            HANDLE spawn_token = nullptr;
-            if (secure)
+            if (relay && env_block == nullptr)
             {
-                spawn_token = token_from_process(L"LogonUI.exe", session);
-                if (!spawn_token)
-                    spawn_token = token_from_process(L"winlogon.exe", session);
-                // 兜底：LocalSystem 服务自身的令牌 + SeTcbPrivilege 切到活动会话。
-                if (!spawn_token)
-                    spawn_token = token_from_self_for_session(session);
-            }
-            else
-            {
+                service_log("spawn: relay 请求但无法获取用户环境块 session="
+                            + std::to_string(session));
                 if (env_user_token)
-                {
-                    if (!DuplicateTokenEx(env_user_token, MAXIMUM_ALLOWED, nullptr,
-                                          SecurityImpersonation, TokenPrimary, &spawn_token))
-                        spawn_token = nullptr;
-                }
-                if (!spawn_token)
-                    spawn_token = token_from_process(L"explorer.exe", session);
-                if (!spawn_token)
-                    spawn_token = token_from_process(L"LogonUI.exe", session);
-                if (!spawn_token)
-                    spawn_token = token_from_self_for_session(session);
+                    CloseHandle(env_user_token);
+                return false;
+            }
+
+            HANDLE spawn_token = token_from_self_for_session(session);
+            if (!spawn_token && env_user_token)
+            {
+                // 兜底：拿不到 SeTcbPrivilege 的环境退化为用户令牌（高权限窗口输入会受限）。
+                if (!DuplicateTokenEx(env_user_token, MAXIMUM_ALLOWED, nullptr,
+                                      SecurityImpersonation, TokenPrimary, &spawn_token))
+                    spawn_token = nullptr;
             }
             if (!spawn_token)
             {
                 service_log("spawn: 无法获取目标会话令牌 session=" + std::to_string(session)
-                            + (secure ? " (secure)" : ""));
+                            + (relay ? " relay" : " standalone"));
                 if (env_user_token)
                     CloseHandle(env_user_token);
                 if (env_block)
@@ -375,22 +381,24 @@ namespace tethrlink::win32
             }
 
             std::wstring cmd = L"\"" + exe + L"\"";
+            if (relay)
+                cmd += L" --control-pipe=\"" + control_pipe + L"\"";
+            else
+                cmd += L" --service-child";
             // 没有用户环境块时（例如冷启动停在登录界面），从用户目录读取 PSK 传入。
             if (!env_block)
             {
                 const std::string psk = find_psk_file();
                 if (psk.size() >= 16)
-                {
                     cmd += L" --psk=\"" + widen_ascii(psk) + L"\"";
-                }
             }
 
             STARTUPINFOW si{};
             si.cb = sizeof(si);
             si.dwFlags = STARTF_USESHOWWINDOW;
             si.wShowWindow = SW_HIDE;
-            si.lpDesktop = const_cast<wchar_t *>(secure ? L"WinSta0\\Winlogon"
-                                                        : L"WinSta0\\Default");
+            // 始终进 Default 桌面；锁屏/UAC 安全桌面由后端采集/输入线程按当前活动桌面自适应切换。
+            si.lpDesktop = const_cast<wchar_t *>(L"WinSta0\\Default");
             PROCESS_INFORMATION pi{};
             DWORD flags = CREATE_NEW_PROCESS_GROUP | CREATE_NO_WINDOW;
             if (env_block)
@@ -406,21 +414,24 @@ namespace tethrlink::win32
             CloseHandle(spawn_token);
             if (!ok)
             {
-                service_log("spawn: CreateProcessAsUser 失败 err=" + std::to_string(GetLastError())
-                            + " session=" + std::to_string(session)
-                            + (secure ? " winlogon" : " default"));
+                service_log("spawn: CreateProcessAsUser 失败 err="
+                            + std::to_string(GetLastError()) + " session="
+                            + std::to_string(session) + (relay ? " relay" : " standalone"));
                 return false;
             }
             CloseHandle(pi.hThread);
-            std::lock_guard<std::mutex> lk(g_child_mutex);
-            g_child_process = pi.hProcess;
-            g_child_pid = pi.dwProcessId;
-            g_child_session = session;
-            g_child_secure = secure;
-            g_child_valid = true;
+            {
+                std::lock_guard<std::mutex> lk(g_child_mutex);
+                g_child_process = pi.hProcess;
+                g_child_pid = pi.dwProcessId;
+                g_child_session = session;
+                g_child_relay = relay;
+                g_child_pipe = relay ? control_pipe : std::wstring{};
+                g_child_valid = true;
+            }
             service_log(std::string("spawn: ok pid=") + std::to_string(pi.dwProcessId)
                         + " session=" + std::to_string(session)
-                        + (secure ? " winlogon" : " default"));
+                        + (relay ? " mode=relay desktop=Default" : " mode=standalone desktop=Default"));
             return true;
         }
 
@@ -429,69 +440,112 @@ namespace tethrlink::win32
             const DWORD session = WTSGetActiveConsoleSessionId();
             if (session == 0xFFFFFFFFu)
                 return;
-            const bool secure = process_in_session_exists(L"LogonUI.exe", session);
-            // 用户态界面（tethrlink-server.exe）已打开时，由界面自带的后端监听常规桌面，
-            // 服务不额外占用同一端口；锁屏时则无条件接管：先清掉用户态后端释放端口，
-            // 再在 Winlogon 桌面启动 SYSTEM 子进程。
+            // 用户态界面（tethrlink-server.exe）已打开时由其中的 control 中继请求服务拉起
+            // SYSTEM worker 接管会话；服务不额外常驻独立实例占用端口。
             const bool ui_running = process_in_session_exists(L"tethrlink-server.exe", session);
             bool alive = false;
-            bool child_secure = false;
+            bool relay = false;
             DWORD child_session = 0xFFFFFFFFu;
             {
                 std::lock_guard<std::mutex> lk(g_child_mutex);
                 alive = child_alive_locked();
-                child_secure = g_child_secure;
+                relay = g_child_relay;
                 child_session = g_child_session;
-            }
-
-            if (secure)
-            {
-                if (force || !alive || !child_secure || child_session != session)
-                {
-                    // 释放可能被用户桌面后端（包括界面拉起的 control 后端）占用的端口。
-                    kill_session_processes(L"tethrlink-core.exe", session, 0);
-                    (void)spawn_child_once(session, true);
-                }
-                return;
             }
 
             if (ui_running)
             {
-                if (alive)
+                if (alive && !relay)
                 {
+                    // 独立实例让位给界面中继 worker（否则独占端口会导致 GUI 后端绑定失败）。
                     std::lock_guard<std::mutex> lk(g_child_mutex);
-                    service_log("monitor: 用户界面/后端已接管，服务停止独立实例并释放端口");
+                    service_log("monitor: 用户界面已启动，释放独立后端改由界面中继 worker 接管");
                     kill_child_locked();
                 }
                 return;
             }
 
-            if (force || !alive || child_secure || child_session != session)
+            if (force || !alive || relay || child_session != session)
             {
-                // 没有界面运行时由服务托管常规桌面后端，保持开机自启动可用。
-                (void)spawn_child_once(session, false);
+                // 没有界面运行时由服务托管 Default 桌面 SYSTEM 独立实例，保持开机/锁屏可用。
+                (void)spawn_session_worker(session, L"", false);
             }
+        }
+
+        // 控制命名管道：仅接受 \\.\pipe\tethrlink-relay-<pid>（校验前缀），
+        // 由 GUI 中继进程请求服务以 SYSTEM 在活动会话拉起 --control-pipe worker。
+        void control_pipe_loop()
+        {
+            constexpr wchar_t kPipeName[] = L"\\\\.\\pipe\\TethrLinkServiceV1";
+            PSECURITY_DESCRIPTOR sd = nullptr;
+            if (ConvertStringSecurityDescriptorToSecurityDescriptorW(
+                    L"D:(A;;GA;;;SY)(A;;GA;;;BA)(A;;GA;;;AU)", SDDL_REVISION_1, &sd, nullptr)
+                == FALSE)
+                sd = nullptr;
+            SECURITY_ATTRIBUTES sa{};
+            sa.nLength = sizeof(sa);
+            sa.lpSecurityDescriptor = sd;
+            sa.bInheritHandle = FALSE;
+
+            while (g_stop_event == nullptr
+                   || WaitForSingleObject(g_stop_event, 0) != WAIT_OBJECT_0)
+            {
+                HANDLE pipe = CreateNamedPipeW(
+                    kPipeName, PIPE_ACCESS_DUPLEX, PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT,
+                    PIPE_UNLIMITED_INSTANCES, 4096, 4096, 0, sd != nullptr ? &sa : nullptr);
+                if (pipe == INVALID_HANDLE_VALUE)
+                {
+                    Sleep(300);
+                    continue;
+                }
+                const BOOL connected = ConnectNamedPipe(pipe, nullptr);
+                const DWORD connect_err = connected ? 0u : GetLastError();
+                if (connected || connect_err == ERROR_PIPE_CONNECTED)
+                {
+                    char buf[1024]{};
+                    DWORD n = 0;
+                    if (ReadFile(pipe, buf, sizeof(buf) - 1, &n, nullptr) && n > 0)
+                    {
+                        std::string msg(buf, n);
+                        if (const auto nl = msg.find_first_of("\r\n"); nl != std::string::npos)
+                            msg.resize(nl);
+                        std::string reply = "ERR unknown\n";
+                        constexpr std::string_view kPrefix = "SPAWN_CONTROL_WORKER ";
+                        if (msg.size() > kPrefix.size() && msg.starts_with(kPrefix))
+                        {
+                            const std::string pipe_utf8 = msg.substr(kPrefix.size());
+                            const std::wstring pipe_name(pipe_utf8.begin(), pipe_utf8.end());
+                            if (pipe_name.starts_with(L"\\\\.\\pipe\\tethrlink-relay-"))
+                            {
+                                const DWORD session = WTSGetActiveConsoleSessionId();
+                                if (session != 0xFFFFFFFFu
+                                    && spawn_session_worker(session, pipe_name, true))
+                                    reply = "OK\n";
+                                else
+                                    reply = "ERR spawn failed\n";
+                            }
+                            else
+                            {
+                                reply = "ERR bad pipe\n";
+                            }
+                        }
+                        DWORD written = 0;
+                        (void)WriteFile(pipe, reply.data(), static_cast<DWORD>(reply.size()),
+                                        &written, nullptr);
+                        (void)FlushFileBuffers(pipe);
+                    }
+                    (void)DisconnectNamedPipe(pipe);
+                }
+                CloseHandle(pipe);
+            }
+            if (sd != nullptr)
+                LocalFree(sd);
         }
 
         void monitor_loop()
         {
-            bool last_secure = false;
-            bool have_last = false;
             while (WaitForSingleObject(g_stop_event, 800) == WAIT_TIMEOUT)
-            {
-                const DWORD session = WTSGetActiveConsoleSessionId();
-                if (session == 0xFFFFFFFFu)
-                    continue;
-                const bool secure = process_in_session_exists(L"LogonUI.exe", session);
-                if (!have_last || secure != last_secure)
-                {
-                    have_last = true;
-                    last_secure = secure;
-                    service_log(secure ? "monitor: 检测到锁屏/登录界面，切到 Winlogon 桌面"
-                                       : "monitor: 已进入用户桌面");
-                }
                 respawn_if_needed();
-            }
             std::lock_guard<std::mutex> lk(g_child_mutex);
             kill_child_locked();
         }
@@ -549,6 +603,7 @@ namespace tethrlink::win32
             enable_privilege(SE_ASSIGNPRIMARYTOKEN_NAME);
             g_stop_event = CreateEventW(nullptr, TRUE, FALSE, nullptr);
             service_log("service: 启动");
+            std::thread(control_pipe_loop).detach();
 
             g_status.dwCurrentState = SERVICE_RUNNING;
             g_status.dwControlsAccepted =

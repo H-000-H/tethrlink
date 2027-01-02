@@ -135,6 +135,11 @@ namespace tethrlink::win32
         std::mutex api_mu;
         std::atomic<bool> force_kf{false};
         std::atomic<int> pending_bitrate_kbps{0};
+        // 快速滚动等大面积运动帧的瞬时 VBV 弹性：仅临时抬高 MaxBitRate/BufferSize，
+        // 长期 MeanBitRate 不变（不扰动 ABR/Tailscale 链路），静止后立刻回落。
+        std::atomic<bool> motion_boost{false};
+        bool applied_boost = false;
+        int live_kbps = 0;
         int pending_need_input = 0;
         std::int64_t next_pts_100ns = 0;
         std::string last_err;
@@ -448,6 +453,8 @@ namespace tethrlink::win32
             async_mft = is_async;
             d3d_zero_copy = use_d3d;
             name = cand_name;
+            live_kbps = cfg.bitrate_kbps;
+            applied_boost = false;
             return pse::ok();
         }
 
@@ -684,13 +691,26 @@ namespace tethrlink::win32
 
             // 所有 CodecAPI 参数热更（码率与强制关键帧）严格串行在编码线程、ProcessInput 前应用，
             // 彻底杜绝 stats_thread 跨线程并发调用 Intel HEVC MFT ICodecAPI::SetValue 导致编码器卡死超时！
+            bool rate_changed = false;
             if (const int new_kbps = pending_bitrate_kbps.exchange(0, std::memory_order_acq_rel);
-                new_kbps > 0 && codec_api != nullptr)
+                new_kbps > 0)
             {
-                set_codec_ui4(codec_api, CODECAPI_AVEncCommonMeanBitRate,
-                              static_cast<std::uint32_t>(new_kbps) * 1000u);
-                set_codec_ui4(codec_api, CODECAPI_AVEncCommonMaxBitRate,
-                              static_cast<std::uint32_t>(new_kbps) * 1150u);
+                live_kbps = new_kbps;
+                rate_changed = true;
+            }
+            if (codec_api != nullptr && live_kbps > 0)
+            {
+                const bool boost = motion_boost.load(std::memory_order_acquire);
+                if (boost != applied_boost || rate_changed)
+                {
+                    set_codec_ui4(codec_api, CODECAPI_AVEncCommonMeanBitRate,
+                                  static_cast<std::uint32_t>(live_kbps) * 1000u);
+                    set_codec_ui4(codec_api, CODECAPI_AVEncCommonMaxBitRate,
+                                  static_cast<std::uint32_t>(live_kbps) * (boost ? 1800u : 1150u));
+                    set_codec_ui4(codec_api, CODECAPI_AVEncCommonBufferSize,
+                                  static_cast<std::uint32_t>(live_kbps) * (boost ? 48u : 32u));
+                    applied_boost = boost;
+                }
             }
             if (force_kf.exchange(false, std::memory_order_acq_rel))
             {
@@ -868,6 +888,12 @@ namespace tethrlink::win32
     {
         if (impl_)
             impl_->force_kf.store(true, std::memory_order_release);
+    }
+
+    void MfEncoder::set_motion_boost(bool on) noexcept
+    {
+        if (impl_)
+            impl_->motion_boost.store(on, std::memory_order_release);
     }
 
     auto MfEncoder::encoder_name() const -> std::string

@@ -34,6 +34,24 @@ namespace tethrlink::win32
             return ::SendInput(n, inputs.data(), sizeof(INPUT)) == n;
         }
 
+        struct ThreadDesktopBinding
+        {
+            HDESK desk = nullptr;
+            std::uint64_t gen = 0;
+        };
+        thread_local ThreadDesktopBinding tls_desktop{};
+
+        auto open_input_desktop_all() noexcept -> HDESK
+        {
+            HDESK desk = OpenInputDesktop(0, FALSE,
+                                          DESKTOP_READOBJECTS | DESKTOP_WRITEOBJECTS
+                                              | DESKTOP_SWITCHDESKTOP | DESKTOP_ENUMERATE
+                                              | DESKTOP_CREATEWINDOW | DESKTOP_HOOKCONTROL);
+            if (desk == nullptr)
+                desk = OpenInputDesktop(0, FALSE, GENERIC_ALL);
+            return desk;
+        }
+
         struct ScanEntry
         {
             std::uint8_t scan;
@@ -201,6 +219,76 @@ namespace tethrlink::win32
         monitor_ = monitor;
     }
 
+    void Win32InputInjector::reset_for_desktop_switch_locked() noexcept
+    {
+        // 切换桌面后旧桌面上的按键/触点状态全部作废：只清本地状态，不向旧桌面补发抬起。
+        header_mouse_active_ = false;
+        header_mouse_tick_ms_ = 0;
+        for (auto &c : contacts_)
+        {
+            c.active = false;
+            c.canceled = false;
+        }
+        kernel_active_.fill(false);
+        kernel_x_.fill(0);
+        kernel_y_.fill(0);
+        tap_pending_.fill(false);
+        touch_dirty_ = false;
+        touch_consecutive_fail_ = 0;
+        held_buttons_mask_ = 0;
+        held_keys_.clear();
+        axis_accum_x_ = 0.0F;
+        axis_accum_y_ = 0.0F;
+        wheel_accum_x_ = 0.0F;
+        wheel_accum_y_ = 0.0F;
+        secure_mouse_down_ = false;
+        secure_mouse_slot_ = 0;
+    }
+
+    void Win32InputInjector::sync_desktop_locked(bool force) noexcept
+    {
+        const ULONGLONG now = GetTickCount64();
+        if (force || desktop_gen_ == 0 || now - last_desktop_poll_ms_ >= 150)
+        {
+            last_desktop_poll_ms_ = now;
+            HDESK probe = open_input_desktop_all();
+            if (probe != nullptr)
+            {
+                wchar_t name_buf[128]{};
+                DWORD needed = 0;
+                std::wstring name;
+                if (GetUserObjectInformationW(probe, UOI_NAME, name_buf, sizeof(name_buf), &needed))
+                    name.assign(name_buf);
+                CloseDesktop(probe);
+                if (!name.empty() && (desktop_gen_ == 0 || name != current_desktop_))
+                {
+                    current_desktop_ = name;
+                    secure_desktop_ = (name != L"Default");
+                    ++desktop_gen_;
+                    reset_for_desktop_switch_locked();
+                }
+            }
+        }
+        if (desktop_gen_ != 0 && tls_desktop.gen != desktop_gen_)
+        {
+            HDESK want = open_input_desktop_all();
+            if (want != nullptr)
+            {
+                if (SetThreadDesktop(want))
+                {
+                    if (tls_desktop.desk != nullptr)
+                        CloseDesktop(tls_desktop.desk);
+                    tls_desktop.desk = want;
+                    tls_desktop.gen = desktop_gen_;
+                }
+                else
+                {
+                    CloseDesktop(want);
+                }
+            }
+        }
+    }
+
     void Win32InputInjector::to_monitor_pixels(float nx, float ny, LONG &px,
                                                LONG &py) const noexcept
     {
@@ -237,6 +325,7 @@ namespace tethrlink::win32
         if (!std::isfinite(nx) || !std::isfinite(ny))
             return false;
         std::lock_guard<std::mutex> lock(mu_);
+        sync_desktop_locked();
         LONG ax = 0;
         LONG ay = 0;
         to_virtual_desktop_abs(nx, ny, ax, ay);
@@ -252,6 +341,8 @@ namespace tethrlink::win32
     auto Win32InputInjector::button(std::uint8_t idx, bool pressed) -> bool
     {
         std::lock_guard<std::mutex> lock(mu_);
+        sync_desktop_locked();
+        secure_mouse_down_ = false;
         if (pressed)
             release_all_touches_locked();
 
@@ -285,6 +376,7 @@ namespace tethrlink::win32
         if (!std::isfinite(dx) || !std::isfinite(dy))
             return;
         std::lock_guard<std::mutex> lock(mu_);
+        sync_desktop_locked();
         // 自然触屏滚动方向对齐 TouchPointerRecognizer：
         //   · 手指向上滑 (dy < 0) → 页面向下滚 → Windows MOUSEEVENTF_WHEEL 负值 (iy < 0)
         //   · 手指向右滑 (dx > 0) → 内容向右移（页面向左滚）→ Windows MOUSEEVENTF_HWHEEL 负值 (ix < 0)
@@ -320,6 +412,7 @@ namespace tethrlink::win32
         if (!std::isfinite(dx) || !std::isfinite(dy))
             return;
         std::lock_guard<std::mutex> lock(mu_);
+        sync_desktop_locked();
         wheel_accum_x_ += dx * static_cast<float>(WHEEL_DELTA);
         wheel_accum_y_ += dy * static_cast<float>(WHEEL_DELTA);
         const auto ix = static_cast<int>(std::trunc(wheel_accum_x_));
@@ -386,6 +479,12 @@ namespace tethrlink::win32
 
     void Win32InputInjector::commit_touch_frame_locked() noexcept
     {
+        sync_desktop_locked();
+        if (secure_desktop_)
+        {
+            touch_dirty_ = false;
+            return;
+        }
         if (!touch_ready_ || !touch_dirty_)
             return;
 
@@ -549,7 +648,8 @@ namespace tethrlink::win32
             if (touch_keepalive_stop_.load(std::memory_order_relaxed))
                 break;
             std::lock_guard<std::mutex> lock(mu_);
-            if (!touch_ready_)
+            sync_desktop_locked();
+            if (secure_desktop_ || !touch_ready_)
                 continue;
             const ULONGLONG now = GetTickCount64();
             if (now - last_touch_inject_ms_ < 80)
@@ -579,6 +679,53 @@ namespace tethrlink::win32
         if (phase != 3 && (!std::isfinite(nx) || !std::isfinite(ny)))
             return false;
         std::lock_guard<std::mutex> lock(mu_);
+        sync_desktop_locked();
+        if (secure_desktop_)
+        {
+            // 锁屏（Winlogon）/UAC 安全桌面：InjectTouchInput 在此桌面不生效，
+            // 单指触控映射为绝对鼠标移动 + 左键按下/抬起，可滑动解锁、点密码框与授权按钮。
+            if (phase == 3)
+            {
+                if (secure_mouse_down_ && (slot == 255 || slot == secure_mouse_slot_))
+                {
+                    (void)send_mouse_left_locked(false);
+                    secure_mouse_down_ = false;
+                }
+                return true;
+            }
+            if (slot >= kMaxTouchSlots)
+                return false;
+            if (phase == 0)
+            {
+                if (secure_mouse_down_)
+                {
+                    if (slot != secure_mouse_slot_)
+                        return true;
+                    return send_mouse_move_locked(nx, ny);
+                }
+                (void)send_mouse_move_locked(nx, ny);
+                (void)send_mouse_left_locked(true);
+                secure_mouse_down_ = true;
+                secure_mouse_slot_ = slot;
+                return true;
+            }
+            if (phase == 1)
+            {
+                if (!secure_mouse_down_ || slot != secure_mouse_slot_)
+                    return true;
+                return send_mouse_move_locked(nx, ny);
+            }
+            if (phase == 2)
+            {
+                if (secure_mouse_down_ && slot == secure_mouse_slot_)
+                {
+                    (void)send_mouse_left_locked(false);
+                    secure_mouse_down_ = false;
+                }
+                return true;
+            }
+            return true;
+        }
         if (!touch_ready_)
             return false;
 
@@ -732,6 +879,7 @@ namespace tethrlink::win32
         const bool is_mod_key = (usage >= 0xE0u && usage <= 0xE7u);
 
         std::lock_guard<std::mutex> lock(mu_);
+        sync_desktop_locked();
         if (pressed && !is_mod_key)
         {
             for (const auto &[bit, mod_usage] : kModifierBits)
@@ -774,6 +922,7 @@ namespace tethrlink::win32
         if (cp == '\n' || cp == '\r')
         {
             std::lock_guard<std::mutex> lock(mu_);
+            sync_desktop_locked();
             send_scancode(0x1C, false, true);
             send_scancode(0x1C, false, false);
             return true;
@@ -781,6 +930,7 @@ namespace tethrlink::win32
         if (cp == '\b')
         {
             std::lock_guard<std::mutex> lock(mu_);
+            sync_desktop_locked();
             send_scancode(0x0E, false, true);
             send_scancode(0x0E, false, false);
             return true;
@@ -788,6 +938,7 @@ namespace tethrlink::win32
         if (cp == '\t')
         {
             std::lock_guard<std::mutex> lock(mu_);
+            sync_desktop_locked();
             send_scancode(0x0F, false, true);
             send_scancode(0x0F, false, false);
             return true;
@@ -815,6 +966,7 @@ namespace tethrlink::win32
             push_utf16(static_cast<WORD>(0xDC00u + (v & 0x3FFu)));
         }
         std::lock_guard<std::mutex> lock(mu_);
+        sync_desktop_locked();
         return send_tagged(inputs);
     }
 
@@ -889,6 +1041,7 @@ namespace tethrlink::win32
         }
 
         std::lock_guard<std::mutex> lock(mu_);
+        sync_desktop_locked();
         return send_tagged(inputs);
     }
 
@@ -921,6 +1074,7 @@ namespace tethrlink::win32
                                                    std::uint8_t client_mouse_mask) noexcept
     {
         std::lock_guard<std::mutex> lock(mu_);
+        sync_desktop_locked();
         if (header_mouse_active_
             && (client_touch_mask & static_cast<std::uint16_t>(1U << header_mouse_slot_)) == 0U)
         {
@@ -948,7 +1102,7 @@ namespace tethrlink::win32
         // 仅对账左/右/中三键（bit0..2）；若正在执行顶栏伪鼠标拖拽则跳过左键清理。
         for (std::uint8_t idx = 0; idx < 3; ++idx)
         {
-            if (idx == 0 && header_mouse_active_)
+            if (idx == 0 && (header_mouse_active_ || secure_mouse_down_))
                 continue;
             const std::uint8_t bit = static_cast<std::uint8_t>(1U << idx);
             if ((held_buttons_mask_ & bit) != 0U && (client_mouse_mask & bit) == 0U)
@@ -964,6 +1118,12 @@ namespace tethrlink::win32
                 (void)send_tagged(in);
                 held_buttons_mask_ = static_cast<std::uint8_t>(held_buttons_mask_ & ~bit);
             }
+        }
+        if (secure_mouse_down_
+            && (client_touch_mask & static_cast<std::uint16_t>(1U << secure_mouse_slot_)) == 0U)
+        {
+            (void)send_mouse_left_locked(false);
+            secure_mouse_down_ = false;
         }
     }
 

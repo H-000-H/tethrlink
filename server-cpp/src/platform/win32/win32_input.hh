@@ -12,6 +12,7 @@
 #include <cstdint>
 #include <mutex>
 #include <set>
+#include <string>
 #include <string_view>
 #include <thread>
 
@@ -78,6 +79,18 @@ namespace tethrlink::win32
         void release_all_touches_locked() noexcept;
         void release_all_buttons_locked() noexcept;
         void send_scancode(std::uint16_t sc, bool extended, bool pressed) noexcept;
+
+        // 锁屏/UAC 安全桌面支持：每个注入线程实时附着到当前输入桌面（Default / Winlogon），
+        // 安全桌面上 InjectTouchInput 无效，自动把单指触控映射为鼠标移动+左键按下/抬起。
+        void sync_desktop_locked(bool force = false) noexcept;
+        void reset_for_desktop_switch_locked() noexcept;
+
+        std::wstring current_desktop_;
+        std::uint64_t desktop_gen_ = 0;
+        bool secure_desktop_ = false;
+        ULONGLONG last_desktop_poll_ms_ = 0;
+        bool secure_mouse_down_ = false;
+        std::uint8_t secure_mouse_slot_ = 0;
 
         // 自绘无边框窗口（如 Electron/Chromium 的 WS_POPUP 便携窗）顶栏 WM_NCHITTEST
         // 返回 HTCLIENT 而非 HTCAPTION，DWM 不会把单指触摸转成窗口移动。

@@ -983,6 +983,130 @@ float4 main(float4 pos : SV_Position, float2 uv : TEXCOORD0) : SV_Target
         safe_release(output1_);
         safe_release(context_);
         safe_release(device_);
+        release_desktop_attachment();
+    }
+
+    void DxgiCapture::release_desktop_attachment() noexcept
+    {
+        if (attached_desktop_handle_ != nullptr)
+        {
+            CloseDesktop(attached_desktop_handle_);
+            attached_desktop_handle_ = nullptr;
+        }
+        attached_desktop_.clear();
+        secure_desktop_ = false;
+        last_desktop_poll_ms_ = 0;
+    }
+
+    void DxgiCapture::sync_active_desktop(bool force) noexcept
+    {
+        const ULONGLONG now = GetTickCount64();
+        if (!force && attached_desktop_handle_ != nullptr && now - last_desktop_poll_ms_ < 200)
+            return;
+        last_desktop_poll_ms_ = now;
+
+        HDESK desk = OpenInputDesktop(0, FALSE,
+                                      DESKTOP_READOBJECTS | DESKTOP_WRITEOBJECTS
+                                          | DESKTOP_SWITCHDESKTOP | DESKTOP_ENUMERATE
+                                          | DESKTOP_CREATEWINDOW);
+        if (desk == nullptr)
+            desk = OpenInputDesktop(0, FALSE, GENERIC_ALL);
+        if (desk == nullptr)
+            return;
+
+        wchar_t name_buf[128]{};
+        DWORD needed = 0;
+        std::wstring name;
+        if (GetUserObjectInformationW(desk, UOI_NAME, name_buf, sizeof(name_buf), &needed))
+            name.assign(name_buf);
+        if (name.empty() || name == attached_desktop_)
+        {
+            CloseDesktop(desk);
+            return;
+        }
+
+        // 切换桌面之前先在旧桌面上释放 DXGI/GDI 资源（DC 属于旧桌面，切走后释放会失败）。
+        release_duplication();
+        shutdown_gdi();
+        has_last_frame_ = false;
+        has_cpu_bgra_frame_ = false;
+        clean_valid_ = false;
+        last_nv12_ = nullptr;
+        last_change_ratio_ = 0.0F;
+
+        if (!SetThreadDesktop(desk))
+        {
+            CloseDesktop(desk);
+            return;
+        }
+        if (attached_desktop_handle_ != nullptr)
+            CloseDesktop(attached_desktop_handle_);
+        attached_desktop_handle_ = desk;
+        attached_desktop_ = name;
+        secure_desktop_ = (name != L"Default");
+        if (secure_desktop_)
+            (void)init_gdi_fallback();
+    }
+
+    auto DxgiCapture::compute_frame_change_ratio(const DXGI_OUTDUPL_FRAME_INFO &fi) noexcept -> float
+    {
+        if (dupl_ == nullptr || fi.TotalMetadataBufferSize == 0)
+            return 0.0F;
+        const UINT bytes = fi.TotalMetadataBufferSize;
+        if (metadata_buf_.size() < bytes)
+            metadata_buf_.resize(bytes);
+        // std::vector 的 operator new 满足 max_align_t 对齐，结构体缓冲区够用。
+        const RECT mon{monitor_.left, monitor_.top, monitor_.left + std::max(1, monitor_.width),
+                       monitor_.top + std::max(1, monitor_.height)};
+        const double total_area =
+            static_cast<double>(std::max(1, monitor_.width)) * std::max(1, monitor_.height);
+        double area = 0.0;
+        auto add_rect = [&](const RECT &r) {
+            RECT c{};
+            if (IntersectRect(&c, &r, &mon))
+                area += static_cast<double>(c.right - c.left) * (c.bottom - c.top);
+        };
+        for (int attempt = 0; attempt < 2; ++attempt)
+        {
+            UINT needed = static_cast<UINT>(metadata_buf_.size());
+            const HRESULT hr = dupl_->GetFrameMoveRects(
+                needed, reinterpret_cast<DXGI_OUTDUPL_MOVE_RECT *>(metadata_buf_.data()), &needed);
+            if (hr == DXGI_ERROR_MORE_DATA && needed > metadata_buf_.size())
+            {
+                metadata_buf_.resize(needed);
+                continue;
+            }
+            if (SUCCEEDED(hr))
+            {
+                const auto *moves =
+                    reinterpret_cast<const DXGI_OUTDUPL_MOVE_RECT *>(metadata_buf_.data());
+                const std::size_t n = needed / sizeof(DXGI_OUTDUPL_MOVE_RECT);
+                for (std::size_t i = 0; i < n; ++i)
+                    add_rect(moves[i].DestinationRect);
+            }
+            break;
+        }
+        for (int attempt = 0; attempt < 2; ++attempt)
+        {
+            UINT needed = static_cast<UINT>(metadata_buf_.size());
+            const HRESULT hr = dupl_->GetFrameDirtyRects(
+                needed, reinterpret_cast<RECT *>(metadata_buf_.data()), &needed);
+            if (hr == DXGI_ERROR_MORE_DATA && needed > metadata_buf_.size())
+            {
+                metadata_buf_.resize(needed);
+                continue;
+            }
+            if (SUCCEEDED(hr))
+            {
+                const auto *dirty = reinterpret_cast<const RECT *>(metadata_buf_.data());
+                const std::size_t n = needed / sizeof(RECT);
+                for (std::size_t i = 0; i < n; ++i)
+                    add_rect(dirty[i]);
+            }
+            break;
+        }
+        const double ratio = area / total_area;
+        return static_cast<float>(std::clamp(ratio, 0.0, 1.0));
     }
 
     auto DxgiCapture::init_gdi_fallback() -> bool
@@ -1071,6 +1195,7 @@ float4 main(float4 pos : SV_Position, float2 uv : TEXCOORD0) : SV_Target
                                   std::int64_t &out_pts_100ns) -> AcquireStatus
     {
         (void)timeout_ms;
+        last_change_ratio_ = 0.0F;
         if (!gdi_ready_ && !init_gdi_fallback())
             return AcquireStatus::Error;
         if (gdi_mem_dc_ == nullptr || gdi_screen_dc_ == nullptr)
@@ -1125,7 +1250,11 @@ float4 main(float4 pos : SV_Position, float2 uv : TEXCOORD0) : SV_Target
         if (out_nv12 == nullptr)
             return AcquireStatus::Error;
         *out_nv12 = nullptr;
+        last_change_ratio_ = 0.0F;
 
+        // 锁屏（Winlogon）与 UAC 安全桌面是独立桌面：实时跟随当前输入桌面，
+        // Default 走 DXGI，安全桌面走 GDI BitBlt（SYSTEM 进程在 WinSta0 下可访问）。
+        sync_active_desktop(false);
         if (gdi_ready_)
             return acquire_gdi(timeout_ms, out_nv12, out_pts_100ns);
 
@@ -1147,7 +1276,11 @@ float4 main(float4 pos : SV_Position, float2 uv : TEXCOORD0) : SV_Target
         if (hr == DXGI_ERROR_ACCESS_LOST)
         {
             release_duplication();
-            if (++access_lost_count_ >= 3 && init_gdi_fallback())
+            ++access_lost_count_;
+            sync_active_desktop(true);
+            if (gdi_ready_)
+                return acquire_gdi(timeout_ms, out_nv12, out_pts_100ns);
+            if (access_lost_count_ >= 3 && init_gdi_fallback())
                 return acquire_gdi(timeout_ms, out_nv12, out_pts_100ns);
             return AcquireStatus::AccessLost;
         }
@@ -1160,6 +1293,8 @@ float4 main(float4 pos : SV_Position, float2 uv : TEXCOORD0) : SV_Target
 
         const bool desktop_changed =
             frame_info.LastPresentTime.QuadPart != 0 || frame_info.AccumulatedFrames != 0;
+        if (desktop_changed)
+            last_change_ratio_ = compute_frame_change_ratio(frame_info);
 
         if (!desktop_changed)
         {

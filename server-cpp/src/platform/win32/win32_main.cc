@@ -83,7 +83,17 @@ int main(int argc, char **argv)
 
     if (argc >= 2 && std::string_view(argv[1]) == "control")
     {
-        const int rc = tethrlink::win32::run_control_mode();
+        // GUI 侧控制后端：优先通过系统服务在活动会话 Default 桌面以 SYSTEM 身份启动 worker，
+        // 本进程仅做 stdin/stdout 与命名管道的中继（解决 UIPI 高权限窗口输入与锁屏/UAC 会话保持）。
+        const int rc = tethrlink::win32::run_control_relay_mode();
+        (void)timeEndPeriod(1);
+        return rc;
+    }
+    if (argc >= 2 && std::string_view(argv[1]).starts_with("--control-pipe="))
+    {
+        const std::string_view p = std::string_view(argv[1]).substr(15);
+        const std::wstring wide(p.begin(), p.end());
+        const int rc = tethrlink::win32::run_control_pipe_worker(wide);
         (void)timeEndPeriod(1);
         return rc;
     }
