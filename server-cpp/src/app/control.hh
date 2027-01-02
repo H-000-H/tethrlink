@@ -53,6 +53,12 @@ namespace tethrlink::control
         virtual void set_privacy(bool on) = 0;
 
         /**
+         * 同步完整配置快照到后端（touch_enabled / codec / fps / bitrate / adapt_fps / 尺寸等），
+         * 确保界面改动立即写入运行中的 ServerCore（而非仅停留在控制层副本和 settings.json）。
+         */
+        virtual void apply_config(const config::ServerConfig &cfg) { (void)cfg; }
+
+        /**
      * 当前会话真实在跑的帧率。配置里写的是"下次生效的目标"，两者在
      * 会话中途改配置时会不同 —— 界面必须能区分，否则用户改完滑块
      * 看不见任何变化，只能得出"限制不了帧数"的结论。

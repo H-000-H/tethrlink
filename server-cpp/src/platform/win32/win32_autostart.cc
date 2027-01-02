@@ -26,6 +26,7 @@
 #include <thread>
 #include <vector>
 
+#include "core/frame_auth.hh"
 #include "platform/win32/win32_autostart.hh"
 #include "platform/win32/win32_backlight.hh"
 
@@ -279,66 +280,10 @@ namespace tethrlink::win32
 
         std::string find_psk_file()
         {
-            try
-            {
-                const std::filesystem::path users_root = L"C:\\Users";
-                std::error_code ec;
-                if (!std::filesystem::exists(users_root, ec))
-                    return {};
-                for (const auto &entry : std::filesystem::directory_iterator(users_root, ec))
-                {
-                    if (ec || !entry.is_directory(ec))
-                        continue;
-                    const std::filesystem::path candidates[] = {
-                        entry.path() / L"AppData" / L"Roaming" / L"tethrlink" / L"psk",
-                        entry.path() / L".config" / L"tethrlink" / L"psk",
-                    };
-                    for (const auto &p : candidates)
-                    {
-                        {
-                            std::ifstream f(p, std::ios::binary);
-                            if (f)
-                            {
-                                std::string raw((std::istreambuf_iterator<char>(f)),
-                                                std::istreambuf_iterator<char>());
-                                while (!raw.empty()
-                                       && (raw.back() == '\n' || raw.back() == '\r'
-                                           || raw.back() == ' ' || raw.back() == '\t'))
-                                    raw.pop_back();
-                                while (!raw.empty()
-                                       && (raw.front() == ' ' || raw.front() == '\t'))
-                                    raw.erase(raw.begin());
-                                if (raw.size() >= 16)
-                                    return raw;
-                            }
-                        }
-                        // 冷启动停在登录界面时，也从 settings.json 的 "psk" 字段兜底
-                        // （即使 psk 文件不存在也要检查）。
-                        const auto settings = p.parent_path() / L"settings.json";
-                        std::ifstream sf(settings, std::ios::binary);
-                        if (sf)
-                        {
-                            std::string js((std::istreambuf_iterator<char>(sf)),
-                                           std::istreambuf_iterator<char>());
-                            const auto pos = js.find("\"psk\"");
-                            if (pos != std::string::npos)
-                            {
-                                const auto q1 = js.find('"', js.find(':', pos) + 1);
-                                const auto q2 = q1 == std::string::npos
-                                                    ? std::string::npos
-                                                    : js.find('"', q1 + 1);
-                                if (q1 != std::string::npos && q2 != std::string::npos
-                                    && q2 - q1 - 1 >= 16)
-                                    return js.substr(q1 + 1, q2 - q1 - 1);
-                            }
-                        }
-                    }
-                }
-            }
-            catch (...)
-            {
-            }
-            return {};
+            auto loaded = crypto::load_psk();
+            if (!loaded.is_ok())
+                return {};
+            return std::string(reinterpret_cast<const char *>(loaded->data()), loaded->size());
         }
 
         std::wstring widen_ascii(const std::string &s)

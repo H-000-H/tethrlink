@@ -48,6 +48,12 @@ namespace tethrlink::crypto
  */
     [[nodiscard]] auto load_psk() -> Result<std::vector<std::uint8_t>>;
 
+    /**
+     * 原子写入 PSK 并双写备份（Linux: ~/.config/tethrlink/psk + ~/.local/share/tethrlink/psk.bak；
+     * Windows: %APPDATA%\tethrlink\psk + %ProgramData%\TethrLink\psk），确保重装/升级/服务切换绝不丢失。
+     */
+    [[nodiscard]] auto save_psk(std::string_view psk) -> bool;
+
     /** 计算帧标签：HMAC-SHA256(mac_key, iv ‖ ciphertext) 的前 16 字节。 */
     [[nodiscard]] auto frame_tag(Bytes iv, Bytes ciphertext, const SessionKeys &keys)
         -> std::array<std::uint8_t, proto::kTagLen>;

@@ -6,6 +6,10 @@
 #include <openssl/hmac.h>
 #include <openssl/rand.h>
 
+#include <fcntl.h>
+#include <sys/stat.h>
+#include <unistd.h>
+
 #include <algorithm>
 #include <array>
 #include <chrono>
@@ -597,39 +601,142 @@ namespace tethrlink::crypto
         return pse::ok(std::move(keys));
     }
 
+    namespace
+    {
+        [[nodiscard]] auto home_dir_path() -> std::filesystem::path
+        {
+            if (const char *home = std::getenv("HOME"); home != nullptr && *home != '\0')
+                return std::filesystem::path(home);
+            return {};
+        }
+
+        [[nodiscard]] auto linux_backup_psk_path() -> std::filesystem::path
+        {
+            if (const char *xdg_data = std::getenv("XDG_DATA_HOME");
+                xdg_data != nullptr && *xdg_data != '\0')
+                return std::filesystem::path(xdg_data) / "tethrlink" / "psk.bak";
+            const auto home = home_dir_path();
+            if (!home.empty())
+                return home / ".local" / "share" / "tethrlink" / "psk.bak";
+            return {};
+        }
+
+        void trim_psk_string(std::string &s)
+        {
+            while (!s.empty()
+                   && (s.back() == '\n' || s.back() == '\r' || s.back() == ' ' || s.back() == '\t'))
+            {
+                s.pop_back();
+            }
+            std::size_t begin = 0;
+            while (begin < s.size() && (s[begin] == ' ' || s[begin] == '\t'))
+                ++begin;
+            if (begin > 0)
+                s.erase(0, begin);
+        }
+
+        [[nodiscard]] auto write_psk_atomic_posix(const std::filesystem::path &path,
+                                                  std::string_view psk) -> bool
+        {
+            if (path.empty() || psk.size() < proto::kMinPskLen)
+                return false;
+            std::error_code ec;
+            const auto dir = path.parent_path();
+            if (!dir.empty())
+            {
+                std::filesystem::create_directories(dir, ec);
+                if (ec)
+                    return false;
+                (void)::chmod(dir.c_str(), 0700);
+            }
+            const auto tmp = path.string() + ".tmp." + std::to_string(::getpid());
+            const int fd = ::open(tmp.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
+            if (fd < 0)
+                return false;
+            (void)::fchmod(fd, 0600);
+            std::size_t off = 0;
+            while (off < psk.size())
+            {
+                const ssize_t w = ::write(fd, psk.data() + off, psk.size() - off);
+                if (w <= 0)
+                {
+                    ::close(fd);
+                    (void)::unlink(tmp.c_str());
+                    return false;
+                }
+                off += static_cast<std::size_t>(w);
+            }
+            (void)::fsync(fd);
+            ::close(fd);
+            if (::rename(tmp.c_str(), path.c_str()) != 0)
+            {
+                (void)::unlink(tmp.c_str());
+                return false;
+            }
+            (void)::chmod(path.c_str(), 0600);
+            return true;
+        }
+    }  // namespace
+
+    auto save_psk(std::string_view psk) -> bool
+    {
+        if (psk.size() < proto::kMinPskLen)
+            return false;
+        const auto base = config_base_dir();
+        bool primary_ok = false;
+        if (!base.empty())
+            primary_ok = write_psk_atomic_posix(base / "tethrlink" / "psk", psk);
+        const auto home = home_dir_path();
+        if (!home.empty())
+        {
+            const auto home_psk = home / ".config" / "tethrlink" / "psk";
+            if (base.empty() || home_psk != base / "tethrlink" / "psk")
+                (void)write_psk_atomic_posix(home_psk, psk);
+        }
+        const auto bak = linux_backup_psk_path();
+        bool bak_ok = false;
+        if (!bak.empty())
+            bak_ok = write_psk_atomic_posix(bak, psk);
+        return primary_ok || bak_ok;
+    }
+
     auto load_psk() -> Result<std::vector<std::uint8_t>>
     {
         std::string raw;
+        bool from_env = false;
 
         /** 1) 环境变量优先：临场调试时不用改任何文件。 */
         if (const char *env = std::getenv("TETHRLINK_PSK"); env != nullptr && *env != '\0')
+        {
             raw = env;
+            from_env = true;
+        }
 
         const auto base = config_base_dir();
+        const auto primary_path = base.empty() ? std::filesystem::path{} : (base / "tethrlink" / "psk");
+        const auto home = home_dir_path();
+        const auto home_psk = home.empty() ? std::filesystem::path{}
+                                           : (home / ".config" / "tethrlink" / "psk");
+        const auto bak_path = linux_backup_psk_path();
+
+        auto try_read_psk_file = [&](const std::filesystem::path &p) {
+            if (!raw.empty() || p.empty())
+                return;
+            if (auto content = read_file(p))
+            {
+                trim_psk_string(*content);
+                if (content->size() >= proto::kMinPskLen)
+                    raw = std::move(*content);
+            }
+        };
 
         /**
-     * 2) 独立文件。settings 模块重写 settings.json 会丢掉未知字段，
-     * 这正是 psk 被覆盖过的原因，所以它有自己的文件。
-     */
-        if (raw.empty() && !base.empty())
-        {
-            if (auto content = read_file(base / "tethrlink" / "psk"))
-            {
-                while (!content->empty()
-                       && (content->back() == '\n' || content->back() == '\r'
-                           || content->back() == ' ' || content->back() == '\t'))
-                {
-                    content->pop_back();
-                }
-                std::size_t begin = 0;
-                while (begin < content->size()
-                       && ((*content)[begin] == ' ' || (*content)[begin] == '\t'))
-                {
-                    ++begin;
-                }
-                raw = content->substr(begin);
-            }
-        }
+         * 2) 独立文件（主路径 → $HOME/.config 兜底 → settings.json → ~/.local/share/tethrlink/psk.bak）。
+         * 任何一处缺失时自动原子回写修复，确保重装/升级/环境变量切换绝不丢失 PSK。
+         */
+        try_read_psk_file(primary_path);
+        if (raw.empty() && !home_psk.empty() && home_psk != primary_path)
+            try_read_psk_file(home_psk);
 
         /** 3) settings.json 的 psk 字段（配对时生成，0600）。 */
         if (raw.empty() && !base.empty())
@@ -637,9 +744,16 @@ namespace tethrlink::crypto
             if (auto content = read_file(base / "tethrlink" / "settings.json"))
             {
                 if (auto v = extract_json_string(*content, "psk"))
-                    raw = *v;
+                {
+                    trim_psk_string(*v);
+                    if (v->size() >= proto::kMinPskLen)
+                        raw = std::move(*v);
+                }
             }
         }
+
+        /** 4) 冗余备份路径恢复（防止 ~/.config/tethrlink 被意外清理）。 */
+        try_read_psk_file(bak_path);
 
         if (raw.empty())
         {
@@ -652,6 +766,16 @@ namespace tethrlink::crypto
         std::vector<std::uint8_t> bytes(raw.begin(), raw.end());
         if (bytes.size() < proto::kMinPskLen)
             return pse::err(missing("PSK 太短（至少 16 字节）"));
+
+        if (!from_env)
+        {
+            std::error_code ec;
+            if (!primary_path.empty() && !std::filesystem::exists(primary_path, ec))
+                (void)write_psk_atomic_posix(primary_path, raw);
+            if (!bak_path.empty() && !std::filesystem::exists(bak_path, ec))
+                (void)write_psk_atomic_posix(bak_path, raw);
+        }
+
         return pse::ok(std::move(bytes));
     }
 

@@ -32,6 +32,8 @@ class StreamDecoder(
      */
     private val smoothMode: Boolean = false,
     private val onCodecError: ((String) -> Unit)? = null,
+    /** 等待关键帧期间持续丢弃残缺 P 帧时周期性重发关键帧请求，防止首发 IDR 丢失导致长时定格。 */
+    private val onStillWaitingKeyframe: (() -> Unit)? = null,
 ) {
     companion object {
         const val CODEC_H264 = 1
@@ -66,9 +68,10 @@ class StreamDecoder(
      * 解码器各管各的。
      */
     @Volatile private var waitingForSps = true
-    /** 丢帧后关门等待下一个关键帧，避免用缺失的参考帧继续解 P 帧导致花屏。 */
+    /** 丢帧后关门等待下一个关键帧，绝不把断参考链的 P 帧喂给硬解，彻底杜绝弱网花屏。 */
     @Volatile private var waitingForKeyframe = false
     private var keyframeGateDrops = 0
+    private var lastKeyframeRetryMs = 0L
     private var mediaCodec: MediaCodec? = null
 
     /** 调试用：只打印前几帧的 NAL 构成，避免刷屏。 */
@@ -202,9 +205,9 @@ class StreamDecoder(
 
     private fun enqueueFrame(fb: FrameBuf) {
         synchronized(queueLock) {
-            // 低延迟模式遇新关键帧时清空队列中积压的过期非配置帧（保留 SPS/PPS），
-            // 避免解码器短时卡顿后排队延迟滚雪球，且 IDR 重置参考链无花屏风险。
-            if (fb.isKeyframe && !fb.isConfig && !smoothMode && !adaptiveJitterSmooth && nalQueue.isNotEmpty()) {
+            // 新关键帧到达时清空队列中积压的过期非配置帧（保留 SPS/PPS），
+            // 无论是否开启弱网微平滑都立即让干净的 IDR 上屏，防止旧帧排队延迟滚雪球。
+            if (fb.isKeyframe && !fb.isConfig && !smoothMode && nalQueue.isNotEmpty()) {
                 val keepCount = nalQueue.size
                 for (i in 0 until keepCount) {
                     val queued = nalQueue.removeFirst()
@@ -416,11 +419,22 @@ class StreamDecoder(
         if (isHevc) (nalType == 32 || nalType == 33 || nalType == 34)
         else (nalType == 7 || nalType == 8)
 
-    /** RUDP 丢弃整帧后调用：丢弃后续残缺参考链的 P 帧，直到下一个关键帧重新对齐。 */
+    /** RUDP 丢弃整帧或切换通道后调用：关门丢弃残缺参考链的 P 帧，直到下一个干净关键帧重新对齐。 */
     fun onFrameDropped() {
         if (codec == CODEC_JPEG) return
         waitingForKeyframe = true
         keyframeGateDrops = 0
+        lastKeyframeRetryMs = System.currentTimeMillis()
+    }
+
+    private fun noteWaitingKeyframeDrop() {
+        keyframeGateDrops++
+        cntDropped.incrementAndGet()
+        val now = System.currentTimeMillis()
+        if (now - lastKeyframeRetryMs >= 1000L) {
+            lastKeyframeRetryMs = now
+            onStillWaitingKeyframe?.invoke()
+        }
     }
 
     private fun isKeyframeNalType(nalType: Int): Boolean =
@@ -505,11 +519,11 @@ class StreamDecoder(
                     return
                 }
                 if (waitingForKeyframe) {
-                    if (isKeyframeNalType(firstType) || ++keyframeGateDrops >= frameRateHz * 2) {
+                    if (isKeyframeNalType(firstType)) {
                         waitingForKeyframe = false
                         keyframeGateDrops = 0
                     } else {
-                        cntDropped.incrementAndGet()
+                        noteWaitingKeyframeDrop()
                         releaseFrameBuf(fb)
                         return
                     }
@@ -585,11 +599,11 @@ class StreamDecoder(
                     return
                 }
                 if (waitingForKeyframe) {
-                    if (hasKeyframe || ++keyframeGateDrops >= frameRateHz * 2) {
+                    if (hasKeyframe) {
                         waitingForKeyframe = false
                         keyframeGateDrops = 0
                     } else {
-                        cntDropped.incrementAndGet()
+                        noteWaitingKeyframeDrop()
                         releaseFrameBuf(fb)
                         return
                     }
@@ -620,7 +634,7 @@ class StreamDecoder(
             if (videoSize > 0) {
                 val passVideo = if (!waitingForKeyframe) {
                     true
-                } else if (hasKeyframe || ++keyframeGateDrops >= frameRateHz * 2) {
+                } else if (hasKeyframe) {
                     waitingForKeyframe = false
                     keyframeGateDrops = 0
                     true
@@ -644,7 +658,7 @@ class StreamDecoder(
                     vidFb.isKeyframe = hasKeyframe
                     enqueueFrame(vidFb)
                 } else {
-                    cntDropped.incrementAndGet()
+                    noteWaitingKeyframeDrop()
                 }
             }
 
@@ -665,14 +679,13 @@ class StreamDecoder(
         }
         if (waitingForSps || waitingForKeyframe) {
             if (!key) {
-                if (!waitingForSps && ++keyframeGateDrops >= frameRateHz * 2) {
-                    waitingForKeyframe = false
-                    keyframeGateDrops = 0
-                } else {
+                if (waitingForSps) {
                     cntDropped.incrementAndGet()
-                    releaseFrameBuf(fb)
-                    return
+                } else {
+                    noteWaitingKeyframeDrop()
                 }
+                releaseFrameBuf(fb)
+                return
             } else {
                 if (waitingForSps) Log.i(TAG, "AV1 首个关键帧（含 OBU_SEQUENCE_HEADER），开始解码")
                 waitingForSps = false

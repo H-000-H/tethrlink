@@ -25,6 +25,11 @@ namespace tl::proto
     inline constexpr quint8 kControlSubtypePrivacy = 2;
     inline constexpr quint8 kControlSubtypeFallback = 3;
     inline constexpr quint8 kControlSubtypeNotice = 4;
+    inline constexpr quint8 kControlSubtypeInput = 5;
+    inline constexpr quint8 kControlSubtypeSwitchUdp = 6;
+
+    inline constexpr uint8_t kFlagMirror = 0x01;
+    inline constexpr uint8_t kFlagServerNotice = 0x20;
 
     inline constexpr int kExtFixedLen = 63;
     inline constexpr int kExtLen = 79;

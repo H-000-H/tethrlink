@@ -532,6 +532,7 @@ internal fun MainActivityV2.startStreaming(ip: String, port: Int, busyRetries: I
                     useGcmSession = true
                     android.util.Log.i("TethrLink", "握手: OK2-GCM → 指针输入已协商，帧加密 AES-128-GCM")
                     inputSupported    = true
+                    hostInputAllowed  = true
                     udpTrackTouchMask = 0
                     udpTrackMouseMask = 0
                     inputOutputStream = outStream
@@ -548,6 +549,7 @@ internal fun MainActivityV2.startStreaming(ip: String, port: Int, busyRetries: I
                 responseHeader.contentEquals(MAGIC_OK2) -> {
                     android.util.Log.i("TethrLink", "握手: OK2 → 指针输入已协商")
                     inputSupported    = true
+                    hostInputAllowed  = true
                     udpTrackTouchMask = 0
                     udpTrackMouseMask = 0
                     inputOutputStream = outStream
@@ -566,24 +568,36 @@ internal fun MainActivityV2.startStreaming(ip: String, port: Int, busyRetries: I
                 }
                 responseHeader.contentEquals(MAGIC_OK_GCM) -> {
                     useGcmSession = true
-                    android.util.Log.i("TethrLink", "握手: OK-GCM → 帧加密 AES-128-GCM（未协商指针输入）")
+                    android.util.Log.i("TethrLink", "握手: OK-GCM → 帧加密 AES-128-GCM（仅观看模式，禁止输入）")
                     inputSupported    = false
-                    inputOutputStream = null
-                    runCatching { audioPlayer?.stop() }
-                    audioPlayer = null
+                    hostInputAllowed  = false
+                    inputOutputStream = outStream
                     heartbeatJob?.cancel()
-                    heartbeatJob = null
+                    heartbeatJob = ioScope.launch {
+                        while (isActive) {
+                            delay(InputCodec.HEARTBEAT_INTERVAL_MS)
+                            if (!enqueueDiscreteInputFrames(listOf(InputCodec.identity()))) {
+                                return@launch
+                            }
+                        }
+                    }
                 }
                 responseHeader.contentEquals(MAGIC_OK) -> {
                     // 服务端没开输入（touch_enabled=false）或客户端没声明能力：
-                    // 这种情况下触摸只会被本地吞掉，不会动远端指针。
-                    android.util.Log.w("TethrLink", "握手: OK（未协商指针输入）")
+                    // 保留控制通道以便接收服务端实时恢复输入（subtype=5）及关键帧/链路统计。
+                    android.util.Log.w("TethrLink", "握手: OK（仅观看模式，禁止输入）")
                     inputSupported    = false
-                    inputOutputStream = null
-                    runCatching { audioPlayer?.stop() }
-                    audioPlayer = null
+                    hostInputAllowed  = false
+                    inputOutputStream = outStream
                     heartbeatJob?.cancel()
-                    heartbeatJob = null
+                    heartbeatJob = ioScope.launch {
+                        while (isActive) {
+                            delay(InputCodec.HEARTBEAT_INTERVAL_MS)
+                            if (!enqueueDiscreteInputFrames(listOf(InputCodec.identity()))) {
+                                return@launch
+                            }
+                        }
+                    }
                 }
                 else -> throw Exception("Unexpected server response")
             }
@@ -848,7 +862,7 @@ internal fun MainActivityV2.startStreaming(ip: String, port: Int, busyRetries: I
                 mouseLockEnabled = true
                 syncMouseLockButton()
             }
-            gestureInterpreter = if (inputSupported) {
+            gestureInterpreter = run {
                     val slopPx  = ViewConfiguration.get(act).scaledTouchSlop.toFloat()
                     val widthPx = surfaceView.width.takeIf { it > 0 } ?: 1
                     GestureInterpreter(
@@ -856,9 +870,17 @@ internal fun MainActivityV2.startStreaming(ip: String, port: Int, busyRetries: I
                         touchSlopPx = slopPx / widthPx,
                         touchpad = false,
                     )
-                } else {
-                    null
                 }
+            syncOverlayControlPermLabel()
+            if (!inputSupported) {
+                android.widget.Toast.makeText(
+                    act, "目标主机已禁止输入控制（仅观看模式）", android.widget.Toast.LENGTH_SHORT,
+                ).show()
+            } else if (!allowControlState.value) {
+                android.widget.Toast.makeText(
+                    act, "本机已设为仅观看模式（不发送输入）", android.widget.Toast.LENGTH_SHORT,
+                ).show()
+            }
             }
 
             jpegChannel = if (codecId == StreamDecoder.CODEC_JPEG) {
@@ -888,6 +910,7 @@ internal fun MainActivityV2.startStreaming(ip: String, port: Int, busyRetries: I
                         runCatching { udpTransport?.stop() }
                     }
                 },
+                onStillWaitingKeyframe = { requestKeyframeIfNeeded() },
             )
             // 给 Activity 层留个引用：Surface 重建时（退后台再回来）
             // 要靠它把新 Surface 接回去。
@@ -1061,7 +1084,7 @@ internal fun MainActivityV2.startStreaming(ip: String, port: Int, busyRetries: I
             }
 
             // 设置项「连接后自动开启隐私屏」：握手与加密通道均已就绪，立即向服务端发隐私开请求。
-            if (autoPrivacyState.value && inputSupported) {
+            if (autoPrivacyState.value && canSendRemoteInput()) {
                 sendPrivacy(true)
                 appendLog("已按设置自动请求开启隐私屏…")
             }
@@ -1073,7 +1096,12 @@ internal fun MainActivityV2.startStreaming(ip: String, port: Int, busyRetries: I
             // 这里仍然盯着 TCP：服务端退出时 TCP 会 EOF，那是**最快**的
             // 「服务端没了」信号（UDP 要静默 12s 才判）。所以不用
             // readInt()（那会把残留字节当长度），只探 available。
-            if (udpTransport != null) {
+            // UDP ⇄ TCP 双向无损切换外层循环：
+            //   · UDP 活跃时走轻量控制循环（收 subtype=2/3/4/5 与服务端停止）；
+            //   · 收到 subtype=3 时把 UDP 置入待机（保留 socket 响应 P2P 探测）并无缝切入 TCP 帧循环；
+            //   · TCP 帧循环收到 subtype=6（P2P 恢复健康）时立刻唤醒 UDP 并切回 UDP 控制循环。
+            while (isActive) {
+            if (udpTransport != null && !udpTransport!!.standby) {
                 // UDP 收帧时 TCP 仍然有意义：服务端停止时会在这条流上写
                 // 控制帧（`FF FF FF FF 01 00`），或者直接关连接（EOF）。
                 //
@@ -1145,16 +1173,23 @@ internal fun MainActivityV2.startStreaming(ip: String, port: Int, busyRetries: I
                                 runOnUiThread { applyServerNotice(value) }
                                 continue
                             }
-                            // 服务端 UDP 失效 → 视频已切回这条 TCP：退役本地
-                            // UDP 通道（不发 BYE），把控制帧之后已到的 TCP
-                            // 字节交还给主循环，接着按 4 字节长度读帧。
+                            if (subtype == CONTROL_SUBTYPE_INPUT) {
+                                if (ctl.size < 6) continue
+                                val value = ctl[5].toInt() and 0xFF
+                                ctl = ctl.copyOfRange(6, ctl.size)
+                                runOnUiThread { applyRemoteInputAllowed(value != 0) }
+                                continue
+                            }
+                            // 服务端 UDP 失效 → 视频已切回这条 TCP：把本地 UDP 通道置入待机
+                            // （不发 BYE、不关 socket，保留给冷却后的 P2P 自动恢复探测），
+                            // 把控制帧之后已到的 TCP 字节交还给主循环，接着按 4 字节长度读帧。
                             if (subtype == CONTROL_SUBTYPE_FALLBACK) {
                                 if (ctl.size < 6) continue
                                 val rest = ctl.copyOfRange(6, ctl.size)
                                 if (rest.isNotEmpty()) pendingStreamHead = rest
                                 ctl = ByteArray(0)
-                                udpTransport?.retireForTcpFallback()
-                                udpTransport = null
+                                udpTransport?.enterTcpFallbackStandby()
+                                decoder?.onFrameDropped()
                                 udpLost = false
                                 udpLostAtMs = 0L
                                 // 两个时间戳都要刷新：watchdog 看的是
@@ -1170,9 +1205,9 @@ internal fun MainActivityV2.startStreaming(ip: String, port: Int, busyRetries: I
                                 desyncCount = 0
                                 hmacConsecutive = 0
                                 android.util.Log.i("TethrLinkUdp",
-                                    "服务端回退到 TCP（UDP 通道退役）")
+                                    "服务端回退到 TCP（UDP 进入待机等待 P2P 冷却恢复）")
                                 withContext(Dispatchers.Main) {
-                                    appendLog("UDP 通道中断，已无损切到 TCP")
+                                    appendLog("UDP 通道退化，已无损切到 TCP（冷却后自动探测 P2P 恢复）")
                                     refreshLinkBadgeUi()
                                     overlayFps.text = pillStatusText(appRenderedFps)
                                 }
@@ -1190,9 +1225,8 @@ internal fun MainActivityV2.startStreaming(ip: String, port: Int, busyRetries: I
                     // 收包线程记录 stoppedByPeer 并置 running=false，
                     // 这里看到就立刻按"服务端已停止"处理，不用等 6 秒。
                     val t = udpTransport
-                    // 控制循环只在 UDP 模式下跑；UDP 已经退役（回退到 TCP）
-                    // 或为 null 就退出，把控制权交回主帧循环。
-                    if (t == null) break
+                    // 控制循环只在 UDP 活跃模式下跑；UDP 已待机或为 null 就退出进入 TCP 帧循环。
+                    if (t == null || t.standby) break
                     if (t.stoppedByPeer) {
                         throw MainActivityV2.ServerPausedException("服务端已停止投屏")
                     }
@@ -1310,6 +1344,42 @@ internal fun MainActivityV2.startStreaming(ip: String, port: Int, busyRetries: I
                         }
                         continue
                     }
+                    if (subtype == CONTROL_SUBTYPE_INPUT) {
+                        val value = try {
+                            readByteStream(input, scratch = tcpHdrScratch)
+                        } catch (_: Exception) {
+                            -1
+                        }
+                        if (value >= 0) {
+                            runOnUiThread { applyRemoteInputAllowed(value != 0) }
+                        }
+                        continue
+                    }
+                    // 服务端 P2P 探测恢复健康（subtype=6）：读掉 1 字节值、唤醒待机 UDP 并切回 UDP 控制循环。
+                    if (subtype == CONTROL_SUBTYPE_SWITCH_UDP) {
+                        runCatching { readByteStream(input, scratch = tcpHdrScratch) }
+                        val t = udpTransport
+                        if (t != null) {
+                            t.resumeFromStandby()
+                            decoder?.onFrameDropped()
+                            val nowSw = System.currentTimeMillis()
+                            lastFrameTime = nowSw
+                            lastFrameAtMs = nowSw
+                            desyncCount = 0
+                            hmacConsecutive = 0
+                            android.util.Log.i("TethrLinkUdp", "服务端 P2P 探测恢复，已无损切回 UDP 直连")
+                            withContext(Dispatchers.Main) {
+                                appendLog("UDP P2P 已自动恢复，无损切回直连通道")
+                                android.widget.Toast.makeText(
+                                    act, "P2P UDP 已自动恢复，已切回直连", android.widget.Toast.LENGTH_SHORT,
+                                ).show()
+                                refreshLinkBadgeUi()
+                                overlayFps.text = pillStatusText(appRenderedFps)
+                            }
+                            break
+                        }
+                        continue
+                    }
                     throw MainActivityV2.ServerPausedException(
                         if (subtype == PAUSE_SUBTYPE_STOPPED) "服务端已停止投屏"
                         else "服务端已结束会话（subtype=$subtype）")
@@ -1394,6 +1464,10 @@ internal fun MainActivityV2.startStreaming(ip: String, port: Int, busyRetries: I
                 hmacConsecutive = 0
                 // 到达间隔统计 + 解码都走统一出口，与 UDP 路径同一口径。
                 onDecodedFrameOwned(fb)
+            }
+            // 若是收到 subtype=6 从 TCP 跳出（udpTransport 已恢复非 standby），外层继续进 UDP 控制循环；
+            // 否则为正常退出。
+            if (udpTransport == null || udpTransport!!.standby) break
             }
 
             // 正常结束路径的收尾（异常路径由 finally 兜住，逻辑一致）

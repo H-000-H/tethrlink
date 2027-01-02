@@ -44,9 +44,10 @@ namespace tl
             QStringLiteral("权限"),
             QStringLiteral("只在可信网络下允许控制；公共 WiFi 建议先到「配对」页换一次密钥。"));
         touchSwitch_ = new ui::Switch;
-        perm->addRow(new ui::ActionRow(QStringLiteral("允许客户端控制指针与键盘"),
-                                       QStringLiteral("关闭时只推视频流，不接收任何输入事件。"),
-                                       touchSwitch_));
+        perm->addRow(new ui::ActionRow(
+            QStringLiteral("允许客户端控制指针与键盘"),
+            QStringLiteral("关闭时只推视频流，禁止指针、触控、键盘、隐私屏与电源控制（实时生效）。"),
+            touchSwitch_));
         v->addWidget(perm);
 
         auto *perf = new ui::Group(QStringLiteral("性能"),

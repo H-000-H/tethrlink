@@ -80,6 +80,7 @@ namespace tl
         State state() const { return state_; }
         QSize streamSize() const { return streamSize_; }
         int codec() const { return codec_; }
+        bool inputAllowed() const { return inputAllowed_; }
 
         void pointerMove(float nx, float ny);
         void pointerButton(int index, bool pressed);
@@ -97,6 +98,7 @@ namespace tl
         void frameReady(const QByteArray &payload, int codec);
         void statsUpdated(const tl::StreamStats &stats);
         void privacyChanged(bool on);
+        void inputAllowedChanged(bool allowed);
         void logLine(const QString &line);
 
     private:
@@ -132,6 +134,7 @@ namespace tl
         State state_ = State::Idle;
         QSize streamSize_;
         int codec_ = 0;
+        bool inputAllowed_ = false;
 
         QTcpSocket audioSock_;
         QByteArray audioRx_;

@@ -203,6 +203,10 @@ internal fun MainActivityV2.toggleMouseLock() {
         android.widget.Toast.makeText(this, "已退出跨屏鼠标（绝对定位）", android.widget.Toast.LENGTH_SHORT).show()
         return
     }
+    if (!canSendRemoteInput()) {
+        android.widget.Toast.makeText(this, "当前为仅观看模式，已禁止鼠标控制", android.widget.Toast.LENGTH_SHORT).show()
+        return
+    }
     if (requestedTouchMode() == "touch") {
         android.widget.Toast.makeText(this, "仅触控模式下已禁用鼠标", android.widget.Toast.LENGTH_SHORT).show()
         return
@@ -234,6 +238,7 @@ internal fun MainActivityV2.syncMouseLockButton() {
 }
 
 internal fun MainActivityV2.handleGenericMotion(event: MotionEvent): Boolean {
+    if (!canSendRemoteInput()) return false
     mouseSource = com.tethrlink.MouseSource.ANDROID_MOUSE
     // 默认开启的跨屏鼠标：在真实鼠标事件里请求指针锁定（系统要求有焦点/用户输入上下文）。
     if (mouseLockEnabled && android.os.Build.VERSION.SDK_INT >= 26 && !surfaceView.hasPointerCapture()) {
@@ -330,7 +335,7 @@ internal fun MainActivityV2.handleSurfaceTouch(event: MotionEvent): Boolean {
             "interp=${gestureInterpreter != null} supported=$inputSupported " +
             "surface=${surfaceView.width}x${surfaceView.height} vis=${surfaceView.visibility}")
     }
-    if (gestureInterpreter == null || !inputSupported) return false
+    if (gestureInterpreter == null || !canSendRemoteInput()) return false
     if (inputSuspended) {
         resumeInputIfInFront()
         if (inputSuspended) return false

@@ -414,7 +414,8 @@ namespace tethrlink::core
         // ── 6. 能力与请求参数 ─────────────────────────────────────────────────
         const auto req_caps = ext::parse_capabilities(block.header, block.payload);
         info.client_ext_caps = req_caps.has_value() ? req_caps->raw : 0;
-        info.input_negotiated = req_caps.has_value() && req_caps->wants_pointer_input();
+        info.input_negotiated =
+            cfg.touch_enabled && req_caps.has_value() && req_caps->wants_pointer_input();
         info.client_draws_cursor = req_caps.has_value() && req_caps->draws_own_cursor();
 
         const auto flags = ext::parse_requested_flags(block.header, block.payload);

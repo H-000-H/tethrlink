@@ -118,6 +118,9 @@ namespace tethrlink::input
         {
         case 1: return pse::ok(PowerAction::Reboot);
         case 2: return pse::ok(PowerAction::Shutdown);
+        case 3: return pse::ok(PowerAction::Lock);
+        case 4: return pse::ok(PowerAction::Sleep);
+        case 5: return pse::ok(PowerAction::SendSas);
         default: return pse::err(malformed("未知电源动作"));
         }
     }

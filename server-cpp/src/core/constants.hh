@@ -76,6 +76,10 @@ namespace tethrlink::proto
  * subtype 当成"服务端已结束会话"直接断开，所以必须用能力位把关。
  */
     inline constexpr std::uint8_t kControlSubtypeNotice = 4;
+    /** 服务端实时输入控制权限变更（value 0=禁止控制仅观看 / 1=允许控制，需 kFlagServerNotice）。 */
+    inline constexpr std::uint8_t kControlSubtypeInput = 5;
+    /** UDP P2P 探测恢复健康，服务端通知客户端从 TCP 无损切回 UDP 直连（需 kFlagServerNotice）。 */
+    inline constexpr std::uint8_t kControlSubtypeSwitchUdp = 6;
     inline constexpr std::size_t kControlFrameLen = 6;
 
     /** 服务端提醒掩码（kControlSubtypeNotice 的 value）。 */

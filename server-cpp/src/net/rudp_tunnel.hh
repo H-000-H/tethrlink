@@ -1,5 +1,7 @@
 #pragma once
 
+#include <netinet/in.h>
+
 #include <array>
 #include <atomic>
 #include <condition_variable>
@@ -70,6 +72,21 @@ namespace tethrlink::net
      * 传空函数可安全注销并在返回前等待在途回调退出，防止析构竞态。
      */
         void set_on_input(std::function<void(std::span<const std::uint8_t>, std::uint16_t)> cb);
+
+        /** 可选日志回调（向服务端界面报告 UDP 回退 TCP 与 P2P 自动恢复事件）。 */
+        void set_on_log(std::function<void(const std::string &)> cb);
+
+        /** 客户端支持 subtype=6 时允许回退 TCP 后按冷却自动探测恢复 UDP P2P。 */
+        void set_allow_udp_recover(bool on) noexcept
+        {
+            allow_udp_recover_.store(on, std::memory_order_release);
+        }
+
+        /** 设置恢复探测的候选 P2P 端点（来自握手 STUN 坐标）。 */
+        void set_probe_candidates(std::vector<Endpoint> eps);
+
+        /** 同步客户端上报的 RTT 与丢帧，用于防黑屏自动回退 TCP 与高延迟 FEC 阈值。 */
+        void report_client_stats(int rtt_p95_ms, int drop_delta) noexcept;
 
         ~RudpTunnel();
 
@@ -151,21 +168,51 @@ namespace tethrlink::net
         std::deque<NackJob> nack_jobs_;
         std::thread nack_thread_;
 
-        /** UDP 失效 → 切到 TCP 直写。幂等；第一条先发 subtype=3 控制帧。 */
-        void trigger_fallback() noexcept;
+        /** UDP 失效/严重丢帧 → 切到 TCP 直写（先发 subtype=3，按冷却保护自动探测回切）。 */
+        void trigger_fallback(const char *reason = nullptr) noexcept;
+        /** TCP 状态下 P2P 探测连续健康 → 无损切回 UDP（先发 subtype=6 并请求 IDR）。 */
+        void trigger_recover_udp(const sockaddr_in &new_peer, std::int64_t rtt_ms) noexcept;
+        void send_recovery_probes() noexcept;
+        void log_line(const std::string &msg);
+        [[nodiscard]] auto current_peer_sa() const noexcept -> sockaddr_in;
+        void set_peer_sa(const sockaddr_in &sa) noexcept;
         /** 把 [data, data+len) 完整写进 tcp_fd_（容忍部分写与 EAGAIN）。 */
         [[nodiscard]] auto write_tcp_all(const std::uint8_t *data, std::size_t len) -> bool;
 
         int udp_fd_ = -1;
         Endpoint peer_{};
+        /** 无锁打包对端 IPv4:port（(uint64_t(s_addr) << 16) | sin_port），支持 P2P 恢复迁移。 */
+        std::atomic<std::uint64_t> peer_packed_{0};
         crypto::SessionKeys keys_{};
         RudpCodec codec_;
 
         /** TCP 回退通道（conn_fd 的 dup，隧道自己关）。 */
         int tcp_fd_ = -1;
         std::atomic<bool> fallback_{false};
-        std::atomic<bool> fallback_started_{false};
         std::mutex tcp_write_mu_;  // 串行化回退后对 tcp_fd_ 的写（控制帧 + 视频帧）
+        std::mutex log_mu_;
+        std::function<void(const std::string &)> on_log_;
+        std::mutex candidates_mu_;
+        std::vector<Endpoint> probe_candidates_;
+
+        // P2P ⇄ TCP 双向切换与冷却防抖状态
+        static constexpr std::int64_t kRecoverMinCooldownMs = 30'000;
+        static constexpr std::int64_t kRecoverMaxCooldownMs = 180'000;
+        static constexpr std::int64_t kUdpStableResetMs = 60'000;
+        static constexpr int kProbeConfirmNeeded = 3;
+        static constexpr int kProbeWindowMax = 6;
+        static constexpr std::int64_t kProbeMaxRttMs = 220;
+
+        std::atomic<bool> allow_udp_recover_{false};
+        std::atomic<std::int64_t> udp_entered_at_ms_{0};
+        std::atomic<std::int64_t> fallback_at_ms_{0};
+        std::atomic<std::int64_t> recover_cooldown_ms_{kRecoverMinCooldownMs};
+        std::atomic<std::uint32_t> probe_seq_{0x50000000U};
+        std::atomic<std::int64_t> probe_sent_ms_{0};
+        std::atomic<int> probe_ok_streak_{0};
+        std::atomic<int> probe_sent_count_{0};
+        std::atomic<int> consec_drop_secs_{0};
+        std::atomic<std::int64_t> last_stats_at_ms_{0};
 
         /** eventfd 唤醒描述符：stop() 时立刻打断 recv_loop / write_tcp_all / 回退监控。 */
         int wake_fd_ = -1;

@@ -82,6 +82,9 @@ namespace tethrlink::bridge
           input_(std::move(other.input_)),
           reader_(std::move(other.reader_)),
           reader_stop_(other.reader_stop_.load()),
+          client_gone_(other.client_gone_.load()),
+          has_input_session_(other.has_input_session_.load()),
+          input_allowed_(other.input_allowed_.load()),
           session_locked_(other.session_locked_.load()),
           log_(std::move(other.log_))
     {
@@ -101,6 +104,8 @@ namespace tethrlink::bridge
             reader_ = std::move(other.reader_);
             reader_stop_.store(other.reader_stop_.load());
             client_gone_.store(other.client_gone_.load());
+            has_input_session_.store(other.has_input_session_.load());
+            input_allowed_.store(other.input_allowed_.load());
             session_locked_.store(other.session_locked_.load());
             log_ = std::move(other.log_);
 
@@ -208,6 +213,12 @@ namespace tethrlink::bridge
      * 输入配对失败**不**让整条会话失败：纯视频照跑比完全连不上好。
      * 所以这里失败只降级，并记一条日志。
      */
+        // 解密器始终随会话创建：即使处于「仅观看」模式（want_input=false），
+        // 客户端仍需通过加密控制通道发送身份心跳、关键帧请求、声音路由和链路统计。
+        verifier_ = std::make_unique<crypto::FrameVerifier>(spec.keys);
+        has_input_session_.store(false, std::memory_order_release);
+        input_allowed_.store(false, std::memory_order_release);
+
         if (spec.want_input)
         {
             auto sess = rd::Session::create(*bus_);
@@ -220,12 +231,9 @@ namespace tethrlink::bridge
                 input_ = std::make_unique<rd::Session>(std::move(*sess));
                 input_->set_clipboard_paste_hooks(spec.paste_clipboard_write,
                                                   spec.paste_clipboard_mark);
+                has_input_session_.store(true, std::memory_order_release);
+                input_allowed_.store(true, std::memory_order_release);
                 log(1, "输入会话已创建：" + input_->path() + "（id " + input_->session_id() + "）");
-                // 输入帧是加密的，解密器必须和会话一起建。
-                // 密钥为空时**不建**：没有 verifier 就让读线程别启动，宁可这次
-                // 没有输入，也不要把密文当明文解析（那样每一帧都会因为长度
-                // 不匹配被丢弃，现象是"输入完全没反应"却没有任何错误日志）。
-                verifier_ = std::make_unique<crypto::FrameVerifier>(spec.keys);
             }
         }
 
@@ -302,17 +310,25 @@ namespace tethrlink::bridge
         out.info.input = (input_ != nullptr);
 
         /**
-     * ── 4. 输入读线程 ──────────────────────────────────────────────────
+     * ── 4. 控制与输入读线程 ─────────────────────────────────────────────
      * 桥自己 `dup` 一份 fd：原 fd 归会话线程，推流还要用它。
+     * 即使仅观看模式（input_ == nullptr）也要启动读线程，确保能及时感知对端
+     * FIN、复核身份心跳，并处理关键帧请求 / 链路统计 / 声音路由。
      */
-        if (input_ != nullptr && client_fd >= 0)
+        if (client_fd >= 0)
         {
             const int owned = ::dup(client_fd);
             if (owned < 0)
             {
-                log(2, "dup 客户端 fd 失败，输入不可用：" + std::string(std::strerror(errno)));
-                input_->dispose();
-                input_.reset();
+                log(2, "dup 客户端 fd 失败，控制与输入通道不可用："
+                           + std::string(std::strerror(errno)));
+                if (input_ != nullptr)
+                {
+                    input_->dispose();
+                    input_.reset();
+                }
+                has_input_session_.store(false, std::memory_order_release);
+                input_allowed_.store(false, std::memory_order_release);
                 out.info.input = false;
             }
             else
@@ -335,9 +351,6 @@ namespace tethrlink::bridge
 
     void DesktopBridge::run_reader(int fd, std::atomic<bool> *stop)
     {
-        if (input_ == nullptr)
-            return;
-
         // 开读之前先把修饰键放一遍。stream 此时已经 bind 完成，注入才真正
         // 生效 —— 放在 attach 里做会被 mutter 回 Invalid key event（stream
         // 还没就绪），等于白放。上一轮无论是断线、被杀还是客户端切后台，
@@ -504,10 +517,9 @@ namespace tethrlink::bridge
                 }
 
                 {
+                    const bool can_control = input_allowed_.load(std::memory_order_acquire);
                     std::lock_guard<std::mutex> lk(input_dispatch_mu_);
-                    if (input_ == nullptr)
-                        break;
-                    if (type != proto::InputType::Touch && touch_batch_open)
+                    if (type != proto::InputType::Touch && touch_batch_open && input_ != nullptr)
                     {
                         input_->flush_touch_frame();
                         touch_batch_open = false;
@@ -522,15 +534,18 @@ namespace tethrlink::bridge
                     case proto::InputType::PointerWheel:
                     case proto::InputType::Touch:
                     case proto::InputType::InputBatch:
-                        dispatch_realtime_frame_locked(static_cast<std::uint8_t>(type), payload,
-                                                       plen, touch_batch_open);
+                        if (can_control && input_ != nullptr)
+                        {
+                            dispatch_realtime_frame_locked(static_cast<std::uint8_t>(type), payload,
+                                                           plen, touch_batch_open);
+                        }
                         break;
 
                     case proto::InputType::Keyboard:
                         // 客户端所有帧的 payload 都固定 8 字节（码点在前 4 字节），
                         // 原来写 `plen == 4` 就永远不成立 —— 中文等走码点的字符
                         // 全被静默丢弃，日志里连一条痕迹都没有。
-                        if (plen >= 4)
+                        if (can_control && input_ != nullptr && plen >= 4)
                         {
                             const std::uint32_t cp = be_u32(payload);
                             static std::atomic<int> cp_budget{200};
@@ -573,7 +588,7 @@ namespace tethrlink::bridge
 
                     case proto::InputType::TextInput:
                         // Android 软键盘 commitText 发来的整段 UTF-8（type=0x0A）。
-                        if (plen > 0)
+                        if (can_control && input_ != nullptr && plen > 0)
                         {
                             (void)input_->input_text(
                                 std::string_view(reinterpret_cast<const char *>(payload), plen));
@@ -583,20 +598,24 @@ namespace tethrlink::bridge
                     case proto::InputType::KeyHid:
                         // 走 decode_key_hid 而不是裸读 payload：modifiers 位是组合键
                         // 的全部信息，以前只取前两字节，Shift/Ctrl 一律被丢掉。
-                        if (auto hid =
-                                ::tethrlink::input::decode_key_hid(std::span<const std::uint8_t>(
-                                    payload, static_cast<std::size_t>(plen)));
-                            hid.is_ok())
+                        if (can_control && input_ != nullptr)
                         {
-                            // 键位级日志：字符错乱时只有这里能看出注入的是哪个码，
-                            // 限流 200 条，够覆盖一次手工复现又不至于淹掉日志。
-                            static std::atomic<int> budget{200};
-                            if (budget.fetch_sub(1, std::memory_order_relaxed) > 0)
+                            if (auto hid = ::tethrlink::input::decode_key_hid(
+                                    std::span<const std::uint8_t>(payload,
+                                                                  static_cast<std::size_t>(plen)));
+                                hid.is_ok())
                             {
-                                log(0, std::format("按键 usage=0x{:02x} pressed={} mods=0x{:02x}",
-                                                   hid->usage, hid->pressed, hid->modifiers));
+                                // 键位级日志：字符错乱时只有这里能看出注入的是哪个码，
+                                // 限流 200 条，够覆盖一次手工复现又不至于淹掉日志。
+                                static std::atomic<int> budget{200};
+                                if (budget.fetch_sub(1, std::memory_order_relaxed) > 0)
+                                {
+                                    log(0,
+                                        std::format("按键 usage=0x{:02x} pressed={} mods=0x{:02x}",
+                                                    hid->usage, hid->pressed, hid->modifiers));
+                                }
+                                (void)input_->key_hid(hid->usage, hid->pressed, hid->modifiers);
                             }
-                            (void)input_->key_hid(hid->usage, hid->pressed, hid->modifiers);
                         }
                         break;
 
@@ -606,7 +625,11 @@ namespace tethrlink::bridge
                         break;
 
                     case proto::InputType::Privacy:
-                        if (plen >= 1)
+                        if (!can_control)
+                        {
+                            log(1, "已拦截客户端隐私模式请求（当前禁止远程控制）");
+                        }
+                        else if (plen >= 1)
                         {
                             const bool on = payload[0] != 0;
                             if (on_privacy_)
@@ -642,21 +665,20 @@ namespace tethrlink::bridge
                         break;
 
                     case proto::InputType::Power:
-                        if (auto act = ::tethrlink::input::decode_power(
-                                std::span<const std::uint8_t>(payload, plen));
-                            act.is_ok())
+                        if (!can_control)
                         {
-                            const int action =
-                                static_cast<int>(*act == input::PowerAction::Reboot ? 1 : 2);
+                            log(1, "已拦截客户端系统/电源指令（当前禁止远程控制）");
+                        }
+                        else if (auto act = ::tethrlink::input::decode_power(
+                                     std::span<const std::uint8_t>(payload, plen));
+                                 act.is_ok())
+                        {
+                            const int action = static_cast<int>(*act);
                             if (on_power_)
-                            {
                                 on_power_(action);
-                            }
                             else
-                            {
-                                log(1, std::string("电源指令（无处理回调）：")
-                                           + (action == 1 ? "重启" : "关机"));
-                            }
+                                log(1, "系统/电源指令（无处理回调）：action="
+                                           + std::to_string(action));
                         }
                         break;
 
@@ -835,17 +857,42 @@ namespace tethrlink::bridge
         }
     }
 
+    void DesktopBridge::set_input_allowed(bool on)
+    {
+        const bool eff = on && has_input_session_.load(std::memory_order_acquire);
+        input_allowed_.store(eff, std::memory_order_release);
+        if (!eff)
+        {
+            std::lock_guard<std::mutex> lk(input_dispatch_mu_);
+            if (input_ != nullptr)
+                input_->release_all();
+        }
+    }
+
+    void DesktopBridge::inject_sas()
+    {
+        if (!input_allowed_.load(std::memory_order_acquire))
+            return;
+        std::lock_guard<std::mutex> lk(input_dispatch_mu_);
+        if (input_ == nullptr)
+            return;
+        // HID Delete (0x4C) + Ctrl|Alt (0x01 | 0x04 = 0x05)
+        (void)input_->key_hid(0x4C, true, 0x05);
+        (void)input_->key_hid(0x4C, false, 0x05);
+    }
+
     void DesktopBridge::inject_udp_input(std::span<const std::uint8_t> raw_frames,
                                          std::uint16_t state_extra)
     {
         const bool has_state_sync = (state_extra & 0x8000U) != 0U;
         if ((raw_frames.size() < proto::kInputHeaderLen && !has_state_sync)
-            || reader_stop_.load(std::memory_order_acquire))
+            || reader_stop_.load(std::memory_order_acquire)
+            || !input_allowed_.load(std::memory_order_acquire))
         {
             return;
         }
         std::lock_guard<std::mutex> lk(input_dispatch_mu_);
-        if (input_ == nullptr)
+        if (input_ == nullptr || !input_allowed_.load(std::memory_order_acquire))
             return;
         std::size_t pos = 0;
         bool touch_batch_open = false;

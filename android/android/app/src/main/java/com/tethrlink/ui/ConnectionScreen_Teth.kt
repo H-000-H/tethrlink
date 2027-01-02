@@ -109,6 +109,8 @@ fun ConnectionScreen_Teth(
     onKeepScreenOnChange: (Boolean) -> Unit = {},
     autoPrivacy: Boolean = false,
     onAutoPrivacyChange: (Boolean) -> Unit = {},
+    allowControl: Boolean = true,
+    onAllowControlChange: (Boolean) -> Unit = {},
     fpsPillAutoFade: Boolean = true,
     onFpsPillAutoFadeChange: (Boolean) -> Unit = {},
     lastConnectFailed: Boolean = false,
@@ -400,6 +402,15 @@ fun ConnectionScreen_Teth(
                             "Automatically blank the PC screen on connect (stream & audio continue).",
                         ),
                         trailing = { TethSwitch(autoPrivacy, onAutoPrivacyChange) },
+                    )
+                    TethDivider()
+                    TethRow(
+                        title = L("允许控制远端输入", "Allow remote input control"),
+                        subtitle = L(
+                            "关闭后进入仅观看模式，不向电脑发送触控、鼠标、键盘或电源指令（投屏中可随时切换）。",
+                            "Off = view-only mode; blocks touch, mouse, keyboard, and power actions (live toggleable).",
+                        ),
+                        trailing = { TethSwitch(allowControl, onAllowControlChange) },
                     )
                 }
             }

@@ -58,6 +58,24 @@ Section "Install"
   SetOutPath "$INSTDIR"
   File /r "${BUNDLEDIR}\*.*"
 
+  ; 保护并在升级前同步 PSK 到全机共享目录 %ProgramData%\TethrLink（不覆盖已有共享 PSK），
+  ; 并授权 Authenticated Users (*S-1-5-11) 读写，确保用户态界面与 SYSTEM 服务始终共用同一密钥。
+  SetShellVarContext all
+  CreateDirectory "$APPDATA\TethrLink"
+  nsExec::ExecToStack '"$SYSDIR\icacls.exe" "$APPDATA\TethrLink" /grant *S-1-5-11:(OI)(CI)M /T /Q'
+  Pop $0
+  Pop $1
+  ${IfNot} ${FileExists} "$APPDATA\TethrLink\psk"
+    SetShellVarContext current
+    ${If} ${FileExists} "$APPDATA\tethrlink\psk"
+      StrCpy $R0 "$APPDATA\tethrlink\psk"
+      SetShellVarContext all
+      CopyFiles /SILENT "$R0" "$APPDATA\TethrLink\psk"
+    ${Else}
+      SetShellVarContext all
+    ${EndIf}
+  ${EndIf}
+
   ; 全用户范围创建桌面与开始菜单快捷方式：即使安装时通过 UAC 输入了另一个管理员账号，
   ; 这些快捷方式也落在所有用户公共桌面/开始菜单，普通用户登录后立即可见。
   SetShellVarContext all

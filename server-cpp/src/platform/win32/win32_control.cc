@@ -87,21 +87,7 @@ namespace tethrlink::win32
 
         [[nodiscard]] auto write_saved_psk(const std::string &psk) -> bool
         {
-            try
-            {
-                const auto dir = win_config_dir();
-                std::filesystem::create_directories(dir);
-                std::ofstream f(dir / "psk", std::ios::binary | std::ios::trunc);
-                if (!f)
-                    return false;
-                f << psk << "\n";
-                f.flush();
-                return f.good();
-            }
-            catch (...)
-            {
-                return false;
-            }
+            return crypto::save_psk(psk);
         }
 
         void load_saved_settings(MirrorServerConfig &cfg)

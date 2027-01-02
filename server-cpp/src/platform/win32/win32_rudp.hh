@@ -64,8 +64,15 @@ namespace tethrlink::win32
 
         /** 注册/注销带内 UDP 实时输入回调（`kTypeInput = 9`，含 `extra` 权威状态位图）。 */
         void set_on_input(std::function<void(std::span<const std::uint8_t>, std::uint16_t)> cb);
-        /** 可选日志回调：用于报告对端映射迁移与 TCP 回退（由服务端转发到 GUI 日志）。 */
+        /** 可选日志回调：用于报告对端映射迁移、TCP 回退与 P2P 自动恢复（由服务端转发到 GUI 日志）。 */
         void set_on_log(std::function<void(const std::string &)> cb);
+        /** 客户端支持 subtype=6 时允许回退 TCP 后按冷却自动探测恢复 UDP P2P。 */
+        void set_allow_udp_recover(bool on) noexcept
+        {
+            allow_udp_recover_.store(on, std::memory_order_release);
+        }
+        /** 同步客户端上报的 RTT 与丢帧，用于防黑屏自动回退 TCP。 */
+        void report_client_stats(int rtt_p95_ms, int drop_delta) noexcept;
 
         [[nodiscard]] auto push_framed(std::span<const std::uint8_t> framed) -> bool;
         [[nodiscard]] auto push_control(std::uint8_t subtype, std::uint8_t value) -> bool;
@@ -95,7 +102,9 @@ namespace tethrlink::win32
         void nack_loop();
         void recv_loop();
         void heartbeat_loop();
-        void trigger_fallback() noexcept;
+        void trigger_fallback(const char *reason = nullptr) noexcept;
+        void trigger_recover_udp(const sockaddr_in &new_peer, std::int64_t rtt_ms) noexcept;
+        void send_recovery_probes() noexcept;
         [[nodiscard]] auto write_tcp_all(const std::uint8_t *data, std::size_t len) -> bool;
         void wake_all() noexcept;
 
@@ -149,9 +158,27 @@ namespace tethrlink::win32
         std::atomic<bool> started_{false};
         std::atomic<bool> stop_{false};
         std::atomic<bool> fallback_{false};
-        std::atomic<bool> fallback_started_{false};
         std::atomic<std::int64_t> last_recv_ms_{0};
         std::atomic<int> hb_fail_{0};
+
+        // P2P ⇄ TCP 双向切换与冷却防抖状态
+        static constexpr std::int64_t kRecoverMinCooldownMs = 30'000;
+        static constexpr std::int64_t kRecoverMaxCooldownMs = 180'000;
+        static constexpr std::int64_t kUdpStableResetMs = 60'000;
+        static constexpr int kProbeConfirmNeeded = 3;
+        static constexpr int kProbeWindowMax = 6;
+        static constexpr std::int64_t kProbeMaxRttMs = 220;
+
+        std::atomic<bool> allow_udp_recover_{false};
+        std::atomic<std::int64_t> udp_entered_at_ms_{0};
+        std::atomic<std::int64_t> fallback_at_ms_{0};
+        std::atomic<std::int64_t> recover_cooldown_ms_{kRecoverMinCooldownMs};
+        std::atomic<std::uint32_t> probe_seq_{0x50000000U};
+        std::atomic<std::int64_t> probe_sent_ms_{0};
+        std::atomic<int> probe_ok_streak_{0};
+        std::atomic<int> probe_sent_count_{0};
+        std::atomic<int> consec_drop_secs_{0};
+        std::atomic<std::int64_t> last_stats_at_ms_{0};
 
         std::atomic<std::uint64_t> frames_sent_{0};
         std::atomic<std::uint64_t> bytes_sent_{0};

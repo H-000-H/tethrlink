@@ -4,6 +4,7 @@ import android.content.Context
 import android.view.WindowManager
 import com.tethrlink.MainActivityV2
 import com.tethrlink.applySurfaceScaling
+import com.tethrlink.releaseHardwareModifiers
 import com.tethrlink.syncPointerVisibility
 import com.tethrlink.input.cancelActiveNativeTouches
 import com.tethrlink.input.disableMouseLock
@@ -311,6 +312,21 @@ internal fun MainActivityV2.savedAutoPrivacy(): Boolean =
 internal fun MainActivityV2.saveAutoPrivacy(on: Boolean) {
     autoPrivacyState.value = on
     prefs().edit().putBoolean("auto_privacy", on).apply()
+}
+
+internal fun MainActivityV2.savedAllowControl(): Boolean =
+    prefs().getBoolean("allow_control", true)
+
+internal fun MainActivityV2.saveAllowControl(on: Boolean) {
+    allowControlState.value = on
+    prefs().edit().putBoolean("allow_control", on).apply()
+    if (!on) {
+        cancelActiveNativeTouches()
+        if (mouseButtonsHeld != 0) syncMouseButtons(0)
+        if (mouseLockEnabled || surfaceView.hasPointerCapture()) disableMouseLock()
+        releaseHardwareModifiers()
+    }
+    syncOverlayControlPermLabel()
 }
 
 internal fun MainActivityV2.savedEnglish(): Boolean =

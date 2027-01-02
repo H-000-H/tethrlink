@@ -6,6 +6,8 @@
 #include "ui/streamview.hh"
 
 #include <QClipboard>
+#include <QDateTime>
+#include <QDir>
 #include <QElapsedTimer>
 #include <QFrame>
 #include <QGuiApplication>
@@ -20,6 +22,7 @@
 #include <QSettings>
 #include <QSignalBlocker>
 #include <QSpinBox>
+#include <QStandardPaths>
 #include <QStyle>
 #include <QTcpSocket>
 #include <QTimer>
@@ -88,13 +91,31 @@ namespace tl
                 tileSrc_->setValue(QString::number(st.srcFps));
             if (tileDrop_)
                 tileDrop_->setValue(QString::number(st.drop));
+            if (viewerStatus_)
+            {
+                const QString perm = !hostInputAllowed_            ? QStringLiteral("服务端仅观看") :
+                                     !allowControlSw_->isChecked() ? QStringLiteral("本地仅观看") :
+                                                                     QStringLiteral("控制中");
+                viewerStatus_->setText(QStringLiteral("%1 FPS · %2 Mbps · %3")
+                                           .arg(st.fps)
+                                           .arg(double(st.mbps), 0, 'f', 1)
+                                           .arg(perm));
+            }
         });
 
         connect(&session_, &Session::privacyChanged, this, [this](bool on) {
-            if (!privacySw_)
-                return;
-            const QSignalBlocker b(privacySw_);
-            privacySw_->setChecked(on);
+            if (privacySw_)
+            {
+                const QSignalBlocker b(privacySw_);
+                privacySw_->setChecked(on);
+            }
+            if (viewerPrivacyBtn_)
+                viewerPrivacyBtn_->setText(on ? QStringLiteral("隐私:开") : QStringLiteral("隐私:关"));
+        });
+
+        connect(&session_, &Session::inputAllowedChanged, this, [this](bool allowed) {
+            hostInputAllowed_ = allowed;
+            syncControlUi();
         });
 
         connect(&session_, &Session::logLine, this, &ClientWorkspace::logLine);
@@ -259,9 +280,17 @@ namespace tl
 
         allowControlSw_ = new ui::Switch(ctrlGrp);
         allowControlSw_->setChecked(true);
-        connect(allowControlSw_, &QAbstractButton::toggled, this, [this] { saveSettings(); });
+        connect(allowControlSw_, &QAbstractButton::toggled, this, [this](bool on) {
+            saveSettings();
+            syncControlUi();
+            if (phase_ == Phase::Streaming)
+            {
+                emit logLine(on ? QStringLiteral("[客户端] 已开启远端键鼠控制") :
+                                  QStringLiteral("[客户端] 已切换为仅观看模式，不再发送输入"));
+            }
+        });
         ctrlGrp->addRow(new ui::ActionRow(QStringLiteral("允许控制远端键鼠"),
-                                          QStringLiteral("关闭后仅观看画面，不向对方注入输入。"),
+                                          QStringLiteral("关闭后仅观看画面，不向对方注入输入（实时生效）。"),
                                           allowControlSw_));
 
         clipboardSw_ = new ui::Switch(ctrlGrp);
@@ -274,8 +303,16 @@ namespace tl
         privacySw_ = new ui::Switch(ctrlGrp);
         privacySw_->setChecked(false);
         connect(privacySw_, &QAbstractButton::toggled, this, [this](bool on) {
-            if (phase_ == Phase::Streaming)
-                session_.setPrivacy(on);
+            if (phase_ != Phase::Streaming)
+                return;
+            if (!canControl())
+            {
+                const QSignalBlocker b(privacySw_);
+                privacySw_->setChecked(!on);
+                emit logLine(QStringLiteral("[客户端] 当前为仅观看模式，无法切换远端隐私屏"));
+                return;
+            }
+            session_.setPrivacy(on);
         });
         ctrlGrp->addRow(new ui::ActionRow(
             QStringLiteral("远端隐私屏"),
@@ -285,6 +322,9 @@ namespace tl
         audioRouteSel_->addItems({QStringLiteral("仅本机有声"), QStringLiteral("两边都有声")});
         connect(audioRouteSel_, &ui::SelectBox::currentIndexChanged, this, [this](int idx) {
             saveSettings();
+            if (viewerAudioBtn_)
+                viewerAudioBtn_->setText(idx == 0 ? QStringLiteral("声音:本机") :
+                                                    QStringLiteral("声音:两边"));
             if (phase_ == Phase::Streaming)
                 session_.setAudioRoute(idx == 0 ? 1 : 0);
         });
@@ -292,7 +332,7 @@ namespace tl
                                           QStringLiteral("决定远端音频是否同时在对方扬声器播放。"),
                                           audioRouteSel_));
 
-        // 远端快捷组合键 + 刷新关键帧
+        // 远端快捷组合键 + SAS + 截图 + 刷新关键帧
         auto *keyRow = new QWidget(ctrlGrp);
         auto *kl = new QHBoxLayout(keyRow);
         kl->setContentsMargins(16, 12, 16, 12);
@@ -302,18 +342,33 @@ namespace tl
             b->setObjectName(QStringLiteral("ghost"));
             b->setCursor(Qt::PointingHandCursor);
             connect(b, &QPushButton::clicked, this, [this, keys, text] {
-                if (phase_ != Phase::Streaming || !allowControlSw_->isChecked())
+                if (phase_ != Phase::Streaming || !canControl())
                     return;
                 session_.tapKeys(keys);
                 emit logLine(QStringLiteral("[客户端] 已发送远端快捷键：%1").arg(text));
             });
             kl->addWidget(b);
         };
+        auto *sasBtn = new QPushButton(QStringLiteral("Ctrl+Alt+Del"), keyRow);
+        sasBtn->setObjectName(QStringLiteral("ghost"));
+        sasBtn->setCursor(Qt::PointingHandCursor);
+        connect(sasBtn, &QPushButton::clicked, this, [this] {
+            if (phase_ != Phase::Streaming || !canControl())
+                return;
+            session_.requestPower(5);
+            emit logLine(QStringLiteral("[客户端] 已发送安全组合键：Ctrl+Alt+Del"));
+        });
+        kl->addWidget(sasBtn);
+        addCombo(QStringLiteral("任务管理器"), {0xE0, 0xE1, 0x29});
         addCombo(QStringLiteral("Alt+Tab"), {0xE2, 0x2B});
-        addCombo(QStringLiteral("Alt+F4"), {0xE2, 0x3D});
         addCombo(QStringLiteral("Win+D"), {0xE3, 0x07});
-        addCombo(QStringLiteral("Super"), {0xE3});
-        addCombo(QStringLiteral("Ctrl+Alt+T"), {0xE0, 0xE2, 0x17});
+        addCombo(QStringLiteral("Alt+F4"), {0xE2, 0x3D});
+
+        auto *shotBtn = new QPushButton(QStringLiteral("截图"), keyRow);
+        shotBtn->setObjectName(QStringLiteral("quiet"));
+        shotBtn->setCursor(Qt::PointingHandCursor);
+        connect(shotBtn, &QPushButton::clicked, this, [this] { saveScreenshot(); });
+        kl->addWidget(shotBtn);
 
         auto *kfBtn = new QPushButton(QStringLiteral("刷新画面"), keyRow);
         kfBtn->setObjectName(QStringLiteral("quiet"));
@@ -326,16 +381,36 @@ namespace tl
         kl->addStretch(1);
         ctrlGrp->addRow(keyRow);
 
-        // 远端电源控制
+        // 远端电源与系统控制（锁屏 / 睡眠 / 重启 / 关机）
         auto *pwrBox = new QWidget(ctrlGrp);
         auto *pl = new QHBoxLayout(pwrBox);
         pl->setContentsMargins(0, 0, 0, 0);
         pl->setSpacing(8);
+        auto *lockBtn = new QPushButton(QStringLiteral("锁屏"), pwrBox);
+        lockBtn->setObjectName(QStringLiteral("ghost"));
+        lockBtn->setCursor(Qt::PointingHandCursor);
+        connect(lockBtn, &QPushButton::clicked, this, [this] {
+            if (phase_ != Phase::Streaming || !canControl())
+                return;
+            session_.requestPower(3);
+            emit logLine(QStringLiteral("[客户端] 已请求锁定远端屏幕"));
+        });
+        auto *sleepBtn = new QPushButton(QStringLiteral("睡眠"), pwrBox);
+        sleepBtn->setObjectName(QStringLiteral("ghost"));
+        sleepBtn->setCursor(Qt::PointingHandCursor);
+        connect(sleepBtn, &QPushButton::clicked, this, [this] {
+            if (phase_ != Phase::Streaming || !canControl())
+                return;
+            if (QMessageBox::question(this, QStringLiteral("让远端主机睡眠"),
+                                      QStringLiteral("确定让目标电脑进入睡眠？投屏将断开。"))
+                == QMessageBox::Yes)
+                session_.requestPower(4);
+        });
         auto *rebootBtn = new QPushButton(QStringLiteral("重启对方"), pwrBox);
         rebootBtn->setObjectName(QStringLiteral("quietDanger"));
         rebootBtn->setCursor(Qt::PointingHandCursor);
         connect(rebootBtn, &QPushButton::clicked, this, [this] {
-            if (phase_ != Phase::Streaming)
+            if (phase_ != Phase::Streaming || !canControl())
                 return;
             if (QMessageBox::question(this, QStringLiteral("重启远端主机"),
                                       QStringLiteral("确定重启目标电脑？投屏会立即断开。"))
@@ -346,17 +421,19 @@ namespace tl
         offBtn->setObjectName(QStringLiteral("quietDanger"));
         offBtn->setCursor(Qt::PointingHandCursor);
         connect(offBtn, &QPushButton::clicked, this, [this] {
-            if (phase_ != Phase::Streaming)
+            if (phase_ != Phase::Streaming || !canControl())
                 return;
             if (QMessageBox::question(this, QStringLiteral("关闭远端主机"),
                                       QStringLiteral("确定让目标电脑关机？"))
                 == QMessageBox::Yes)
                 session_.requestPower(2);
         });
+        pl->addWidget(lockBtn);
+        pl->addWidget(sleepBtn);
         pl->addWidget(rebootBtn);
         pl->addWidget(offBtn);
-        ctrlGrp->addRow(new ui::ActionRow(QStringLiteral("远端电源"),
-                                          QStringLiteral("需目标主机允许控制。"), pwrBox));
+        ctrlGrp->addRow(new ui::ActionRow(QStringLiteral("远端系统与电源"),
+                                          QStringLiteral("需本机与目标主机均允许控制。"), pwrBox));
         v->addWidget(ctrlGrp);
 
         // ── 画面与传输偏好 ───────────────────────────────────────────────────
@@ -710,32 +787,92 @@ namespace tl
         openViewerBtn_->setEnabled(streaming);
     }
 
+    bool ClientWorkspace::canControl() const
+    {
+        return hostInputAllowed_ && allowControlSw_ && allowControlSw_->isChecked();
+    }
+
+    void ClientWorkspace::syncControlUi()
+    {
+        const bool allowed = canControl();
+        if (viewerCtrlBtn_)
+        {
+            if (!hostInputAllowed_)
+            {
+                viewerCtrlBtn_->setText(QStringLiteral("服务端仅观看"));
+                viewerCtrlBtn_->setEnabled(false);
+            }
+            else
+            {
+                viewerCtrlBtn_->setEnabled(true);
+                viewerCtrlBtn_->setText(allowControlSw_ && allowControlSw_->isChecked() ?
+                                            QStringLiteral("控制:开") :
+                                            QStringLiteral("仅观看"));
+            }
+        }
+        if (viewer_)
+        {
+            const QString tag = !hostInputAllowed_ ? QStringLiteral(" [服务端仅观看]") :
+                                !allowed           ? QStringLiteral(" [仅观看]") :
+                                                     QString();
+            viewer_->setWindowTitle(
+                QStringLiteral("TethrLink 远控 — %1:%2%3").arg(lastHost_).arg(lastPort_).arg(tag));
+        }
+    }
+
+    void ClientWorkspace::saveScreenshot()
+    {
+        if (lastFrame_.isNull())
+        {
+            emit logLine(QStringLiteral("[客户端] 暂无可保存的画面帧"));
+            return;
+        }
+        QString base = QStandardPaths::writableLocation(QStandardPaths::PicturesLocation);
+        if (base.isEmpty())
+            base = QDir::homePath();
+        const QString dirPath = base + QStringLiteral("/TethrLink");
+        QDir().mkpath(dirPath);
+        const QString filePath =
+            dirPath + QStringLiteral("/tethrlink-%1.png")
+                          .arg(QDateTime::currentDateTime().toString(QStringLiteral("yyyyMMdd-HHmmss")));
+        if (lastFrame_.save(filePath, "PNG"))
+        {
+            if (auto *cb = QGuiApplication::clipboard())
+                cb->setImage(lastFrame_);
+            emit logLine(QStringLiteral("[客户端] 截图已保存并复制到剪贴板：%1").arg(filePath));
+        }
+        else
+        {
+            emit logLine(QStringLiteral("[客户端] 截图保存失败：%1").arg(filePath));
+        }
+    }
+
     void ClientWorkspace::bindView(StreamView *v)
     {
         if (!v)
             return;
         connect(v, &StreamView::pointerMoved, this, [this](float nx, float ny) {
-            if (allowControlSw_->isChecked())
+            if (canControl())
                 session_.pointerMove(nx, ny);
         });
         connect(v, &StreamView::pointerPressed, this, [this](int idx) {
-            if (allowControlSw_->isChecked())
+            if (canControl())
                 session_.pointerButton(idx, true);
         });
         connect(v, &StreamView::pointerReleased, this, [this](int idx) {
-            if (allowControlSw_->isChecked())
+            if (canControl())
                 session_.pointerButton(idx, false);
         });
         connect(v, &StreamView::axisMoved, this, [this](float dx, float dy) {
-            if (allowControlSw_->isChecked())
+            if (canControl())
                 session_.pointerAxis(dx, dy);
         });
         connect(v, &StreamView::keyTyped, this, [this](uint32_t cp) {
-            if (allowControlSw_->isChecked())
+            if (canControl())
                 session_.keyPress(cp);
         });
         connect(v, &StreamView::keyHid, this, [this](uint8_t usage, bool pressed) {
-            if (allowControlSw_->isChecked())
+            if (canControl())
                 session_.keyHid(usage, pressed);
         });
         connect(v, &StreamView::toggleFullscreenRequested, this, [this] {
@@ -763,6 +900,7 @@ namespace tl
             viewer_->show();
             viewer_->raise();
             viewer_->activateWindow();
+            syncControlUi();
             return;
         }
         viewer_ = new QWidget(nullptr);
@@ -773,19 +911,96 @@ namespace tl
         connect(viewer_, &QObject::destroyed, this, [this] {
             viewer_ = nullptr;
             viewerView_ = nullptr;
+            viewerStatus_ = nullptr;
+            viewerCtrlBtn_ = nullptr;
+            viewerPrivacyBtn_ = nullptr;
+            viewerAudioBtn_ = nullptr;
         });
 
         auto *l = new QVBoxLayout(viewer_);
         l->setContentsMargins(0, 0, 0, 0);
         l->setSpacing(0);
 
+        // 视口顶部紧凑远控工具栏（常用控制一步直达，全屏时可一键隐藏）
+        auto *bar = new QFrame(viewer_);
+        bar->setStyleSheet(QStringLiteral(
+            "QFrame { background:#111722; border-bottom:1px solid #263247; }"
+            "QLabel { color:#C8D4E6; font-size:12px; }"
+            "QPushButton { background:#1C2738; color:#E6EEF8; border:1px solid #2D3D56;"
+            " border-radius:6px; padding:4px 10px; font-size:12px; }"
+            "QPushButton:hover { background:#27364E; }"
+            "QPushButton:disabled { color:#718096; background:#141C29; }"));
+        auto *bl = new QHBoxLayout(bar);
+        bl->setContentsMargins(10, 6, 10, 6);
+        bl->setSpacing(6);
+
+        viewerStatus_ = new QLabel(QStringLiteral("已连接"), bar);
+        bl->addWidget(viewerStatus_);
+        bl->addStretch(1);
+
+        auto addBarBtn = [&](const QString &text, auto fn) -> QPushButton * {
+            auto *b = new QPushButton(text, bar);
+            b->setFocusPolicy(Qt::NoFocus);
+            b->setCursor(Qt::PointingHandCursor);
+            connect(b, &QPushButton::clicked, this, fn);
+            bl->addWidget(b);
+            return b;
+        };
+
+        viewerCtrlBtn_ = addBarBtn(QStringLiteral("控制:开"), [this] {
+            if (!hostInputAllowed_)
+                return;
+            allowControlSw_->setChecked(!allowControlSw_->isChecked());
+        });
+        viewerPrivacyBtn_ = addBarBtn(
+            privacySw_ && privacySw_->isChecked() ? QStringLiteral("隐私:开") :
+                                                    QStringLiteral("隐私:关"),
+            [this] {
+                if (!canControl())
+                    return;
+                privacySw_->setChecked(!privacySw_->isChecked());
+            });
+        viewerAudioBtn_ = addBarBtn(
+            audioRouteSel_ && audioRouteSel_->currentIndex() == 0 ? QStringLiteral("声音:本机") :
+                                                                    QStringLiteral("声音:两边"),
+            [this] {
+                if (!audioRouteSel_)
+                    return;
+                audioRouteSel_->setCurrentIndex(audioRouteSel_->currentIndex() == 0 ? 1 : 0);
+            });
+        addBarBtn(QStringLiteral("Ctrl+Alt+Del"), [this] {
+            if (canControl())
+                session_.requestPower(5);
+        });
+        addBarBtn(QStringLiteral("任务管理器"), [this] {
+            if (canControl())
+                session_.tapKeys({0xE0, 0xE1, 0x29});
+        });
+        addBarBtn(QStringLiteral("锁屏"), [this] {
+            if (canControl())
+                session_.requestPower(3);
+        });
+        addBarBtn(QStringLiteral("截图"), [this] { saveScreenshot(); });
+        addBarBtn(QStringLiteral("刷新"), [this] { session_.requestKeyframe(); });
+        addBarBtn(QStringLiteral("全屏"), [this] {
+            if (!viewer_)
+                return;
+            if (viewer_->isFullScreen())
+                viewer_->showNormal();
+            else
+                viewer_->showFullScreen();
+        });
+        addBarBtn(QStringLiteral("断开"), [this] { stopSession(); });
+        l->addWidget(bar);
+
         viewerView_ = new StreamView(viewer_);
         viewerView_->applyScalingIndex(scalingSel_->currentIndex());
         viewerView_->setPlaceholder(QStringLiteral("正在接收画面…"));
         if (!lastFrame_.isNull())
             viewerView_->setImage(lastFrame_);
-        l->addWidget(viewerView_);
+        l->addWidget(viewerView_, 1);
         bindView(viewerView_);
+        syncControlUi();
 
         viewer_->show();
         viewerView_->setFocus();
@@ -798,6 +1013,10 @@ namespace tl
         QWidget *w = viewer_;
         viewer_ = nullptr;
         viewerView_ = nullptr;
+        viewerStatus_ = nullptr;
+        viewerCtrlBtn_ = nullptr;
+        viewerPrivacyBtn_ = nullptr;
+        viewerAudioBtn_ = nullptr;
         w->close();
     }
 

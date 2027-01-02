@@ -108,6 +108,25 @@ namespace tethrlink::app
         cfg_.privacy_mode = on;
     }
 
+    void ServerBackend::apply_config(const config::ServerConfig &cfg)
+    {
+        // 将控制层最新配置（含 touch_enabled / fps / codec / bitrate / adapt_fps / 分辨率）
+        // 立即同步进 ServerCore，确保热更项实时生效、且下一次连接读到最新值。
+        auto merged = core_.config();
+        merged.quality = cfg.quality;
+        merged.orientation = cfg.orientation;
+        merged.fps = cfg.fps;
+        merged.codec = cfg.codec;
+        merged.codec_downgraded_from = cfg.codec_downgraded_from;
+        merged.bitrate = cfg.bitrate;
+        merged.touch_enabled = cfg.touch_enabled;
+        merged.adapt_fps = cfg.adapt_fps;
+        merged.width = cfg.width;
+        merged.height = cfg.height;
+        core_.update_config(merged);
+        cfg_ = merged;
+    }
+
     auto ServerBackend::live_fps() const -> int
     {
         // 没连接就没有"当前会话的帧率"。返回 0 让控制层跳过
@@ -147,6 +166,7 @@ namespace tethrlink::app
             st.fps = live.fps;
             st.dropped = live.dropped;
             st.overflows = live.overflows;
+            st.input_active = live.input_active;
         }
         return st;
     }

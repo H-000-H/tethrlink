@@ -92,11 +92,14 @@ namespace tethrlink::input
     /** MSG_KEY_HID：至少 3 字节，只读前三个。usage == 0 视为非法。 */
     [[nodiscard]] auto decode_key_hid(Bytes payload) -> Result<HidKey>;
 
-    /** 电源控制：1 字节，1=重启 2=关机。 */
+    /** 电源与系统控制：1 字节，1=重启 2=关机 3=锁屏 4=睡眠 5=Ctrl+Alt+Del(SAS)。 */
     enum class PowerAction : std::uint8_t
     {
         Reboot = 1,
-        Shutdown = 2
+        Shutdown = 2,
+        Lock = 3,
+        Sleep = 4,
+        SendSas = 5
     };
     [[nodiscard]] auto decode_power(Bytes payload) -> Result<PowerAction>;
 

@@ -24,8 +24,8 @@ object Rudp {
     const val MAC_LEN = 8
     const val MAX_CHUNK = MAX_DATAGRAM - HEADER_LEN - MAC_LEN
 
-    /** 一帧默认最多等多久（毫秒）；高延迟中继下可按实测 RTT 动态放宽到 [MAX_FRAME_DEADLINE_MS]。 */
-    const val FRAME_DEADLINE_MS = 400L
+    /** 一帧默认最多等多久（毫秒）；首包测出 RTT 前给 700ms 余量避免中继首帧 IDR 超时黑屏，测出 RTT 后动态收敛。 */
+    const val FRAME_DEADLINE_MS = 700L
 
     /** 动态整帧超时上限（毫秒），覆盖 400ms+ 跨国 DERP 中继下的 1~2 次 NACK 往返，防止 0 帧死循环。 */
     const val MAX_FRAME_DEADLINE_MS = 1600L
@@ -922,7 +922,9 @@ object Rudp {
             }
 
             // 按帧序从队头推进 expectFrame，避免倒序删掉后面的完整帧导致死锁。
-            val gapDeadlineMs = (srttMs.coerceAtLeast(15L) * 2L + 60L).coerceIn(100L, frameDeadlineMs)
+            // 无线/跨设备共享常见 150~250ms 抖动尖峰，3×SRTT+120ms 容忍乱序/迟到小帧，
+            // 避免误判整帧丢失并引发连续关键帧风暴。
+            val gapDeadlineMs = (srttMs.coerceAtLeast(15L) * 3L + 120L).coerceIn(140L, frameDeadlineMs)
             while (frames.isNotEmpty()) {
                 if (out != null) drainReady(out)
                 if (frames.isEmpty()) break

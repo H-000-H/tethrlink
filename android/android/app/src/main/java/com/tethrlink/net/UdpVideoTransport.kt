@@ -211,6 +211,9 @@ class UdpVideoTransport(
     @Volatile private var peer: UdpEndpoint? = null
     @Volatile private var running = false
     @Volatile private var opened = false
+    @Volatile var standby: Boolean = false
+        private set
+    @Volatile private var needReceiverReset = false
 
     /** 收到了服务端 RUDP T_BYE（服务端主动收尾）。只置一次。 */
     @Volatile private var serverStopped = false
@@ -664,11 +667,33 @@ class UdpVideoTransport(
     fun retireForTcpFallback() {
         running = false
         opened = false
+        standby = false
         val ch = channel
         channel = null
         peer = null
         runCatching { selector?.wakeup() }
         runCatching { ch?.close() }
+    }
+
+    /**
+     * 服务端回退到 TCP（收到 subtype=3）：进入低功耗待机而非销毁 UDP socket。
+     * 待机期间停止视频收帧/NACK/心跳，仅在 Selector 醒来收到服务端 P2P 探测 PING 时回 PONG，
+     * 供服务端冷却到期后验证 P2P 恢复并无损切回 UDP（subtype=6）。
+     */
+    fun enterTcpFallbackStandby() {
+        standby = true
+        opened = false
+        pendingEdgeResends.clear()
+        runCatching { selector?.wakeup() }
+    }
+
+    /** 收到服务端 subtype=6（P2P 已恢复健康）：复位重组器并恢复 UDP 直连收帧与输入。 */
+    fun resumeFromStandby() {
+        needReceiverReset = true
+        lastRecvAt = System.currentTimeMillis()
+        standby = false
+        opened = true
+        runCatching { selector?.wakeup() }
     }
 
     /** 主动告知服务端断开（它会立刻释放会话），不必等心跳超时。 */
@@ -807,6 +832,21 @@ class UdpVideoTransport(
 
         try {
             while (running) {
+                if (standby) {
+                    // TCP 回退待机：零频次心跳/NACK，阻塞在 Selector 等服务端 P2P 恢复探测包并回 PONG。
+                    recvDrain(ch, sel, buf, byteBuf, receiver, sink, 500L)
+                    sink.clear()
+                    continue
+                }
+                if (needReceiverReset) {
+                    needReceiverReset = false
+                    receiver.reset()
+                    sink.clear()
+                    silentRounds = 0
+                    lastPingAt = 0L
+                    lastNackAt = 0L
+                    lastRecvAt = System.currentTimeMillis()
+                }
                 val now = System.currentTimeMillis()
 
                 // Ping 保活：服务端 6s 收不到就判对端走了。
@@ -1047,6 +1087,33 @@ class UdpVideoTransport(
                     onLog("UDP 对端收敛至 $fromHost:$fromPort")
                 }
             }
+        }
+
+        if (pkt.type == Rudp.T_PING) {
+            // 服务端主动探测（含 TCP 回退后的 P2P 自动恢复探测）：立刻原样回 T_PONG（保留 seq）。
+            val pong = punchCodec.seal(
+                Rudp.T_PONG, 0, pkt.seq, 0, 0, 0, 0, ByteArray(0),
+            )
+            runCatching { ch.send(ByteBuffer.wrap(pong), InetSocketAddress(from, fromPort)) }
+            if (standby) {
+                peer = UdpEndpoint(from, fromPort)
+                verifiedAsymAddr = from
+                verifiedAsymPort = fromPort
+            }
+            lastRecvAt = nowMs
+            return
+        }
+
+        if (standby) {
+            // 待机期间只响应服务端探测 PING 与 BYE，不向解码器交付旧 UDP 帧。
+            if (pkt.type == Rudp.T_BYE && !serverStopped) {
+                serverStopped = true
+                opened = false
+                running = false
+                onLog("收到服务端停止通知（RUDP BYE）")
+                onServerStopped()
+            }
+            return
         }
 
         if (pkt.type == Rudp.T_PONG) {

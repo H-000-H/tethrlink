@@ -112,6 +112,7 @@ namespace tl
 
     void UdpTransport::start()
     {
+        standby_ = false;
         open_ = true;
         lastRecv_.start();
         lastPing_.start();
@@ -121,8 +122,28 @@ namespace tl
 
     void UdpTransport::stop()
     {
+        standby_ = false;
         open_ = false;
         rx_.reset();
+    }
+
+    void UdpTransport::setStandby(bool on)
+    {
+        standby_ = on;
+        if (on)
+        {
+            open_ = false;
+            rx_.reset();
+        }
+        else
+        {
+            rx_.reset();
+            open_ = true;
+            lastRecv_.start();
+            lastPing_.start();
+            lastNack_.start();
+            silentRounds_ = 0;
+        }
     }
 
     void UdpTransport::onDatagram()
@@ -140,11 +161,36 @@ namespace tl
             // 洞打开之后只认这一个对端。不设这个限制的话，任何能往这个
             // 端口发包的主机都有一份 CPU 要烧（验签虽然过不了，但 HMAC
             // 本身就要算）。
-            if (peer_.valid() && fromPort != peer_.port)
+            if (!standby_ && peer_.valid() && fromPort != peer_.port)
                 continue;
 
             if (buf.startsWith(QByteArrayLiteral("TLU1")))
             {
+                // 待机或活跃状态下收到服务端探测 PING（type=3）都立即回 PONG（type=4，保留 seq），
+                // 让服务端在冷却到期后能验证 P2P 恢复并无损切回 UDP。
+                if (hasKeys_ && buf.size() >= rudp::kHeaderLen + rudp::kMacLen
+                    && quint8(buf.at(4)) == rudp::Ping)
+                {
+                    const QByteArray body = buf.left(buf.size() - rudp::kMacLen);
+                    const QByteArray mac = buf.right(rudp::kMacLen);
+                    if (crypto::hmacSha256(keys_.mac, body).left(rudp::kMacLen) == mac)
+                    {
+                        QByteArray pong = body.left(rudp::kHeaderLen);
+                        pong[4] = char(rudp::Pong);
+                        pong[5] = 0;
+                        // body_len 置 0
+                        pong[22] = 0;
+                        pong[23] = 0;
+                        pong += crypto::hmacSha256(keys_.mac, pong).left(rudp::kMacLen);
+                        sock_.writeDatagram(pong, from, fromPort);
+                        if (standby_)
+                            peer_ = p2p::Endpoint{from, fromPort};
+                        lastRecv_.restart();
+                        continue;
+                    }
+                }
+                if (standby_)
+                    continue;
                 // 收到合法 RUDP 包就算洞通了。置位放在喂包**之前**：
                 // punch() 就是靠观察这个标志从 false 变 true 来判断成功，
                 // 而这个包里可能就带着第一批视频片，得让它们照常入队。

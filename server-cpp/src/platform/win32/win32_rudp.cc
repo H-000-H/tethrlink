@@ -246,19 +246,132 @@ namespace tethrlink::win32
         return false;
     }
 
-    void Win32RudpTunnel::trigger_fallback() noexcept
+    void Win32RudpTunnel::report_client_stats(int rtt_p95_ms, int drop_delta) noexcept
     {
-        bool expected = false;
-        if (!fallback_started_.compare_exchange_strong(expected, true))
+        if (rtt_p95_ms > 0)
+            last_rtt_p95_ms_.store(rtt_p95_ms, std::memory_order_relaxed);
+        if (fallback_.load(std::memory_order_acquire) || stop_.load(std::memory_order_acquire))
             return;
-        std::lock_guard<std::mutex> lock(tcp_write_mu_);
-        if (tcp_sock_ != INVALID_SOCKET)
+        const auto now = now_ms();
+        const auto prev_ts = last_stats_at_ms_.load(std::memory_order_relaxed);
+        if (prev_ts > 0 && now - prev_ts < 500)
+            return;
+        last_stats_at_ms_.store(now, std::memory_order_relaxed);
+
+        const auto entered = udp_entered_at_ms_.load(std::memory_order_relaxed);
+        if (entered > 0 && now - entered < 8000)
         {
-            const std::uint8_t ctl[6] = {0xFF, 0xFF, 0xFF, 0xFF, 3, 0x00};
-            (void)write_tcp_all(ctl, sizeof(ctl));
-            fallback_.store(true, std::memory_order_release);
+            consec_drop_secs_.store(0, std::memory_order_relaxed);
+            return;
         }
-        log_line("⚠ UDP 心跳超时/链路失效，视频已回退到 TCP 通道（会话保持不中断）");
+        if (drop_delta >= 10)
+        {
+            const int streak = consec_drop_secs_.fetch_add(1, std::memory_order_relaxed) + 1;
+            if (streak >= 4 && tcp_sock_ != INVALID_SOCKET)
+                trigger_fallback("UDP 连续严重丢帧（防黑屏）");
+        }
+        else if (drop_delta <= 1)
+        {
+            consec_drop_secs_.store(0, std::memory_order_relaxed);
+            if (entered > 0 && now - entered >= kUdpStableResetMs)
+                recover_cooldown_ms_.store(kRecoverMinCooldownMs, std::memory_order_relaxed);
+        }
+    }
+
+    void Win32RudpTunnel::trigger_fallback(const char *reason) noexcept
+    {
+        std::int64_t next_cd_s = 30;
+        bool switched = false;
+        {
+            std::lock_guard<std::mutex> lock(tcp_write_mu_);
+            if (fallback_.load(std::memory_order_acquire) || tcp_sock_ == INVALID_SOCKET
+                || stop_.load(std::memory_order_acquire))
+            {
+                return;
+            }
+            const auto now = now_ms();
+            const auto entered = udp_entered_at_ms_.load(std::memory_order_relaxed);
+            std::int64_t cd = recover_cooldown_ms_.load(std::memory_order_relaxed);
+            if (entered > 0 && now - entered < kUdpStableResetMs)
+                cd = std::min(cd * 2, kRecoverMaxCooldownMs);
+            else
+                cd = kRecoverMinCooldownMs;
+            recover_cooldown_ms_.store(cd, std::memory_order_relaxed);
+            next_cd_s = cd / 1000;
+
+            const std::uint8_t ctl[6] = {0xFF, 0xFF, 0xFF, 0xFF, 3, 0x00};
+            if (!write_tcp_all(ctl, sizeof(ctl)))
+                return;
+            fallback_at_ms_.store(now, std::memory_order_release);
+            probe_ok_streak_.store(0, std::memory_order_relaxed);
+            probe_sent_count_.store(0, std::memory_order_relaxed);
+            consec_drop_secs_.store(0, std::memory_order_relaxed);
+            fallback_.store(true, std::memory_order_release);
+            switched = true;
+        }
+        if (switched)
+        {
+            hb_cv_.notify_all();
+            if (on_keyframe_)
+                on_keyframe_();
+            const std::string why = reason != nullptr ? std::string(reason) : "UDP 链路中断";
+            if (allow_udp_recover_.load(std::memory_order_acquire))
+            {
+                log_line("⚠ " + why + "，已无损切回 TCP（冷却 " + std::to_string(next_cd_s)
+                         + "s 后自动探测 P2P 恢复）");
+            }
+            else
+            {
+                log_line("⚠ " + why + "，已无损切回 TCP（会话保持不中断）");
+            }
+        }
+    }
+
+    void Win32RudpTunnel::trigger_recover_udp(const sockaddr_in &new_peer,
+                                              std::int64_t rtt_ms) noexcept
+    {
+        bool switched = false;
+        {
+            std::lock_guard<std::mutex> lock(tcp_write_mu_);
+            if (!fallback_.load(std::memory_order_acquire) || tcp_sock_ == INVALID_SOCKET
+                || stop_.load(std::memory_order_acquire))
+            {
+                return;
+            }
+            peer_packed_.store(pack_sockaddr(new_peer), std::memory_order_release);
+            const std::uint8_t ctl[6] = {0xFF, 0xFF, 0xFF, 0xFF, 6, 0x00};
+            if (!write_tcp_all(ctl, sizeof(ctl)))
+                return;
+            const auto now = now_ms();
+            last_recv_ms_.store(now, std::memory_order_relaxed);
+            hb_fail_.store(0, std::memory_order_relaxed);
+            consec_drop_secs_.store(0, std::memory_order_relaxed);
+            probe_ok_streak_.store(0, std::memory_order_relaxed);
+            probe_sent_count_.store(0, std::memory_order_relaxed);
+            udp_entered_at_ms_.store(now, std::memory_order_release);
+            fallback_.store(false, std::memory_order_release);
+            switched = true;
+        }
+        if (switched)
+        {
+            hb_cv_.notify_all();
+            if (on_keyframe_)
+                on_keyframe_();
+            log_line("✓ UDP P2P 探测恢复健康（RTT " + std::to_string(rtt_ms)
+                     + "ms），已自动切回 UDP 直连");
+        }
+    }
+
+    void Win32RudpTunnel::send_recovery_probes() noexcept
+    {
+        if (udp_sock_ == INVALID_SOCKET || stop_.load(std::memory_order_acquire))
+            return;
+        const std::uint32_t seq = probe_seq_.fetch_add(1, std::memory_order_acq_rel) + 1;
+        probe_sent_ms_.store(now_ms(), std::memory_order_release);
+        std::array<std::uint8_t, 128> pkt{};
+        const std::size_t plen = codec_.seal_into(net::kTypePing, 0, seq, 0, 0, 0, 0, {}, pkt);
+        if (plen > 0)
+            (void)send_raw(std::span<const std::uint8_t>(pkt.data(), plen));
     }
 
     auto Win32RudpTunnel::write_tcp_all(const std::uint8_t *data, std::size_t len) -> bool
@@ -572,8 +685,30 @@ namespace tethrlink::win32
                         pkt->body.subspan(0, std::min<std::size_t>(pkt->body.size(), 64)),
                         pong_buf);
                     if (plen > 0)
-                        (void)send_raw(std::span<const std::uint8_t>(pong_buf.data(), plen));
+                        (void)send_raw_to(std::span<const std::uint8_t>(pong_buf.data(), plen),
+                                          src);
                     pings_.fetch_add(1, std::memory_order_relaxed);
+                    break;
+                }
+                case net::kTypePong: {
+                    if (fallback_.load(std::memory_order_acquire)
+                        && allow_udp_recover_.load(std::memory_order_acquire)
+                        && pkt->header.seq == probe_seq_.load(std::memory_order_acquire))
+                    {
+                        const auto rtt =
+                            batch_now_ms - probe_sent_ms_.load(std::memory_order_acquire);
+                        if (rtt >= 0 && rtt < kProbeMaxRttMs)
+                        {
+                            const int ok_n =
+                                probe_ok_streak_.fetch_add(1, std::memory_order_acq_rel) + 1;
+                            if (ok_n >= kProbeConfirmNeeded)
+                                trigger_recover_udp(src, rtt);
+                        }
+                        else
+                        {
+                            probe_ok_streak_.store(0, std::memory_order_relaxed);
+                        }
+                    }
                     break;
                 }
                 case net::kTypeNack: handle_nack(*pkt); break;
@@ -590,7 +725,7 @@ namespace tethrlink::win32
                             (static_cast<int>(pkt->body[2]) << 8) | static_cast<int>(pkt->body[3]);
                         const int nack_d =
                             (static_cast<int>(pkt->body[4]) << 8) | static_cast<int>(pkt->body[5]);
-                        last_rtt_p95_ms_.store(rtt_p95, std::memory_order_relaxed);
+                        report_client_stats(rtt_p95, drop_d);
                         if (on_link_stats_)
                             on_link_stats_(rtt_p95, drop_d, nack_d);
                     }
@@ -628,16 +763,58 @@ namespace tethrlink::win32
 
     void Win32RudpTunnel::heartbeat_loop()
     {
+        udp_entered_at_ms_.store(now_ms(), std::memory_order_release);
         std::unique_lock<std::mutex> lock(hb_mu_);
         while (!stop_.load(std::memory_order_acquire))
         {
+            if (fallback_.load(std::memory_order_acquire))
+            {
+                if (hb_cv_.wait_for(lock, std::chrono::seconds(1),
+                                    [this] { return stop_.load(std::memory_order_acquire); }))
+                {
+                    break;
+                }
+                if (!fallback_.load(std::memory_order_acquire)
+                    || !allow_udp_recover_.load(std::memory_order_acquire)
+                    || udp_sock_ == INVALID_SOCKET)
+                {
+                    continue;
+                }
+                const auto now = now_ms();
+                const auto fb_at = fallback_at_ms_.load(std::memory_order_acquire);
+                const auto cd = recover_cooldown_ms_.load(std::memory_order_relaxed);
+                if (now - fb_at >= cd)
+                {
+                    const int sent = probe_sent_count_.fetch_add(1, std::memory_order_relaxed);
+                    if (sent < kProbeWindowMax)
+                    {
+                        lock.unlock();
+                        send_recovery_probes();
+                        lock.lock();
+                    }
+                    else
+                    {
+                        const auto next_cd = std::min(cd * 2, kRecoverMaxCooldownMs);
+                        recover_cooldown_ms_.store(next_cd, std::memory_order_relaxed);
+                        fallback_at_ms_.store(now, std::memory_order_release);
+                        probe_sent_count_.store(0, std::memory_order_relaxed);
+                        probe_ok_streak_.store(0, std::memory_order_relaxed);
+                        lock.unlock();
+                        log_line("P2P 恢复探测未就绪，继续走 TCP（"
+                                 + std::to_string(next_cd / 1000) + "s 后重试）");
+                        lock.lock();
+                    }
+                }
+                continue;
+            }
+
             if (hb_cv_.wait_for(lock, std::chrono::seconds(2),
                                 [this] { return stop_.load(std::memory_order_acquire); }))
             {
                 break;
             }
             if (fallback_.load(std::memory_order_acquire))
-                break;
+                continue;
             const auto last = last_recv_ms_.load(std::memory_order_relaxed);
             if (last == 0)
                 continue;
@@ -652,10 +829,10 @@ namespace tethrlink::win32
                     if (tcp_sock_ != INVALID_SOCKET)
                     {
                         lock.unlock();
-                        trigger_fallback();
-                        if (fallback_.load(std::memory_order_acquire))
-                            return;
+                        trigger_fallback("UDP 心跳超时");
                         lock.lock();
+                        if (fallback_.load(std::memory_order_acquire))
+                            continue;
                     }
                     stop_.store(true, std::memory_order_release);
                     wake_all();

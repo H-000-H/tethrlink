@@ -8,6 +8,7 @@
 #endif
 #include <windows.h>
 #include <bcrypt.h>
+#include <sddl.h>
 // clang-format on
 
 #include <algorithm>
@@ -416,39 +417,246 @@ namespace tethrlink::crypto
         return pse::ok(std::move(keys));
     }
 
-    auto load_psk() -> Result<std::vector<std::uint8_t>>
+    namespace
     {
-        std::string raw;
-        if (const char *env = std::getenv("TETHRLINK_PSK"); env != nullptr && *env != '\0')
-            raw = env;
-
-        std::vector<std::filesystem::path> dirs;
-        if (const char *appdata = std::getenv("APPDATA"); appdata != nullptr && *appdata != '\0')
-            dirs.push_back(std::filesystem::path(appdata) / "tethrlink");
-        if (const char *profile = std::getenv("USERPROFILE");
-            profile != nullptr && *profile != '\0')
+        [[nodiscard]] auto is_system_profile_path(const std::filesystem::path &p) -> bool
         {
-            dirs.push_back(std::filesystem::path(profile) / ".config" / "tethrlink");
+            std::string s = p.string();
+            for (char &c : s)
+                if (c >= 'A' && c <= 'Z')
+                    c = static_cast<char>(c - 'A' + 'a');
+            return s.find("systemprofile") != std::string::npos
+                || s.find("localservice") != std::string::npos
+                || s.find("networkservice") != std::string::npos;
         }
 
-        for (const auto &d : dirs)
+        [[nodiscard]] auto win_programdata_dir() -> std::filesystem::path
         {
-            if (!raw.empty())
-                break;
+            if (const char *pd = std::getenv("ProgramData"); pd != nullptr && *pd != '\0')
+                return std::filesystem::path(pd) / "TethrLink";
+            return std::filesystem::path(L"C:\\ProgramData\\TethrLink");
+        }
+
+        [[nodiscard]] auto ensure_shared_dir(const std::filesystem::path &dir,
+                                             bool shared_acl) -> bool
+        {
+            std::error_code ec;
+            if (std::filesystem::exists(dir, ec))
+                return true;
+            if (!shared_acl)
+            {
+                std::filesystem::create_directories(dir, ec);
+                return !ec;
+            }
+            const auto parent = dir.parent_path();
+            if (!parent.empty())
+                std::filesystem::create_directories(parent, ec);
+            PSECURITY_DESCRIPTOR sd = nullptr;
+            if (ConvertStringSecurityDescriptorToSecurityDescriptorW(
+                    L"D:(A;OICI;GA;;;SY)(A;OICI;GA;;;BA)(A;OICI;GRGW;;;AU)", SDDL_REVISION_1, &sd,
+                    nullptr)
+                != FALSE)
+            {
+                SECURITY_ATTRIBUTES sa{};
+                sa.nLength = sizeof(sa);
+                sa.lpSecurityDescriptor = sd;
+                sa.bInheritHandle = FALSE;
+                const BOOL ok = CreateDirectoryW(dir.c_str(), &sa);
+                const DWORD err = ok ? 0u : GetLastError();
+                LocalFree(sd);
+                if (ok || err == ERROR_ALREADY_EXISTS)
+                    return true;
+            }
+            std::filesystem::create_directories(dir, ec);
+            return !ec;
+        }
+
+        [[nodiscard]] auto write_psk_atomic_win(const std::filesystem::path &path,
+                                                std::string_view psk, bool shared_acl) -> bool
+        {
+            if (path.empty() || psk.size() < proto::kMinPskLen)
+                return false;
+            try
+            {
+                if (!ensure_shared_dir(path.parent_path(), shared_acl))
+                    return false;
+                auto tmp = path;
+                tmp += L".tmp." + std::to_wstring(GetCurrentProcessId());
+                {
+                    std::ofstream f(tmp, std::ios::binary | std::ios::trunc);
+                    if (!f)
+                        return false;
+                    f.write(psk.data(), static_cast<std::streamsize>(psk.size()));
+                    f.put('\n');
+                    f.flush();
+                    if (!f.good())
+                    {
+                        std::error_code ec;
+                        std::filesystem::remove(tmp, ec);
+                        return false;
+                    }
+                }
+                if (MoveFileExW(tmp.c_str(), path.c_str(),
+                                MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)
+                    == FALSE)
+                {
+                    std::error_code ec;
+                    std::filesystem::remove(tmp, ec);
+                    return false;
+                }
+                return true;
+            }
+            catch (...)
+            {
+                return false;
+            }
+        }
+
+        [[nodiscard]] auto read_psk_from_dir(const std::filesystem::path &d) -> std::string
+        {
+            if (d.empty())
+                return {};
             if (auto content = read_small_file(d / "psk"))
             {
                 trim_ascii_ws(*content);
-                raw = std::move(*content);
+                if (content->size() >= proto::kMinPskLen)
+                    return *content;
             }
-            if (raw.empty())
+            if (auto content = read_small_file(d / "settings.json"))
             {
-                if (auto content = read_small_file(d / "settings.json"))
+                if (auto v = extract_json_string(*content, "psk"))
                 {
-                    if (auto v = extract_json_string(*content, "psk"))
-                        raw = std::move(*v);
+                    trim_ascii_ws(*v);
+                    if (v->size() >= proto::kMinPskLen)
+                        return *v;
                 }
             }
+            return {};
         }
+
+        [[nodiscard]] auto scan_user_profiles_psk() -> std::string
+        {
+            std::string best;
+            std::filesystem::file_time_type best_time{};
+            bool has_best = false;
+            try
+            {
+                const std::filesystem::path users_root = L"C:\\Users";
+                std::error_code ec;
+                if (!std::filesystem::exists(users_root, ec))
+                    return {};
+                for (const auto &entry : std::filesystem::directory_iterator(users_root, ec))
+                {
+                    if (ec || !entry.is_directory(ec))
+                        continue;
+                    std::string uname = entry.path().filename().string();
+                    for (char &c : uname)
+                        if (c >= 'A' && c <= 'Z')
+                            c = static_cast<char>(c - 'A' + 'a');
+                    if (uname == "public" || uname == "default" || uname == "default user"
+                        || uname == "all users")
+                    {
+                        continue;
+                    }
+                    const std::filesystem::path dirs[] = {
+                        entry.path() / L"AppData" / L"Roaming" / L"tethrlink",
+                        entry.path() / L".config" / L"tethrlink",
+                    };
+                    for (const auto &d : dirs)
+                    {
+                        std::string v = read_psk_from_dir(d);
+                        if (v.size() < proto::kMinPskLen)
+                            continue;
+                        std::error_code tec;
+                        auto psk_f = d / L"psk";
+                        auto mtime = std::filesystem::exists(psk_f, tec)
+                                         ? std::filesystem::last_write_time(psk_f, tec)
+                                         : std::filesystem::last_write_time(d / L"settings.json",
+                                                                            tec);
+                        if (!has_best || (!tec && mtime > best_time))
+                        {
+                            best = std::move(v);
+                            best_time = mtime;
+                            has_best = true;
+                        }
+                    }
+                }
+            }
+            catch (...)
+            {
+            }
+            return best;
+        }
+    }  // namespace
+
+    auto save_psk(std::string_view psk) -> bool
+    {
+        if (psk.size() < proto::kMinPskLen)
+            return false;
+        bool ok_shared = write_psk_atomic_win(win_programdata_dir() / L"psk", psk, true);
+        bool ok_user = false;
+        if (const char *appdata = std::getenv("APPDATA"); appdata != nullptr && *appdata != '\0')
+        {
+            const auto d = std::filesystem::path(appdata) / "tethrlink";
+            if (!is_system_profile_path(d))
+                ok_user = write_psk_atomic_win(d / L"psk", psk, false);
+        }
+        else if (const char *prof = std::getenv("USERPROFILE"); prof != nullptr && *prof != '\0')
+        {
+            const auto d = std::filesystem::path(prof) / ".config" / "tethrlink";
+            if (!is_system_profile_path(d))
+                ok_user = write_psk_atomic_win(d / L"psk", psk, false);
+        }
+        return ok_user || ok_shared;
+    }
+
+    auto load_psk() -> Result<std::vector<std::uint8_t>>
+    {
+        std::string raw;
+        bool from_env = false;
+        if (const char *env = std::getenv("TETHRLINK_PSK"); env != nullptr && *env != '\0')
+        {
+            raw = env;
+            from_env = true;
+        }
+
+        const auto shared_dir = win_programdata_dir();
+        std::filesystem::path user_appdata_dir;
+        std::filesystem::path sys_appdata_dir;
+        std::filesystem::path user_cfg_dir;
+
+        if (const char *appdata = std::getenv("APPDATA"); appdata != nullptr && *appdata != '\0')
+        {
+            auto d = std::filesystem::path(appdata) / "tethrlink";
+            if (is_system_profile_path(d))
+                sys_appdata_dir = std::move(d);
+            else
+                user_appdata_dir = std::move(d);
+        }
+        if (const char *profile = std::getenv("USERPROFILE");
+            profile != nullptr && *profile != '\0')
+        {
+            auto d = std::filesystem::path(profile) / ".config" / "tethrlink";
+            if (!is_system_profile_path(d))
+                user_cfg_dir = std::move(d);
+        }
+
+        // 优先级：
+        // 1) 当前交互用户 %APPDATA%\tethrlink
+        // 2) 全机共享 %ProgramData%\TethrLink（普通用户与 SYSTEM 服务统一读写，升级不丢）
+        // 3) 当前用户 %USERPROFILE%\.config\tethrlink
+        // 4) 扫描 C:\Users\*\AppData\Roaming\tethrlink（SYSTEM 服务冷启动或 UAC 提权换账号升级时自动找回旧 PSK）
+        // 5) 兜底 systemprofile（兼容此前已由 SYSTEM 服务生成的旧密钥）
+        if (raw.empty() && !user_appdata_dir.empty())
+            raw = read_psk_from_dir(user_appdata_dir);
+        if (raw.empty())
+            raw = read_psk_from_dir(shared_dir);
+        if (raw.empty() && !user_cfg_dir.empty())
+            raw = read_psk_from_dir(user_cfg_dir);
+        if (raw.empty())
+            raw = scan_user_profiles_psk();
+        if (raw.empty() && !sys_appdata_dir.empty())
+            raw = read_psk_from_dir(sys_appdata_dir);
 
         if (raw.empty())
         {
@@ -460,6 +668,17 @@ namespace tethrlink::crypto
         std::vector<std::uint8_t> bytes(raw.begin(), raw.end());
         if (bytes.size() < proto::kMinPskLen)
             return pse::err(missing("PSK 太短（至少 16 字节）"));
+
+        // 自动双写对齐到 %ProgramData%\TethrLink\psk 和用户目录，避免用户态与 SYSTEM 服务分裂丢密钥。
+        if (!from_env)
+        {
+            const auto cur_shared = read_psk_from_dir(shared_dir);
+            if (cur_shared.empty())
+                (void)write_psk_atomic_win(shared_dir / L"psk", raw, true);
+            if (!user_appdata_dir.empty() && read_psk_from_dir(user_appdata_dir).empty())
+                (void)write_psk_atomic_win(user_appdata_dir / L"psk", raw, false);
+        }
+
         return pse::ok(std::move(bytes));
     }
 

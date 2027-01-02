@@ -39,7 +39,10 @@ namespace tl::proto
         payload[0] = char(opt.caps);
         payload[1] = char((opt.fps >> 8) & 0xff);
         payload[2] = char(opt.fps & 0xff);
-        payload[3] = char(opt.mirror ? 0x01 : 0x00);
+        uint8_t flags = kFlagServerNotice;
+        if (opt.mirror)
+            flags |= kFlagMirror;
+        payload[3] = char(flags);
         payload[4] = char((opt.bitrateKbps >> 8) & 0xff);
         payload[5] = char(opt.bitrateKbps & 0xff);
         payload[6] = char((opt.width >> 8) & 0xff);

@@ -80,6 +80,9 @@ namespace tethrlink::core
                 {
                     std::lock_guard<std::mutex> lock(self.live_stream_mutex_);
                     self.live_stream_ = nullptr;
+                    self.live_bridge_ = nullptr;
+                    self.live_client_wants_input_ = false;
+                    self.live_client_wants_notice_ = false;
                 }
                 if (stats_stop != nullptr)
                     stats_stop->store(true, std::memory_order_relaxed);
@@ -179,30 +182,32 @@ namespace tethrlink::core
                 add("bitrate", std::to_string(kbps));
                 add(is_nv ? "gop-size" : "key-int-max",
                     std::to_string(is_nv ? nv_gop_frames : gop_frames));
-                add(is_nv ? "rc-mode" : "rate-control", "cbr");
                 if (is_nv)
                 {
-                    add("preset", "p1");
-                    add("tune", "ultra-low-latency");
+                    // 限顶 VBR + P4 low-latency + ≥1200 kbit VBV：
+                    // 静止桌面自动降码率不塞爆无线/跨网队列，动态/IDR 保留 1.3x 突发余量且
+                    // VBV 下限 >=150KB，彻底消除低码率下 CBR+小 VBV 把关键帧压到 QP50 花屏/马赛克。
+                    add("rc-mode", "vbr");
+                    add("max-bitrate", std::to_string(std::max(kbps + 500, kbps * 130 / 100)));
+                    add("preset", "p4");
+                    add("tune", "low-latency");
                     add("zerolatency", "true");
                     add("spatial-aq", "true");
-                    add("aq-strength", "15");
+                    add("aq-strength", "8");
                     add("rc-lookahead", "0");
                     add("nonref-p", "true");
-                    // VBV 取 8 帧预算（120fps 下约 67ms）：1~2 帧预算过紧，复杂帧和
-                    // 偶发 IDR 会被瞬间压 QP 导致「糊一下」；8 帧仍远小于旧的 0.5 秒
-                    // 缓冲（约 1/8），突发窗口小，不会打满 Wi-Fi/跨网链路。
                     add("vbv-buffer-size",
-                        std::to_string(std::max(1, kbps * 8 / std::max(1, fps))));
+                        std::to_string(std::max(1200, kbps * 12 / std::max(1, fps))));
                 }
                 else
                 {
+                    add("rate-control", "cbr");
                     // vah265enc 的 mbbrc 是 GstVaFeature 枚举而不是布尔值，
                     // 传 "true" 会让 gst_parse_launch 属性设置失败、编码器元素
                     // 缺失，会话直接 not-linked 黑屏；默认 auto 即可，不要传。
                     add("target-usage", "7");
                 }
-                spec->rate_control = std::string(enc::rc::kCbr);
+                spec->rate_control = std::string(is_nv ? enc::rc::kVbr : enc::rc::kCbr);
             }
             else
             {
@@ -224,15 +229,18 @@ namespace tethrlink::core
                 if (is_nv)
                 {
                     add("bitrate", std::to_string(kbps));
+                    add("max-bitrate", std::to_string(std::max(kbps + 500, kbps * 130 / 100)));
                     add("gop-size", std::to_string(is_nv ? nv_gop_frames : gop_frames));
-                    add("rc-mode", "cbr");
-                    add("preset", "p1");
-                    add("tune", "ultra-low-latency");
+                    add("rc-mode", "vbr");
+                    add("preset", "p4");
+                    add("tune", "low-latency");
                     add("zerolatency", "true");
                     add("spatial-aq", "true");
-                    add("aq-strength", "15");
+                    add("aq-strength", "8");
                     add("rc-lookahead", "0");
                     add("nonref-p", "true");
+                    add("vbv-buffer-size",
+                        std::to_string(std::max(1200, kbps * 12 / std::max(1, fps))));
                 }
                 else
                 {
@@ -301,11 +309,14 @@ namespace tethrlink::core
         // UDP 与 TCP 两条关键帧请求通道共用节流时间戳：高延迟中继（如 400ms+ DERP）
         // 下避免每 400ms 叠加一个大 IDR 把链路彻底堵死成 0 帧；局域网仍保持 400ms 快速恢复。
         auto last_kf_sent_ms = std::make_shared<std::atomic<std::int64_t>>(0);
-        auto trigger_keyframe = [this, last_kf_sent_ms](bool log_tcp) {
+        auto trigger_keyframe = [this, last_kf_sent_ms, is_wide](bool log_tcp) {
             const auto now = detail::now_ms();
             const int rtt_p95 = client_rtt_p95_ms_.load(std::memory_order_relaxed);
+            // 跨网/弱网下最小关键帧间隔 1000ms，防止丢包抖动触发每秒 2~3 次 IDR 风暴，
+            // 把低码率预算全部吞光导致画面反复糊成马赛克。局域网保持 400ms 快速恢复。
+            const std::int64_t min_cd = is_wide ? 1000 : 400;
             const std::int64_t cooldown =
-                std::clamp<std::int64_t>(static_cast<std::int64_t>(rtt_p95) * 3 / 2, 400, 2000);
+                std::clamp<std::int64_t>(static_cast<std::int64_t>(rtt_p95) * 3 / 2, min_cd, 2200);
             auto prev = last_kf_sent_ms->load(std::memory_order_relaxed);
             if (prev > 0 && now - prev < cooldown)
                 return;
@@ -414,21 +425,56 @@ namespace tethrlink::core
             control_exec.post([this, on] { (void)apply_privacy(on); });
         };
 
-        bspec.on_power = [this, &control_exec](int action) {
-            control_exec.post([this, action] {
-                const char *verb = action == 1 ? "reboot" : "poweroff";
-                log(std::string("收到客户端电源指令：") + verb);
+        bspec.on_power = [this, &control_exec, bridge_ptr = bridge_owner.get()](int action) {
+            control_exec.post([this, action, bridge_ptr] {
+                if (action == 5)
+                {
+                    log("收到客户端安全组合键指令：Ctrl+Alt+Del");
+                    if (bridge_ptr != nullptr)
+                        bridge_ptr->inject_sas();
+                    return;
+                }
+                const char *bin = nullptr;
+                const char *arg1 = nullptr;
+                const char *label = nullptr;
+                switch (action)
+                {
+                case 1:
+                    bin = "systemctl";
+                    arg1 = "reboot";
+                    label = "重启";
+                    break;
+                case 2:
+                    bin = "systemctl";
+                    arg1 = "poweroff";
+                    label = "关机";
+                    break;
+                case 3:
+                    bin = "loginctl";
+                    arg1 = "lock-session";
+                    label = "锁屏";
+                    break;
+                case 4:
+                    bin = "systemctl";
+                    arg1 = "suspend";
+                    label = "睡眠";
+                    break;
+                default: return;
+                }
+                log(std::string("收到客户端系统/电源指令：") + label + " (" + bin + " " + arg1
+                    + ")");
                 posix_spawn_file_actions_t acts;
                 posix_spawn_file_actions_init(&acts);
                 posix_spawn_file_actions_addopen(&acts, STDIN_FILENO, "/dev/null", O_RDONLY, 0);
                 posix_spawn_file_actions_addopen(&acts, STDOUT_FILENO, "/dev/null", O_WRONLY, 0);
                 posix_spawn_file_actions_addopen(&acts, STDERR_FILENO, "/dev/null", O_WRONLY, 0);
-                char *argv[] = {const_cast<char *>("systemctl"), const_cast<char *>(verb), nullptr};
+                char *argv[] = {const_cast<char *>(bin), const_cast<char *>(arg1), nullptr};
                 pid_t pid = -1;
-                const int rc = ::posix_spawnp(&pid, "systemctl", &acts, nullptr, argv, environ);
+                const int rc = ::posix_spawnp(&pid, bin, &acts, nullptr, argv, environ);
                 posix_spawn_file_actions_destroy(&acts);
                 if (rc != 0)
-                    log(std::string("电源指令执行失败（posix_spawn: ") + std::strerror(rc) + "）");
+                    log(std::string("系统/电源指令执行失败（posix_spawn: ") + std::strerror(rc)
+                        + "）");
             });
         };
 
@@ -466,7 +512,7 @@ namespace tethrlink::core
                                                                     int nack_delta) {
             client_rtt_p95_ms_.store(rtt_p95_ms, std::memory_order_relaxed);
             if (tunnel_ptr != nullptr)
-                tunnel_ptr->update_rtt_p95(rtt_p95_ms);
+                tunnel_ptr->report_client_stats(rtt_p95_ms, drop_delta);
             if (drop_delta > 0)
             {
                 client_drop_accum_.fetch_add(static_cast<std::uint64_t>(drop_delta),
@@ -506,7 +552,22 @@ namespace tethrlink::core
             + "×" + std::to_string(att.height) + " @ " + std::to_string(att.fps) + " fps，输入="
             + (att.input ? "可用" : (info.input_negotiated ? "配对失败" : "未请求")));
 
-        // 绑定带内 UDP 实时输入通道（kTypeInput = 9）：让触控/鼠标直接走 P2P UDP（绕过 VPN TCP 中继）
+        // 绑定带内 UDP 实时输入通道与 P2P 自动恢复（带冷却）
+        if (udp_tunnel != nullptr)
+        {
+            udp_tunnel->set_on_log([this](const std::string &m) { log(m); });
+            udp_tunnel->set_allow_udp_recover(info.client_wants_notice);
+            if (!info.client_public_endpoints.empty())
+            {
+                std::vector<net::Endpoint> cands;
+                for (const auto &[ip, port] : info.client_public_endpoints)
+                {
+                    if (auto addr = net::Ipv4::parse(ip); addr.has_value() && port > 0)
+                        cands.push_back(net::Endpoint{*addr, port});
+                }
+                udp_tunnel->set_probe_candidates(std::move(cands));
+            }
+        }
         if (att.input && udp_tunnel != nullptr)
         {
             auto *bridge_ptr = bridge_owner.get();
@@ -585,6 +646,13 @@ namespace tethrlink::core
             {
                 std::lock_guard<std::mutex> lock(live_stream_mutex_);
                 live_stream_ = procs.back().get();
+                live_bridge_ = bridge_owner.get();
+                live_client_wants_input_ = info.input_negotiated;
+                live_client_wants_notice_ = info.client_wants_notice;
+            }
+            if (info.client_wants_notice)
+            {
+                (void)procs.back()->set_input_allowed(att.input && bridge_owner->input_allowed());
             }
             {
                 bool want_privacy = false;
@@ -710,6 +778,9 @@ namespace tethrlink::core
         {
             std::lock_guard<std::mutex> lock(live_stream_mutex_);
             live_stream_ = nullptr;
+            live_bridge_ = nullptr;
+            live_client_wants_input_ = false;
+            live_client_wants_notice_ = false;
         }
         stats_stop.store(true, std::memory_order_relaxed);
         for (auto &p : procs)

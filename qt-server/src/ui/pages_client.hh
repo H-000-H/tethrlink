@@ -67,6 +67,9 @@ namespace tl
         void ensureViewer();
         void closeViewer();
         void bindView(StreamView *v);
+        bool canControl() const;
+        void syncControlUi();
+        void saveScreenshot();
 
         void startDiscovery();
         void startSubnetScan();
@@ -84,9 +87,14 @@ namespace tl
 
         QPointer<QWidget> viewer_;
         QPointer<StreamView> viewerView_;
+        QPointer<QLabel> viewerStatus_;
+        QPointer<QPushButton> viewerCtrlBtn_;
+        QPointer<QPushButton> viewerPrivacyBtn_;
+        QPointer<QPushButton> viewerAudioBtn_;
         QImage lastFrame_;
 
         Phase phase_ = Phase::Idle;
+        bool hostInputAllowed_ = true;
         QTimer *reconnectTimer_ = nullptr;
         int reconnectAttempt_ = 0;
         bool userStopped_ = false;

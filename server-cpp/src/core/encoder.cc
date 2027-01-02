@@ -63,31 +63,32 @@ namespace tethrlink::enc
             set(s, "bframes", "0");
             if (cfg.low_latency)
             {
-                set(s, "preset", "p1");
-                set(s, "tune", "ultra-low-latency");
+                set(s, "preset", "p4");
+                set(s, "tune", "low-latency");
                 set(s, "zerolatency", "true");
-                // 屏内容（SCC）导向：AQ 把文字/边缘的量化压细、平坦区放松。
-                // 与 H.265 路径同一套（server_core.cc 有实测数据：同画质省 ~10%）；
-                // 两条路各写各的，改参数时别只改一边。
+                // 屏内容（SCC）导向：AQ strength=8 兼顾文字边缘与低码率平坦区稳定性。
                 set(s, "spatial-aq", "true");
-                set(s, "aq-strength", "15");
+                set(s, "aq-strength", "8");
                 // 前瞻攒帧违背低延迟，显式关掉
                 set(s, "rc-lookahead", "0");
                 // 非参考 P 帧：丢一个片不影响后续帧解码（RUDP 丢包恢复更快）
                 set(s, "nonref-p", "true");
-                // VBV 取 1 帧预算（Sunshine NVENC 同款：bitrate/framerate），
-                // 而不是 0.5 秒。0.5s 缓冲下强制关键帧/场景切换可瞬间冲到 20~24Mbps，
-                // 在 Wi-Fi/跨网链路直接打爆队列并触发丢帧→再请求关键帧的恶性循环。
-                // VBV 取 8 帧预算（120fps 下约 67ms）：1~2 帧过紧，复杂帧和偶发
-                // IDR 会被瞬间压 QP 导致「糊一下」；仍远小于旧的 0.5 秒缓冲，突发很小。
+                // VBV 保底 1200 kbit（≥150KB）：避免弱网降码率时把 IDR 硬塞进 40KB 压出马赛克。
                 set(s, "vbv-buffer-size",
-                    std::to_string(std::max(1, cfg.bitrate_kbps * 8 / std::max(1, cfg.fps))));
+                    std::to_string(std::max(1200, cfg.bitrate_kbps * 12 / std::max(1, cfg.fps))));
             }
-            set(s, "rc-mode", rc_nick("nvh264enc", cfg.rate_control));
+            const bool use_vbr = (cfg.rate_control != rc::kCqp);
+            set(s, "rc-mode", use_vbr ? "vbr" : rc_nick("nvh264enc", cfg.rate_control));
             if (cfg.rate_control == rc::kCqp)
+            {
                 apply_cqp(s);
+            }
             else
+            {
                 set(s, "bitrate", std::to_string(cfg.bitrate_kbps));
+                set(s, "max-bitrate",
+                    std::to_string(std::max(cfg.bitrate_kbps + 500, cfg.bitrate_kbps * 130 / 100)));
+            }
             return s.props;
         }
 

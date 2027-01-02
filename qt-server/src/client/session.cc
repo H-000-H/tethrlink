@@ -358,6 +358,8 @@ namespace tl
 
             streamSize_ = QSize(reply->width, reply->height);
             codec_ = reply->codec;
+            inputAllowed_ = reply->inputNegotiated;
+            emit inputAllowedChanged(inputAllowed_);
 
             const auto keys = crypto::derive(opt_.psk, clientNonce_, reply->serverNonce);
             keys_ = keys;
@@ -446,11 +448,24 @@ namespace tl
                         emit privacyChanged(on);
                         continue;
                     }
-                    if (subtype == proto::kControlSubtypeNotice)
+                    if (subtype == proto::kControlSubtypeNotice
+                        || subtype == proto::kControlSubtypeSwitchUdp)
                     {
                         if (rx_.size() < 6)
                             return;
                         rx_.remove(0, 6);
+                        continue;
+                    }
+                    if (subtype == proto::kControlSubtypeInput)
+                    {
+                        if (rx_.size() < 6)
+                            return;
+                        const bool allowed = quint8(rx_.at(5)) != 0;
+                        rx_.remove(0, 6);
+                        inputAllowed_ = allowed;
+                        emit inputAllowedChanged(allowed);
+                        emit logLine(allowed ? QStringLiteral("[客户端] 服务端已允许远程输入控制") :
+                                               QStringLiteral("[客户端] 服务端已禁止远程输入控制（仅观看）"));
                         continue;
                     }
                     if (subtype == proto::kControlSubtypeFallback)
@@ -458,9 +473,11 @@ namespace tl
                         if (rx_.size() < 6)
                             return;
                         rx_.remove(0, 6);
-                        udp_->stop();
+                        if (udp_)
+                            udp_->setStandby(true);
                         udpOpen_ = false;
-                        emit logLine(QStringLiteral("[客户端] 服务端通知 UDP 中断，无损切回 TCP"));
+                        emit logLine(QStringLiteral(
+                            "[客户端] 服务端通知 UDP 退化，无损切回 TCP（待机等待 P2P 冷却恢复）"));
                         break;
                     }
                     setState(State::Idle, (subtype == proto::kPauseSubtypeStopped) ?
@@ -506,6 +523,32 @@ namespace tl
                     if (rx_.size() < 6)
                         break;
                     rx_.remove(0, 6);
+                    continue;
+                }
+                if (subtype == proto::kControlSubtypeSwitchUdp)
+                {
+                    if (rx_.size() < 6)
+                        break;
+                    rx_.remove(0, 6);
+                    if (udp_)
+                    {
+                        udp_->setStandby(false);
+                        udpOpen_ = true;
+                        emit logLine(QStringLiteral("[客户端] UDP P2P 探测恢复，已无损切回 UDP 直连"));
+                        break;
+                    }
+                    continue;
+                }
+                if (subtype == proto::kControlSubtypeInput)
+                {
+                    if (rx_.size() < 6)
+                        break;
+                    const bool allowed = quint8(rx_.at(5)) != 0;
+                    rx_.remove(0, 6);
+                    inputAllowed_ = allowed;
+                    emit inputAllowedChanged(allowed);
+                    emit logLine(allowed ? QStringLiteral("[客户端] 服务端已允许远程输入控制") :
+                                           QStringLiteral("[客户端] 服务端已禁止远程输入控制（仅观看）"));
                     continue;
                 }
                 setState(State::Idle, (subtype == proto::kPauseSubtypeStopped) ?
@@ -630,6 +673,8 @@ namespace tl
 
     void Session::pointerMove(float nx, float ny)
     {
+        if (!inputAllowed_)
+            return;
         QByteArray p(8, '\0');
         qToBigEndian<float>(nx, p.data());
         qToBigEndian<float>(ny, p.data() + 4);
@@ -638,6 +683,8 @@ namespace tl
 
     void Session::pointerButton(int index, bool pressed)
     {
+        if (!inputAllowed_)
+            return;
         QByteArray p(2, '\0');
         p[0] = char(index);
         p[1] = char(pressed ? 1 : 0);
@@ -646,6 +693,8 @@ namespace tl
 
     void Session::pointerAxis(float dx, float dy)
     {
+        if (!inputAllowed_)
+            return;
         QByteArray p(8, '\0');
         qToBigEndian<float>(dx, p.data());
         qToBigEndian<float>(dy, p.data() + 4);
@@ -654,6 +703,8 @@ namespace tl
 
     void Session::keyPress(uint32_t codepoint)
     {
+        if (!inputAllowed_)
+            return;
         QByteArray p(8, '\0');
         qToBigEndian<quint32>(codepoint, p.data());
         sendInput(proto::Keyboard, p);
@@ -661,6 +712,8 @@ namespace tl
 
     void Session::keyHid(uint8_t usage, bool pressed)
     {
+        if (!inputAllowed_)
+            return;
         QByteArray p(8, '\0');
         p[0] = char(usage);
         p[1] = char(pressed ? 1 : 0);
@@ -670,20 +723,13 @@ namespace tl
 
     void Session::tapKeys(const QList<uint8_t> &usages)
     {
-        if (usages.isEmpty())
+        if (!inputAllowed_ || usages.isEmpty())
             return;
-        int delayMs = 0;
+        // TCP 控制流严格保序，按顺序写入按下与抬起帧即可，无需定时器延迟。
         for (uint8_t u : usages)
-        {
-            QTimer::singleShot(delayMs, this, [this, u] { keyHid(u, true); });
-            delayMs += 15;
-        }
+            keyHid(u, true);
         for (int i = usages.size() - 1; i >= 0; --i)
-        {
-            const uint8_t u = usages.at(i);
-            QTimer::singleShot(delayMs, this, [this, u] { keyHid(u, false); });
-            delayMs += 15;
-        }
+            keyHid(usages.at(i), false);
     }
 
     void Session::setAudioRoute(int mode)
@@ -693,6 +739,8 @@ namespace tl
 
     void Session::setPrivacy(bool on)
     {
+        if (!inputAllowed_)
+            return;
         sendInput(proto::Privacy, QByteArray(1, char(on ? 1 : 0)));
     }
 
@@ -703,6 +751,8 @@ namespace tl
 
     void Session::requestPower(int action)
     {
+        if (!inputAllowed_)
+            return;
         sendInput(proto::Power, QByteArray(1, char(action)));
     }
 }  // namespace tl

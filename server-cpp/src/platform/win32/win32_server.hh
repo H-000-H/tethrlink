@@ -90,11 +90,15 @@ namespace tethrlink::win32
         /** 会话结束：无条件恢复背光并清掉隐私意图，防止把人锁在黑屏外。 */
         void end_privacy_session();
 
-        // 隐私模式内部状态。control_notifier_ 指向当前会话的 WinFrameSender，
+        // 隐私模式与实时控制权限内部状态。control_notifier_ 指向当前会话的 WinFrameSender，
         // 由 handle_client 在 sender 存活期间注册、销毁前清空。
         Win32Backlight backlight_;
         std::mutex privacy_mu_;
         std::function<void(std::uint8_t, std::uint8_t)> control_notifier_;
+        std::function<void()> live_input_release_;
+        std::atomic<bool> live_input_allowed_{false};
+        std::atomic<bool> live_client_wants_input_{false};
+        std::atomic<bool> live_client_wants_notice_{false};
 
         mutable std::mutex cfg_mu_;
         MirrorServerConfig cfg_;

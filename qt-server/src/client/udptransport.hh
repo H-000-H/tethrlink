@@ -46,6 +46,7 @@ namespace tl
 
         void start();
         void stop();
+        void setStandby(bool on);
 
         bool isOpen() const { return open_; }
         quint64 deliveredFrames() const { return rx_.deliveredFrames(); }
@@ -65,6 +66,7 @@ namespace tl
         QUdpSocket sock_;
         bool bound_ = false;
         bool open_ = false;
+        bool standby_ = false;
         bool hasKeys_ = false;
         p2p::Endpoint peer_;
         p2p::Endpoint external_;

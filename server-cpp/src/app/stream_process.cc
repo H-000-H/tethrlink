@@ -153,6 +153,16 @@ namespace tethrlink::stream
 #endif
     }
 
+    auto StreamProcess::set_input_allowed(bool on) -> bool
+    {
+#ifndef _WIN32
+        return pipeline_ != nullptr && pipeline_->set_input_allowed(on);
+#else
+        (void)on;
+        return false;
+#endif
+    }
+
     auto StreamProcess::next_event(StreamEvent &out) -> bool
     {
 #ifndef _WIN32

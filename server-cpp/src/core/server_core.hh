@@ -38,6 +38,11 @@ namespace tethrlink::stream
     class StreamProcess;
 }
 
+namespace tethrlink::bridge
+{
+    class DesktopBridge;
+}
+
 namespace tethrlink::core
 {
 
@@ -375,6 +380,9 @@ namespace tethrlink::core
      */
         std::mutex live_stream_mutex_;
         ::tethrlink::stream::StreamProcess *live_stream_ = nullptr;
+        ::tethrlink::bridge::DesktopBridge *live_bridge_ = nullptr;
+        bool live_client_wants_input_ = false;
+        bool live_client_wants_notice_ = false;
 
         mutable std::mutex info_mutex_;
         std::optional<SessionInfo> last_session_;

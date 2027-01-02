@@ -27,7 +27,7 @@ internal data class TouchWireEvent(
 )
 
 internal fun MainActivityV2.sendKeyboardCp(cp: Int) {
-    if (!inputSupported) return
+    if (!canSendRemoteInput()) return
     enqueueDiscreteInputFrames(listOf(InputCodec.keyboard(cp)))
 }
 
@@ -39,7 +39,7 @@ internal fun MainActivityV2.sendKeyboardCp(cp: Int) {
      * 界面那边的开关靠 0.4 秒的状态快照自动跟上，所以这里不需要等回包。
      */
 internal fun MainActivityV2.sendPrivacy(enabled: Boolean) {
-    if (!inputSupported) return
+    if (!canSendRemoteInput()) return
     enqueueDiscreteInputFrames(listOf(InputCodec.privacy(enabled)))
 }
 
@@ -65,7 +65,7 @@ internal fun MainActivityV2.sendKeyCh(ch: Char, ctrl: Boolean = false, alt: Bool
     val usage = packed and 0xFF
     val needShift = (packed and 0x100) != 0
     val m = mods or (if (needShift) InputCodec.Mods.SHIFT else 0)
-    if (!inputSupported) return
+    if (!canSendRemoteInput()) return
     // 按下/抬起两帧必须相邻且顺序固定：以前每个键 ioScope.launch 去抢锁，
     // Dispatchers.IO 不保证调度顺序，快速组合键会出现抬起先于按下/字母先于修饰键。
     enqueueDiscreteInputFrames(
@@ -297,7 +297,7 @@ internal fun MainActivityV2.sendKeyHid(
     alt: Boolean = false,
     meta: Boolean = false,
 ) {
-    if (!inputSupported) return
+    if (!canSendRemoteInput()) return
     val m = (if (ctrl) InputCodec.Mods.CTRL else 0) or (if (shift) InputCodec.Mods.SHIFT else 0) or
             (if (alt) InputCodec.Mods.ALT else 0) or (if (meta) InputCodec.Mods.META else 0)
     enqueueDiscreteInputFrames(
@@ -308,7 +308,7 @@ internal fun MainActivityV2.sendKeyHid(
     )
 }
 internal fun MainActivityV2.dispatchPointerActions(actions: List<PointerAction>, keepalive: Boolean = false) {
-        if (actions.isEmpty() || !inputSupported) return
+        if (actions.isEmpty() || !canSendRemoteInput()) return
         if (inputOutputStream == null) return
         if (!keepalive) {
             lastPointerInputAt = android.os.SystemClock.uptimeMillis()
@@ -687,7 +687,7 @@ internal fun MainActivityV2.toggleIme() {
  * （RustDesk Wayland 方案），并自带 1~2 秒防回环过滤，不会把这段文本再推回平板。
  */
 internal fun MainActivityV2.sendImeText(text: String) {
-    if (!inputSupported || !imeActive || text.isEmpty()) return
+    if (!canSendRemoteInput() || !imeActive || text.isEmpty()) return
     val frames = InputCodec.textInputFrames(text)
     if (frames.isEmpty()) return
     android.util.Log.i("TethrLink", "ime commitText -> '$text' (${text.length} chars, ${frames.size} frames)")
@@ -716,7 +716,7 @@ internal fun MainActivityV2.enqueueDiscreteInputFrames(frames: List<ByteArray>):
  * 纯 MOVE 在一个显示刷新周期内按 slot 合并最新坐标，防止高频触屏塞满发送泵。
  */
 internal fun MainActivityV2.dispatchTouchBatch(events: List<TouchWireEvent>) {
-    if (events.isEmpty() || !inputSupported) return
+    if (events.isEmpty() || !canSendRemoteInput()) return
     if (inputOutputStream == null) return
     val nowNs = System.nanoTime()
     // 原生触控不能刷新 lastPointerInputAt，否则会触发 pointerKeepalive
@@ -803,7 +803,7 @@ internal fun MainActivityV2.dispatchTouchBatch(events: List<TouchWireEvent>) {
 
 /** 相对移动（跨屏鼠标锁定模式）：不做坐标合并、不随队列裁剪丢弃，逐段位移叠加到远端光标。 */
 internal fun MainActivityV2.dispatchRelativeMotion(dx: Float, dy: Float) {
-    if ((kotlin.math.abs(dx) < 1e-3f && kotlin.math.abs(dy) < 1e-3f) || !inputSupported) return
+    if ((kotlin.math.abs(dx) < 1e-3f && kotlin.math.abs(dy) < 1e-3f) || !canSendRemoteInput()) return
     if (inputOutputStream == null) return
     lastInputSentAtMs = android.os.SystemClock.elapsedRealtime()
     val out: java.io.OutputStream
@@ -851,7 +851,7 @@ private fun isCoalesceableMotionFrame(frame: ByteArray): Boolean {
 
 /** 批量 HID 按键点击（退格/Delete/Enter），进统一泵队列排队并在锁内顺序 seal。 */
 internal fun MainActivityV2.sendImeKeyTaps(usage: Int, count: Int) {
-    if (!inputSupported || !imeActive || count <= 0) return
+    if (!canSendRemoteInput() || !imeActive || count <= 0) return
     val taps = count.coerceAtMost(64)
     val frames = ArrayList<ByteArray>(taps * 2)
     for (i in 0 until taps) {
@@ -871,7 +871,7 @@ internal fun MainActivityV2.sendImeKeyTaps(usage: Int, count: Int) {
  * 显式发送后，Ctrl↓ → C↓ → C↑ → Ctrl↑ 始终完整且保序，组合键在外部键盘上稳定生效。
  */
 internal fun MainActivityV2.enqueuePhysicalHidKey(ev: android.view.KeyEvent): Boolean {
-    if (!inputSupported || inputOutputStream == null) return false
+    if (!canSendRemoteInput() || inputOutputStream == null) return false
     if (ev.action != android.view.KeyEvent.ACTION_DOWN &&
         ev.action != android.view.KeyEvent.ACTION_UP) {
         return false

@@ -51,6 +51,7 @@ namespace tethrlink::stream
         constexpr std::size_t kIvSize = 12;
         constexpr std::size_t kTagSize = 16;
         constexpr std::uint8_t kControlSubtypePrivacy = 2;
+        constexpr std::uint8_t kControlSubtypeInput = 5;
         constexpr int kSendTimeoutMs = 20000;
         constexpr gint64 kIdleThresholdUs = 2000 * 1000;
         constexpr gint64 kBucketUs = 100 * 1000;
@@ -2502,22 +2503,26 @@ namespace tethrlink::stream
             return false;
 
         GParamSpec *ps = g_object_class_find_property(G_OBJECT_GET_CLASS(enc), "target-bitrate");
+        const guint max_kbps = static_cast<guint>(std::max(kbps + 500, kbps * 130 / 100));
         if (ps != nullptr && impl_->av1)
         {
             g_object_set(G_OBJECT(enc), "target-bitrate", static_cast<guint>(kbps), "max-bitrate",
-                         static_cast<guint>(kbps), nullptr);
+                         max_kbps, nullptr);
         }
         else
         {
             g_object_set(G_OBJECT(enc), "bitrate", static_cast<guint>(kbps), nullptr);
+            if (g_object_class_find_property(G_OBJECT_GET_CLASS(enc), "max-bitrate") != nullptr)
+                g_object_set(G_OBJECT(enc), "max-bitrate", max_kbps, nullptr);
         }
-        // 动态调码率时同步缩/放 VBV（8 帧预算），避免初始按高码率算出的 VBV
-        // 在降码率后变成过大的突发窗口，或升码率后 VBV 过紧再次出现画面糊一下。
+        // 动态调码率时同步缩/放 VBV，且保底 1200 kbit（≥150KB）：
+        // 避免低码率（2500 kbps）时把 VBV 压成 40KB，导致每次 IDR 都被量化到 QP50 花屏。
         if (GParamSpec *vbv = g_object_class_find_property(G_OBJECT_GET_CLASS(enc), "vbv-buffer-size");
             vbv != nullptr && impl_->opt.fps > 0)
         {
-            const guint frames = std::max(1, kbps * 8 / std::max(1, impl_->opt.fps));
-            g_object_set(G_OBJECT(enc), "vbv-buffer-size", frames, nullptr);
+            const guint vbv_kbits =
+                static_cast<guint>(std::max(1200, kbps * 12 / std::max(1, impl_->opt.fps)));
+            g_object_set(G_OBJECT(enc), "vbv-buffer-size", vbv_kbits, nullptr);
         }
         gst_object_unref(enc);
         return true;
@@ -2555,6 +2560,13 @@ namespace tethrlink::stream
         if (!impl_ || !alive())
             return false;
         return impl_->sender.write_control(kControlSubtypePrivacy, on ? 1 : 0);
+    }
+
+    auto GstStreamPipeline::set_input_allowed(bool on) -> bool
+    {
+        if (!impl_ || !alive())
+            return false;
+        return impl_->sender.write_control(kControlSubtypeInput, on ? 1 : 0);
     }
 
     auto GstStreamPipeline::next_event(StreamEvent &out) -> bool

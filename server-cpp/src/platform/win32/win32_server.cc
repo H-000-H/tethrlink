@@ -14,6 +14,7 @@
 #include <bcrypt.h>
 #include <powerbase.h>
 #include <timeapi.h>
+#include <wtsapi32.h>
 // clang-format on
 
 #include <algorithm>
@@ -602,16 +603,148 @@ namespace tethrlink::win32
         log_fn_ = std::move(fn);
     }
 
+    namespace
+    {
+        void run_hidden_cmd(std::wstring cmdline)
+        {
+            STARTUPINFOW si{};
+            si.cb = sizeof(si);
+            si.dwFlags = STARTF_USESHOWWINDOW;
+            si.wShowWindow = SW_HIDE;
+            PROCESS_INFORMATION pi{};
+            if (CreateProcessW(nullptr, cmdline.data(), nullptr, nullptr, FALSE,
+                               CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP, nullptr, nullptr, &si,
+                               &pi))
+            {
+                CloseHandle(pi.hThread);
+                CloseHandle(pi.hProcess);
+            }
+        }
+
+        void exec_win32_power_action(input::PowerAction act, Win32InputInjector &injector,
+                                     const std::function<void(const std::string &)> &log_fn)
+        {
+            switch (act)
+            {
+            case input::PowerAction::Reboot:
+                log_fn("收到客户端系统指令：重启主机");
+                run_hidden_cmd(L"shutdown.exe /r /t 0 /f");
+                break;
+            case input::PowerAction::Shutdown:
+                log_fn("收到客户端系统指令：关闭主机");
+                run_hidden_cmd(L"shutdown.exe /s /t 0 /f");
+                break;
+            case input::PowerAction::Lock: {
+                log_fn("收到客户端系统指令：锁定屏幕");
+                bool locked = false;
+                const DWORD sid = WTSGetActiveConsoleSessionId();
+                HANDLE tok = nullptr;
+                if (sid != 0xFFFFFFFFu && WTSQueryUserToken(sid, &tok))
+                {
+                    STARTUPINFOW si{};
+                    si.cb = sizeof(si);
+                    si.dwFlags = STARTF_USESHOWWINDOW;
+                    si.wShowWindow = SW_HIDE;
+                    si.lpDesktop = const_cast<wchar_t *>(L"WinSta0\\Default");
+                    std::wstring cmd = L"rundll32.exe user32.dll,LockWorkStation";
+                    PROCESS_INFORMATION pi{};
+                    if (CreateProcessAsUserW(tok, nullptr, cmd.data(), nullptr, nullptr, FALSE,
+                                             CREATE_NO_WINDOW, nullptr, nullptr, &si, &pi))
+                    {
+                        CloseHandle(pi.hThread);
+                        CloseHandle(pi.hProcess);
+                        locked = true;
+                    }
+                    CloseHandle(tok);
+                }
+                if (!locked)
+                    (void)LockWorkStation();
+                break;
+            }
+            case input::PowerAction::Sleep: {
+                log_fn("收到客户端系统指令：系统睡眠");
+                HMODULE mod = LoadLibraryW(L"powrprof.dll");
+                if (mod != nullptr)
+                {
+                    using SetSuspendFn = BOOLEAN(WINAPI *)(BOOLEAN, BOOLEAN, BOOLEAN);
+                    auto fn = reinterpret_cast<SetSuspendFn>(
+                        GetProcAddress(mod, "SetSuspendState"));
+                    if (fn != nullptr)
+                        (void)fn(FALSE, FALSE, FALSE);
+                    FreeLibrary(mod);
+                }
+                break;
+            }
+            case input::PowerAction::SendSas: {
+                log_fn("收到客户端系统指令：发送 Ctrl+Alt+Del (SAS)");
+                bool sent = false;
+                HMODULE mod = LoadLibraryW(L"sas.dll");
+                if (mod != nullptr)
+                {
+                    using SendSasFn = VOID(WINAPI *)(BOOL);
+                    auto fn = reinterpret_cast<SendSasFn>(GetProcAddress(mod, "SendSAS"));
+                    if (fn != nullptr)
+                    {
+                        fn(FALSE);
+                        sent = true;
+                    }
+                    FreeLibrary(mod);
+                }
+                if (!sent)
+                {
+                    (void)injector.key_hid(0x4C, true, 0x05);
+                    (void)injector.key_hid(0x4C, false, 0x05);
+                }
+                break;
+            }
+            }
+        }
+    }  // namespace
+
     void MirrorServer::update_config(const MirrorServerConfig &cfg)
     {
         bool privacy_changed = false;
         bool privacy_now = false;
+        bool touch_changed = false;
+        bool touch_now = true;
         bool connected = false;
         {
             std::lock_guard<std::mutex> lock(cfg_mu_);
             privacy_changed = cfg_.privacy_mode != cfg.privacy_mode;
             privacy_now = cfg.privacy_mode;
+            touch_changed = cfg_.touch_enabled != cfg.touch_enabled;
+            touch_now = cfg.touch_enabled;
             cfg_ = cfg;
+        }
+        if (touch_changed)
+        {
+            const bool eff =
+                touch_now && live_client_wants_input_.load(std::memory_order_acquire);
+            live_input_allowed_.store(eff, std::memory_order_release);
+            bool is_conn = false;
+            {
+                std::lock_guard<std::mutex> lock(state_mu_);
+                is_conn = state_.connected;
+                if (is_conn)
+                    state_.input_active = eff;
+            }
+            if (is_conn)
+            {
+                std::function<void(std::uint8_t, std::uint8_t)> notifier;
+                std::function<void()> releaser;
+                {
+                    std::lock_guard<std::mutex> lock(privacy_mu_);
+                    notifier = control_notifier_;
+                    if (!eff)
+                        releaser = live_input_release_;
+                }
+                if (releaser)
+                    releaser();
+                if (notifier && live_client_wants_notice_.load(std::memory_order_acquire))
+                    notifier(proto::kControlSubtypeInput, eff ? 1U : 0U);
+                emit_log(eff ? "输入控制权限已实时恢复：允许客户端控制指针、触控与键盘" :
+                               "输入控制权限已实时关闭：已禁止客户端一切输入与系统控制（仅观看）");
+            }
         }
         if (privacy_changed)
         {
@@ -1164,9 +1297,10 @@ namespace tethrlink::win32
         crypto::SessionKeys keys = *derived;
 
         const auto req_caps = ext::parse_capabilities(ext_hdr, ext_payload);
-        const bool want_input =
-            cfg.touch_enabled && req_caps.has_value() && req_caps->wants_pointer_input();
+        const bool client_wants_input = req_caps.has_value() && req_caps->wants_pointer_input();
+        const bool want_input = cfg.touch_enabled && client_wants_input;
         const auto flags = ext::parse_requested_flags(ext_hdr, ext_payload);
+        const bool client_wants_notice = (flags & proto::kFlagServerNotice) != 0;
         const bool want_mirror = (flags & 0x01) != 0;
         const bool client_adapt = (flags & 0x02) != 0;
         const bool client_tcp_only = (flags & 0x04) != 0;
@@ -1504,6 +1638,22 @@ namespace tethrlink::win32
         std::atomic<int> client_rtt_p95{0};
         std::atomic<std::uint64_t> client_drop_accum{0};
         std::atomic<std::uint64_t> client_stats_seq{0};
+        std::atomic<std::int64_t> last_kf_req_ms{0};
+        auto request_kf_throttled = [&encoder, &keyframe_gate, &client_rtt_p95, &last_kf_req_ms,
+                                     is_wide]() noexcept {
+            const auto now = now_ms();
+            const int rtt = client_rtt_p95.load(std::memory_order_relaxed);
+            const std::int64_t min_cd = is_wide ? 1000 : 400;
+            const std::int64_t cd =
+                std::clamp<std::int64_t>(static_cast<std::int64_t>(rtt) * 3 / 2, min_cd, 2200);
+            auto prev = last_kf_req_ms.load(std::memory_order_relaxed);
+            if (prev > 0 && now - prev < cd)
+                return;
+            if (!last_kf_req_ms.compare_exchange_strong(prev, now, std::memory_order_relaxed))
+                return;
+            keyframe_gate.store(true, std::memory_order_relaxed);
+            encoder.request_keyframe();
+        };
 
         if (udp_sock != INVALID_SOCKET)
         {
@@ -1514,10 +1664,7 @@ namespace tethrlink::win32
             {
                 udp_tunnel = std::make_unique<Win32RudpTunnel>(
                     udp_sock, udp_peer, keys, conn, client_fec,
-                    [&encoder, &keyframe_gate] {
-                        keyframe_gate.store(true, std::memory_order_relaxed);
-                        encoder.request_keyframe();
-                    },
+                    [request_kf_throttled] { request_kf_throttled(); },
                     [&](int rtt, int drop_d, int /*nack_d*/) {
                         client_rtt_p95.store(rtt, std::memory_order_relaxed);
                         if (drop_d > 0)
@@ -1527,6 +1674,7 @@ namespace tethrlink::win32
                     },
                     fast_mac);
                 udp_tunnel->set_on_log([this](const std::string &msg) { emit_log(msg); });
+                udp_tunnel->set_allow_udp_recover(client_wants_notice);
                 udp_tunnel->start();
                 udp_sock = INVALID_SOCKET;  // 所有权已交予 Win32RudpTunnel
                 emit_log(std::format("  传输通道   : UDP RUDP 直推（FEC={}，校验={}，加密={}）",
@@ -1593,20 +1741,54 @@ namespace tethrlink::win32
 
         // ── 7. 加密输入通道线程（鼠标 + 原生多点触控 + 键盘 + UTF-16 文本）──
         Win32InputInjector input_injector(capture.monitor());
+        live_client_wants_input_.store(client_wants_input, std::memory_order_release);
+        live_client_wants_notice_.store(client_wants_notice, std::memory_order_release);
+        {
+            std::lock_guard<std::mutex> lock(cfg_mu_);
+            live_input_allowed_.store(cfg_.touch_enabled && client_wants_input,
+                                      std::memory_order_release);
+        }
+        {
+            std::lock_guard<std::mutex> lock(privacy_mu_);
+            live_input_release_ = [&input_injector]() { input_injector.release_all(); };
+        }
+        struct InputLiveGuard
+        {
+            MirrorServer *self;
+            ~InputLiveGuard()
+            {
+                self->live_input_allowed_.store(false, std::memory_order_release);
+                self->live_client_wants_input_.store(false, std::memory_order_release);
+                self->live_client_wants_notice_.store(false, std::memory_order_release);
+                std::lock_guard<std::mutex> lock(self->privacy_mu_);
+                self->live_input_release_ = nullptr;
+            }
+        } input_live_guard{this};
+        if (client_wants_notice)
+        {
+            (void)sender->write_control(
+                proto::kControlSubtypeInput,
+                live_input_allowed_.load(std::memory_order_acquire) ? 1U : 0U);
+        }
+
         emit_log(std::format("  输入注入   : 鼠标/键盘={}，原生多点触控={}{}",
                              want_input ? "开" : "关",
-                             (want_input && input_injector.touch_ready()) ? "可用" : "不可用",
-                             (want_input && !input_injector.touch_ready()) ?
+                             (client_wants_input && input_injector.touch_ready()) ? "可用" :
+                                                                                    "不可用",
+                             (client_wants_input && !input_injector.touch_ready()) ?
                                  std::format("（err={}，触控回退鼠标模拟）",
                                              Win32InputInjector::native_touch_init_error()) :
                                  ""));
 
         // 将带内 UDP 实时输入（kTypeInput = 9）接入 Win32InputInjector（内置互斥锁线程安全），
-        // 避免触控/鼠标绕行 VPN TCP 中继产生卡顿。
-        if (want_input && udp_tunnel != nullptr)
+        // 避免触控/鼠标绕行 VPN TCP 中继产生卡顿；每批均动态校验 live_input_allowed_。
+        if (client_wants_input && udp_tunnel != nullptr)
         {
-            udp_tunnel->set_on_input([&input_injector](std::span<const std::uint8_t> raw_frames,
-                                                       std::uint16_t state_extra) {
+            udp_tunnel->set_on_input([this, &input_injector](
+                                         std::span<const std::uint8_t> raw_frames,
+                                         std::uint16_t state_extra) {
+                if (!live_input_allowed_.load(std::memory_order_acquire))
+                    return;
                 std::size_t off = 0;
                 bool touch_open = false;
                 while (off + 2 <= raw_frames.size())
@@ -1812,26 +1994,27 @@ namespace tethrlink::win32
                         touch_open = false;
                     }
 
+                    const bool can_control = live_input_allowed_.load(std::memory_order_acquire);
                     switch (type)
                     {
                     case proto::InputType::PointerMotion:
-                        if (want_input && plen == 8)
+                        if (can_control && plen == 8)
                             (void)input_injector.move_to(be_f32(payload), be_f32(payload + 4));
                         break;
                     case proto::InputType::PointerButton:
-                        if (want_input && plen == 2)
+                        if (can_control && plen == 2)
                             (void)input_injector.button(payload[0], payload[1] != 0);
                         break;
                     case proto::InputType::PointerAxis:
-                        if (want_input && plen == 8)
+                        if (can_control && plen == 8)
                             input_injector.axis(be_f32(payload), be_f32(payload + 4));
                         break;
                     case proto::InputType::PointerWheel:
-                        if (want_input && plen == 8)
+                        if (can_control && plen == 8)
                             input_injector.wheel(be_f32(payload), be_f32(payload + 4));
                         break;
                     case proto::InputType::Touch:
-                        if (want_input && plen == 10)
+                        if (can_control && plen == 10)
                         {
                             if (input_injector.touch_event(payload[0], payload[1],
                                                            be_f32(payload + 2), be_f32(payload + 6),
@@ -1842,7 +2025,7 @@ namespace tethrlink::win32
                         }
                         break;
                     case proto::InputType::Keyboard:
-                        if (want_input)
+                        if (can_control)
                         {
                             if (auto cp = input::decode_keyboard(
                                     std::span<const std::uint8_t>(payload, plen));
@@ -1853,7 +2036,7 @@ namespace tethrlink::win32
                         }
                         break;
                     case proto::InputType::KeyHid:
-                        if (want_input)
+                        if (can_control)
                         {
                             if (auto hid = input::decode_key_hid(
                                     std::span<const std::uint8_t>(payload, plen));
@@ -1865,15 +2048,31 @@ namespace tethrlink::win32
                         }
                         break;
                     case proto::InputType::TextInput:
-                        if (want_input && plen > 0)
+                        if (can_control && plen > 0)
                         {
                             (void)input_injector.input_text(
                                 std::string_view(reinterpret_cast<const char *>(payload), plen));
                         }
                         break;
                     case proto::InputType::Privacy:
-                        if (plen >= 1)
+                        if (!can_control)
+                            emit_log("已拦截客户端隐私模式请求（当前禁止远程控制）");
+                        else if (plen >= 1)
                             apply_privacy(payload[0] != 0, true);
+                        break;
+                    case proto::InputType::Power:
+                        if (!can_control)
+                        {
+                            emit_log("已拦截客户端系统/电源指令（当前禁止远程控制）");
+                        }
+                        else if (auto act = input::decode_power(
+                                     std::span<const std::uint8_t>(payload, plen));
+                                 act.is_ok())
+                        {
+                            exec_win32_power_action(
+                                *act, input_injector,
+                                [this](const std::string &m) { emit_log(m); });
+                        }
                         break;
                     case proto::InputType::AudioRoute:
                         if (auto phone_only = input::decode_audio_route(
@@ -1886,8 +2085,7 @@ namespace tethrlink::win32
                         }
                         break;
                     case proto::InputType::RequestKeyframe:
-                        keyframe_gate.store(true, std::memory_order_relaxed);
-                        encoder.request_keyframe();
+                        request_kf_throttled();
                         break;
                     case proto::InputType::LinkStats:
                         if (plen >= 6)
@@ -1904,7 +2102,7 @@ namespace tethrlink::win32
                         }
                         break;
                     case proto::InputType::InputBatch: {
-                        if (!want_input)
+                        if (!can_control)
                             break;
                         std::size_t boff = 0;
                         bool btouch = false;

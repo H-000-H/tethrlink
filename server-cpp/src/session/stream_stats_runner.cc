@@ -51,14 +51,28 @@ namespace tethrlink::core
         // 建连前几秒的 IDR 突发、P2P 打洞切换与统计冷启动会让 P95 短暂冲高，
         // 若立刻连续降 25% 会在刚连上时糊两三次；前 8 秒只采样不作为降码率依据。
         int stats_ticks = 0;
-        // 与 Windows 端一致的底线保护：高分屏且非跨网段时 10 Mbps，其余 8 Mbps。
+        int last_degrade_tick = -10;
+        int prev_crtt = 0;
+        // 与 Windows 端一致的底线保护：
+        // 广域/VPN/TCP 回退链路放宽到 600~2500 kbps，拥塞时真正让出带宽排空队列而不是锁死在 8000 kbps；
+        // 局域网高分屏仍保留 10 Mbps（其余 6 Mbps）画质底线。
         const auto effective_floor_kbps = [&]() -> int {
             if (floor_kbps <= 0)
                 return 0;
-            return std::max(floor_kbps, (out_width >= 2000 && wide_field == 0) ? 10000 : 8000);
+            const bool tcp_fb = (tunnel_ptr != nullptr && tunnel_ptr->fallback_active());
+            if (wide_field != 0 || tcp_fb)
+                return std::clamp(floor_kbps, 600, 2500);
+            return std::max(floor_kbps, out_width >= 2000 ? 10000 : 6000);
         };
-        const auto degrade = [&](std::string &what) -> bool {
-            if (stats_ticks <= 8)
+        const auto degrade = [&](std::string &what, bool severe = false) -> bool {
+            // 轻微抖动前 8 秒不降码率，避免刚建连的 IDR 突发误伤画质；
+            // 但严重拥塞（明显丢帧/RTT 翻倍膨胀/大量 NACK）在第 3 秒起就立刻介入排空缓冲队列。
+            if (stats_ticks <= (severe ? 2 : 8))
+                return false;
+            // 步间冷却：客户端 P95 是 32 秒滑动窗口，单次尖峰会残留 30 秒；
+            // 无冷却会在 8 秒内把 0 丢帧的健康链路连砍 5 刀砸到 2500 kbps。
+            const int min_gap = severe ? 3 : 6;
+            if (stats_ticks - last_degrade_tick < min_gap)
                 return false;
             if (is_jpeg)
             {
@@ -66,6 +80,7 @@ namespace tethrlink::core
                 if (next >= cur_quality || !proc_ptr->set_quality(next))
                     return false;
                 cur_quality = next;
+                last_degrade_tick = stats_ticks;
                 what = "JPEG 画质降到 " + std::to_string(next);
                 return true;
             }
@@ -80,6 +95,7 @@ namespace tethrlink::core
                 std::min(recover_ceiling_kbps, std::max(eff_floor, cur_kbps * 90 / 100));
             ceiling_raise_streak = 0;
             cur_kbps = next;
+            last_degrade_tick = stats_ticks;
             if (tunnel_ptr != nullptr)
                 tunnel_ptr->update_pacing_kbps(next);
             what = "码率降到 " + std::to_string(next) + " kbps";
@@ -123,6 +139,7 @@ namespace tethrlink::core
         int fps_stall_streak = 0;
         int fps_drops = 0;
         int secs_since_fps_drop = 99;
+        bool prev_udp_active = (tunnel_ptr != nullptr && !tunnel_ptr->fallback_active());
         std::deque<std::string> recent;
 
         stream::StreamEvent ev{};
@@ -179,6 +196,13 @@ namespace tethrlink::core
             const int latest_crtt = client_rtt_p95_ms_.load(std::memory_order_relaxed);
             int rtt_limit = std::max(180, baseline_rtt > 0 ? (baseline_rtt * 2 + 50) : 200);
             const bool udp_active = (tunnel_ptr != nullptr && !tunnel_ptr->fallback_active());
+            // 从 TCP 回退自动恢复到 UDP P2P 时放宽恢复天花板，避免一直卡在 TCP 拥塞时的 2500 kbps。
+            if (udp_active && !prev_udp_active && !is_jpeg)
+            {
+                recover_ceiling_kbps = std::min(start_kbps, std::max(recover_ceiling_kbps, cur_kbps * 2));
+                ceiling_raise_streak = 0;
+            }
+            prev_udp_active = udp_active;
 
             if (floor_kbps > 0 && proc_ptr != nullptr)
             {
@@ -202,7 +226,8 @@ namespace tethrlink::core
                     const auto sn = tunnel_ptr->stats().nacks;
                     const auto delta = sn - prev_nacks;
                     prev_nacks = sn;
-                    if (delta > 150 && !warming_up)
+                    const std::uint64_t nack_thresh = (wide_field != 0) ? 35U : 100U;
+                    if (delta > nack_thresh && stats_ticks > 2)
                         ++nack_streak;
                     else
                         nack_streak = 0;
@@ -210,7 +235,7 @@ namespace tethrlink::core
                     {
                         nack_streak = 0;
                         std::string what;
-                        if (degrade(what))
+                        if (degrade(what, true))
                         {
                             calm_streak = 0;
                             log("UDP 丢片偏多（NACK " + std::to_string(delta) + "/s）→ " + what);
@@ -237,25 +262,32 @@ namespace tethrlink::core
                                 baseline_rtt = std::min(crtt, baseline_rtt + 1);
                             rtt_limit = std::max(180, baseline_rtt * 2 + 50);
                         }
-                        // 相对基线只允许 10ms/35% 的余量：Wi-Fi 链路上 17Mbps 的 120fps
-                        // 流会把 RTT P95 从 ~20ms 抬到 ~41ms，但还没到丢包/180ms；
-                        // 等丢帧再降码率已经太晚，放大/高速滑动时就是持续小卡顿。
+                        // 相对抖动判定：
+                        // · 跨网/共享热点/VPN（wide_field=1）天然有 20~40ms 无线抖动，放宽到 +45ms / 180%
+                        //   且必须未在回落（crtt >= prev_crtt），避免 32s P95 窗自然衰减时误把 0 丢帧链路砸到 2500kbps；
+                        // · 局域网（wide_field=0）维持 +12ms / 140% 灵敏度，并同样过滤正在回落的残留窗尾。
+                        const int jitter_thresh = (wide_field != 0) ?
+                                                      std::max(baseline_rtt + 45, baseline_rtt * 180 / 100) :
+                                                      std::max(baseline_rtt + 12, baseline_rtt * 140 / 100);
+                        const bool rtt_falling = (prev_crtt > 0 && crtt < prev_crtt);
                         const bool jitter_bad =
-                            crtt > 0 && baseline_rtt > 0
-                            && crtt > std::max(baseline_rtt + 10, baseline_rtt * 135 / 100);
+                            crtt > 0 && baseline_rtt > 0 && crtt > jitter_thresh && !rtt_falling;
+                        if (crtt > 0)
+                            prev_crtt = crtt;
                         latest_jitter_bad = jitter_bad;
                         if (jitter_bad && !warming_up)
                             ++jitter_streak;
                         else
                             jitter_streak = 0;
-                        const bool hard_cong = cdrop_delta > 2 || (crtt > 0 && crtt > rtt_limit);
+                        const bool hard_cong =
+                            cdrop_delta > 2 || (crtt > 0 && crtt > rtt_limit && !rtt_falling);
                         if (hard_cong || jitter_streak >= 2)
                         {
                             calm_streak = 0;
                             std::string what;
                             // 相对抖动持续 2 秒也算拥塞：窗口放大等大动态场景下，
                             // 等 P95 超过 180ms 或已经丢帧再降码率已经太晚。
-                            if (degrade(what))
+                            if (degrade(what, hard_cong))
                             {
                                 jitter_streak = 0;
                                 log("客户端链路" + std::string(hard_cong ? "反馈拥塞" : "持续抖动")
@@ -328,15 +360,14 @@ namespace tethrlink::core
                         if (recover(what))
                             log("链路恢复稳定 → " + what);
                     }
-                    // 长时间（>=2 分钟）无抖动时才允许把恢复上限缓慢上探 3%，
-                    // 这样网络真的变好时码率还能升回去，但不会每 10 秒试探一次。
+                    // 平稳 30 秒后逐步上探恢复天花板 +12%，网络恢复时画质能及时回升。
                     ++ceiling_raise_streak;
-                    if (ceiling_raise_streak >= 120
+                    if (ceiling_raise_streak >= 30
                         && recover_ceiling_kbps < start_kbps)
                     {
                         ceiling_raise_streak = 0;
                         recover_ceiling_kbps =
-                            std::min(start_kbps, recover_ceiling_kbps * 103 / 100);
+                            std::min(start_kbps, recover_ceiling_kbps * 112 / 100);
                     }
                 }
             }
@@ -352,7 +383,7 @@ namespace tethrlink::core
                     ++fps_stall_streak;
                 else
                     fps_stall_streak = 0;
-                const bool bitrate_at_floor = cur_kbps <= floor_kbps + 200;
+                const bool bitrate_at_floor = cur_kbps <= effective_floor_kbps() + 200;
                 if (fps_stall_streak >= 3 && !warming_up && bitrate_at_floor && cur_fps > 45 && fps_drops < 3
                     && secs_since_fps_drop >= 6)
                 {

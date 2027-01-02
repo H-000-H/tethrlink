@@ -99,6 +99,9 @@ namespace tethrlink::stream
         /** 把隐私模式状态下发给客户端（带内信令 subtype=2）。 */
         [[nodiscard]] auto set_privacy(bool on) -> bool;
 
+        /** 把实时输入控制权限下发给客户端（带内信令 subtype=5）。 */
+        [[nodiscard]] auto set_input_allowed(bool on) -> bool;
+
         /** 立刻请求一个关键帧（客户端 0x0B `RequestKeyframe`）。 */
         [[nodiscard]] auto request_keyframe() -> bool;
 

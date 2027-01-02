@@ -59,6 +59,7 @@ import com.tethrlink.settings.sanitizeModeAddrs
 import com.tethrlink.settings.saveAdapt
 import com.tethrlink.settings.saveAdaptFloor
 import com.tethrlink.settings.saveAddrFor
+import com.tethrlink.settings.saveAllowControl
 import com.tethrlink.settings.saveAutoPrivacy
 import com.tethrlink.settings.saveBitrate
 import com.tethrlink.settings.saveCodec
@@ -77,6 +78,7 @@ import com.tethrlink.settings.saveTransport
 import com.tethrlink.settings.saveTwoFingerSens
 import com.tethrlink.settings.savedSingleFingerSens
 import com.tethrlink.settings.savedTwoFingerSens
+import com.tethrlink.settings.savedAllowControl
 import com.tethrlink.settings.savedAutoPrivacy
 import com.tethrlink.settings.savedEnglish
 import com.tethrlink.settings.savedKeepScreenOn
@@ -131,6 +133,7 @@ import com.tethrlink.input.VideoGeometry
 import com.tethrlink.net.HelloMessage
 import com.tethrlink.ui.ConnectionState
 import com.tethrlink.ui.confirmPower
+import com.tethrlink.ui.sendPower
 import com.tethrlink.ui.hideFailBanner
 import com.tethrlink.ui.showConnectFailureDialog
 import com.tethrlink.ui.showFailBanner
@@ -219,6 +222,10 @@ class MainActivityV2 : AppCompatActivity() {
      * 只在握手 flags bit5 置位时才会收到；不是会话结束，弹顶部横幅提醒用户。
      */
     internal val CONTROL_SUBTYPE_NOTICE = 4
+    /** 带内信令 subtype=5：服务端实时切换输入控制权限（0=禁止仅观看 / 1=允许控制）。 */
+    internal val CONTROL_SUBTYPE_INPUT = 5
+    /** 带内信令 subtype=6：服务端探测 P2P 恢复健康，通知客户端从 TCP 无损切回 UDP 直连。 */
+    internal val CONTROL_SUBTYPE_SWITCH_UDP = 6
     internal val SERVER_NOTICE_HEVC_MISSING = 0x01
     internal val SERVER_NOTICE_AV1_MISSING = 0x02
     internal val SERVER_NOTICE_JPEG_MISSING = 0x04
@@ -570,7 +577,111 @@ class MainActivityV2 : AppCompatActivity() {
     // thread inside the touch listener and the long-press poll — volatile for
     // cross-thread visibility.
     @Volatile internal var inputSupported: Boolean = false
+    @Volatile internal var hostInputAllowed: Boolean = true
     @Volatile internal var inputOutputStream: java.io.OutputStream? = null
+
+    internal fun canSendRemoteInput(): Boolean =
+        inputSupported && hostInputAllowed && allowControlState.value
+
+    internal fun applyRemoteInputAllowed(allowed: Boolean) {
+        hostInputAllowed = allowed
+        if (allowed) {
+            inputSupported = true
+        } else {
+            cancelActiveNativeTouches()
+            if (mouseButtonsHeld != 0) syncMouseButtons(0)
+            if (mouseLockEnabled || surfaceView.hasPointerCapture()) disableMouseLock()
+            releaseHardwareModifiers()
+        }
+        syncOverlayControlPermLabel()
+        val msg = if (allowed) "服务端已允许输入控制" else "服务端已禁止输入控制（仅观看）"
+        appendLog(msg)
+        android.widget.Toast.makeText(this, msg, android.widget.Toast.LENGTH_SHORT).show()
+    }
+
+    internal fun syncOverlayControlPermLabel() {
+        val btn = findViewById<android.widget.Button>(R.id.controlPermBtn) ?: return
+        btn.text = when {
+            !inputSupported || !hostInputAllowed -> "服务端仅看"
+            allowControlState.value -> "控制:开"
+            else -> "仅观看"
+        }
+    }
+
+    internal fun saveScreenshotToGallery() {
+        if (!streaming || !surfaceView.holder.surface.isValid ||
+            surfaceView.width <= 0 || surfaceView.height <= 0
+        ) {
+            android.widget.Toast.makeText(this, "当前暂无可截取画面", android.widget.Toast.LENGTH_SHORT).show()
+            return
+        }
+        if (android.os.Build.VERSION.SDK_INT < android.os.Build.VERSION_CODES.N) {
+            android.widget.Toast.makeText(this, "当前系统版本不支持画面截图", android.widget.Toast.LENGTH_SHORT).show()
+            return
+        }
+        val bmp = android.graphics.Bitmap.createBitmap(
+            surfaceView.width, surfaceView.height, android.graphics.Bitmap.Config.ARGB_8888,
+        )
+        android.view.PixelCopy.request(
+            surfaceView,
+            bmp,
+            { res ->
+                if (res != android.view.PixelCopy.SUCCESS) {
+                    bmp.recycle()
+                    runOnUiThread {
+                        android.widget.Toast.makeText(this, "截图失败（code=$res）", android.widget.Toast.LENGTH_SHORT).show()
+                    }
+                    return@request
+                }
+                ioScope.launch {
+                    val savedPath = runCatching {
+                        val stamp = java.text.SimpleDateFormat("yyyyMMdd-HHmmss", java.util.Locale.US)
+                            .format(java.util.Date())
+                        val name = "tethrlink-$stamp.png"
+                        if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.Q) {
+                            val cv = android.content.ContentValues().apply {
+                                put(android.provider.MediaStore.Images.Media.DISPLAY_NAME, name)
+                                put(android.provider.MediaStore.Images.Media.MIME_TYPE, "image/png")
+                                put(
+                                    android.provider.MediaStore.Images.Media.RELATIVE_PATH,
+                                    android.os.Environment.DIRECTORY_PICTURES + "/TethrLink",
+                                )
+                            }
+                            val uri = contentResolver.insert(
+                                android.provider.MediaStore.Images.Media.EXTERNAL_CONTENT_URI, cv,
+                            ) ?: error("MediaStore insert failed")
+                            contentResolver.openOutputStream(uri)?.use { out ->
+                                bmp.compress(android.graphics.Bitmap.CompressFormat.PNG, 100, out)
+                            } ?: error("openOutputStream failed")
+                            "Pictures/TethrLink/$name"
+                        } else {
+                            val dir = java.io.File(
+                                getExternalFilesDir(android.os.Environment.DIRECTORY_PICTURES),
+                                "TethrLink",
+                            )
+                            dir.mkdirs()
+                            val file = java.io.File(dir, name)
+                            java.io.FileOutputStream(file).use { out ->
+                                bmp.compress(android.graphics.Bitmap.CompressFormat.PNG, 100, out)
+                            }
+                            file.absolutePath
+                        }
+                    }
+                    bmp.recycle()
+                    runOnUiThread {
+                        savedPath.onSuccess { p ->
+                            appendLog("截图已保存：$p")
+                            android.widget.Toast.makeText(this@MainActivityV2, "截图已保存：$p", android.widget.Toast.LENGTH_SHORT).show()
+                        }.onFailure { e ->
+                            appendLog("截图保存失败：${e.message}")
+                            android.widget.Toast.makeText(this@MainActivityV2, "截图保存失败", android.widget.Toast.LENGTH_SHORT).show()
+                        }
+                    }
+                }
+            },
+            android.os.Handler(android.os.Looper.getMainLooper()),
+        )
+    }
     /** 外接键盘当前按住的 HID 修饰位，以及具体按住的修饰键 usage 位图（0xE0~0xE7）。 */
     @Volatile internal var hwModifierBits: Int = 0
     @Volatile internal var hwModifierUsageMask: Int = 0
@@ -746,7 +857,10 @@ class MainActivityV2 : AppCompatActivity() {
 
     internal fun requestKeyframeIfNeeded() {
         val now = System.currentTimeMillis()
-        if (now - lastKeyframeReqAtMs < 300L) return
+        // 高延迟/弱网自适应节流：避免 300ms 一次连发关键帧请求引发 IDR 风暴把画面压糊。
+        val rttP95 = com.tethrlink.net.UdpVideoTransport.Rtt.stats().p95.coerceAtLeast(0)
+        val cooldownMs = if (rttP95 >= 60) (rttP95 * 4L).coerceIn(900L, 1800L) else 350L
+        if (now - lastKeyframeReqAtMs < cooldownMs) return
         lastKeyframeReqAtMs = now
         if (inputOutputStream == null) return
         if (FrameCrypto.current == null) return
@@ -1109,6 +1223,8 @@ class MainActivityV2 : AppCompatActivity() {
                 },
                 autoPrivacy = autoPrivacyState.value,
                 onAutoPrivacyChange = { v -> saveAutoPrivacy(v) },
+                allowControl = allowControlState.value,
+                onAllowControlChange = { v -> saveAllowControl(v) },
                 fpsPillAutoFade = fpsPillAutoFadeState.value,
                 onFpsPillAutoFadeChange = { v ->
                     prefs().edit().putBoolean("fps_pill_autofade", v).apply()
@@ -1248,6 +1364,10 @@ class MainActivityV2 : AppCompatActivity() {
         privacyBtn = findViewById(R.id.privacyBtn)
         renderPrivacyBtn()
         privacyBtn.setOnClickListener {
+            if (!canSendRemoteInput()) {
+                android.widget.Toast.makeText(this, "当前为仅观看模式，无法切换隐私屏", android.widget.Toast.LENGTH_SHORT).show()
+                return@setOnClickListener
+            }
             val target = !privacyMode
             val desc = if (target) "关掉电脑那块屏（背光关闭），投屏与声音继续"
                        else "恢复电脑屏幕亮度"
@@ -1292,10 +1412,34 @@ class MainActivityV2 : AppCompatActivity() {
                 .setNegativeButton("取消", null)
                 .show()
         }
+        findViewById<android.view.View>(R.id.lockBtn)?.setOnClickListener {
+            if (!canSendRemoteInput()) {
+                android.widget.Toast.makeText(this, "当前为仅观看模式，无法锁屏", android.widget.Toast.LENGTH_SHORT).show()
+                return@setOnClickListener
+            }
+            sendPower(3)
+            android.widget.Toast.makeText(this, "已请求锁定远端屏幕", android.widget.Toast.LENGTH_SHORT).show()
+            streamOverlay.visibility = View.GONE
+        }
+        findViewById<android.view.View>(R.id.sleepBtn)?.setOnClickListener {
+            if (!canSendRemoteInput()) {
+                android.widget.Toast.makeText(this, "当前为仅观看模式，无法让主机睡眠", android.widget.Toast.LENGTH_SHORT).show()
+                return@setOnClickListener
+            }
+            confirmPower(4, "电脑睡眠", "让目标电脑进入睡眠状态？投屏会立即断开。")
+        }
         findViewById<android.view.View>(R.id.rebootBtn)?.setOnClickListener {
+            if (!canSendRemoteInput()) {
+                android.widget.Toast.makeText(this, "当前为仅观看模式，无法重启电脑", android.widget.Toast.LENGTH_SHORT).show()
+                return@setOnClickListener
+            }
             confirmPower(1, "重启电脑", "投屏会立刻中断。重启后需要用任意可远程登录的工具，或到电脑前登录。")
         }
         findViewById<android.view.View>(R.id.shutdownBtn)?.setOnClickListener {
+            if (!canSendRemoteInput()) {
+                android.widget.Toast.makeText(this, "当前为仅观看模式，无法关闭电脑", android.widget.Toast.LENGTH_SHORT).show()
+                return@setOnClickListener
+            }
             confirmPower(2, "关机", "关机后只能到电脑前手动开机。")
         }
         setupImeBridge()
@@ -1303,6 +1447,7 @@ class MainActivityV2 : AppCompatActivity() {
         // 常亮由设置项控制（默认开）。关掉后交给系统息屏策略。
         keepScreenOnState.value = savedKeepScreenOn()
         autoPrivacyState.value = savedAutoPrivacy()
+        allowControlState.value = savedAllowControl()
         fpsPillAutoFadeState.value = prefs().getBoolean("fps_pill_autofade", true)
         resolutionState.value = savedResolution()
         englishState.value = savedEnglish()
@@ -1343,10 +1488,31 @@ class MainActivityV2 : AppCompatActivity() {
         }
         fpsPill.isClickable = true
 
-        // 快捷控制行（替代原缩放/平移按钮）：输入模式切换 / 刷新关键帧 / 一键重连 / 视图复位
+        // 快捷控制行：输入权限 / 输入模式 / 截图 / 刷新画面 / 重连 / 视图复位
         inputModeBtn = findViewById(R.id.inputModeBtn)
         resetViewBtn = findViewById(R.id.resetViewBtn)
         syncOverlayInputModeLabel()
+        syncOverlayControlPermLabel()
+        findViewById<android.view.View>(R.id.controlPermBtn)?.setOnClickListener {
+            if (!inputSupported || !hostInputAllowed) {
+                android.widget.Toast.makeText(
+                    this, "目标主机已禁止输入控制（请到电脑端「输入与权限」开启）",
+                    android.widget.Toast.LENGTH_SHORT,
+                ).show()
+                return@setOnClickListener
+            }
+            val next = !allowControlState.value
+            saveAllowControl(next)
+            android.widget.Toast.makeText(
+                this,
+                if (next) "已开启远端输入控制" else "已切换为仅观看模式（不发送任何输入）",
+                android.widget.Toast.LENGTH_SHORT,
+            ).show()
+        }
+        findViewById<android.view.View>(R.id.screenshotBtn)?.setOnClickListener {
+            streamOverlay.visibility = View.GONE
+            saveScreenshotToGallery()
+        }
         inputModeBtn.setOnClickListener {
             val next = when (requestedTouchMode()) {
                 "both" -> "touch"
@@ -1411,7 +1577,20 @@ class MainActivityV2 : AppCompatActivity() {
             sendKeyHid(0x2A)
             streamOverlay.visibility = View.GONE
         }
-        // 组合键行：无实体键盘时切换远端 Caps Lock / 常用 Ctrl、Shift、Alt 组合
+        // 组合键行：SAS / 任务管理器 / 大小写 / 常用 Ctrl、Shift、Alt 组合
+        findViewById<android.view.View>(R.id.keySasBtn)?.setOnClickListener {
+            if (!canSendRemoteInput()) {
+                android.widget.Toast.makeText(this, "当前为仅观看模式", android.widget.Toast.LENGTH_SHORT).show()
+                return@setOnClickListener
+            }
+            sendPower(5)
+            android.widget.Toast.makeText(this, "已发送 Ctrl+Alt+Del", android.widget.Toast.LENGTH_SHORT).show()
+            streamOverlay.visibility = View.GONE
+        }
+        findViewById<android.view.View>(R.id.keyTaskMgrBtn)?.setOnClickListener {
+            sendKeyHid(0x29, ctrl = true, shift = true)
+            streamOverlay.visibility = View.GONE
+        }
         findViewById<android.view.View>(R.id.keyCapsBtn)?.setOnClickListener {
             sendKeyHid(0x39)
             android.widget.Toast.makeText(this, "已切换远端大小写锁定 (Caps Lock)", android.widget.Toast.LENGTH_SHORT).show()
@@ -1700,6 +1879,7 @@ class MainActivityV2 : AppCompatActivity() {
 
     internal val keepScreenOnState = mutableStateOf(true)
     internal val autoPrivacyState = mutableStateOf(false)
+    internal val allowControlState = mutableStateOf(true)
     internal val fpsPillAutoFadeState = mutableStateOf(true)
     internal val resolutionState = mutableStateOf("auto")
     internal val englishState = mutableStateOf(false)
@@ -1983,7 +2163,7 @@ class MainActivityV2 : AppCompatActivity() {
             if (event.action == android.view.KeyEvent.ACTION_UP) disableMouseLock()
             return true
         }
-        if (!inputSupported || inputOutputStream == null) {
+        if (!canSendRemoteInput() || inputOutputStream == null) {
             return super.dispatchKeyEvent(event)
         }
         val down = when (event.action) {

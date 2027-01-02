@@ -143,6 +143,24 @@ namespace tethrlink::bridge
         /** 句柄是否有效。 */
         [[nodiscard]] auto valid() const noexcept -> bool { return bus_ != nullptr; }
 
+        /** 是否已创建 RemoteDesktop 输入会话（决定能否实时恢复控制）。 */
+        [[nodiscard]] auto has_input_session() const noexcept -> bool
+        {
+            return has_input_session_.load(std::memory_order_acquire);
+        }
+
+        /** 运行期实时切换输入控制权限（关闭时立刻释放已按下的键/鼠标/触点）。 */
+        void set_input_allowed(bool on);
+
+        /** 当前是否允许注入输入与系统控制。 */
+        [[nodiscard]] auto input_allowed() const noexcept -> bool
+        {
+            return input_allowed_.load(std::memory_order_acquire);
+        }
+
+        /** 通过当前输入会话发送 Ctrl+Alt+Del（用于远控 SAS）。 */
+        void inject_sas();
+
         /**
      * 注入来自 RUDP 带内通道（`kTypeInput = 9`）的一批明文实时输入帧
      * （`[type:1][len:1][payload]` 拼接，已完成 HMAC 验签与严格单调序号过滤）。
@@ -189,6 +207,8 @@ namespace tethrlink::bridge
         // 必须同时看这个标志，否则主循环会一直等 tlstream 报错，
         // 表现为"安卓退出了服务端却还挂着会话"。
         std::atomic<bool> client_gone_{false};
+        std::atomic<bool> has_input_session_{false};
+        std::atomic<bool> input_allowed_{false};
         // 会话锁：`attach` 期间为 true。用 atomic 而不是 mutex，因为 BUSY
         // 的判定不该有等待语义 —— 有会话在跑就直接回 BUSY，不排队。
         std::atomic<bool> session_locked_{false};

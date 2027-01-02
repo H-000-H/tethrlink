@@ -52,6 +52,9 @@ namespace tethrlink::stream
         /** 在帧边界下发隐私模式带内信令（subtype=2）。 */
         [[nodiscard]] auto set_privacy(bool on) -> bool;
 
+        /** 在帧边界下发实时输入控制权限带内信令（subtype=5）。 */
+        [[nodiscard]] auto set_input_allowed(bool on) -> bool;
+
         /** 阻塞读取下一条统计/日志事件；管线结束或取消事件监听时返回 false。 */
         [[nodiscard]] auto next_event(StreamEvent &out) -> bool;
 

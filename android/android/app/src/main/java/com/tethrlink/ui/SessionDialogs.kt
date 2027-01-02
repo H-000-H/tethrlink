@@ -38,12 +38,17 @@ internal fun MainActivityV2.confirmPower(action: Int, title: String, note: Strin
 }
 
 internal fun MainActivityV2.sendPower(action: Int) {
-    if (!inputSupported) return
+    if (!canSendRemoteInput()) return
     val ok = enqueueDiscreteInputFrames(listOf(InputCodec.power(action)))
-    appendLog(
-        if (ok) (if (action == 1) "已发送：重启电脑" else "已发送：关机")
-        else "电源指令发送失败"
-    )
+    val label = when (action) {
+        1 -> "重启电脑"
+        2 -> "关机"
+        3 -> "锁定屏幕"
+        4 -> "系统睡眠"
+        5 -> "Ctrl+Alt+Del"
+        else -> "系统指令($action)"
+    }
+    appendLog(if (ok) "已发送：$label" else "系统/电源指令发送失败：$label")
 }
 
 

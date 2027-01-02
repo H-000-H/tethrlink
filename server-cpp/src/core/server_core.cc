@@ -14,6 +14,7 @@
 #include <format>
 
 #include "app/stream_process.hh"
+#include "app/desktop_bridge.hh"
 #include "core/constants.hh"
 #include "core/display_detect.hh"
 #include "core/privacy.hh"
@@ -377,15 +378,54 @@ namespace tethrlink::core
     {
         bool privacy_changed = false;
         bool privacy_now = false;
+        bool touch_changed = false;
+        bool touch_now = true;
         {
             std::lock_guard<std::mutex> lock(cfg_mutex_);
             const std::uint16_t keep_port = cfg_.port;
             const bool keep_auto = cfg_.auto_start;
             privacy_changed = cfg_.privacy_mode != cfg.privacy_mode;
             privacy_now = cfg.privacy_mode;
+            touch_changed = cfg_.touch_enabled != cfg.touch_enabled;
+            touch_now = cfg.touch_enabled;
             cfg_ = cfg;
             cfg_.port = keep_port;
             cfg_.auto_start = keep_auto;
+        }
+        if (touch_changed && session_active())
+        {
+            bool has_session = false;
+            bool eff = false;
+            {
+                std::lock_guard<std::mutex> lock(live_stream_mutex_);
+                if (live_bridge_ != nullptr)
+                {
+                    has_session = live_bridge_->has_input_session();
+                    eff = touch_now && live_client_wants_input_ && has_session;
+                    live_bridge_->set_input_allowed(eff);
+                    if (live_stream_ != nullptr && live_stream_->alive()
+                        && live_client_wants_notice_)
+                    {
+                        (void)live_stream_->set_input_allowed(eff);
+                    }
+                }
+            }
+            {
+                std::lock_guard<std::mutex> lock(state_mutex_);
+                state_.input_active = eff;
+            }
+            if (!touch_now)
+            {
+                log("输入控制权限已实时关闭：已禁止客户端指针、触控、键盘、隐私与电源控制");
+            }
+            else if (eff)
+            {
+                log("输入控制权限已实时恢复：允许客户端控制指针与键盘");
+            }
+            else if (!has_session)
+            {
+                log("输入控制权限已开启（本次为仅观看会话，客户端重连后生效）");
+            }
         }
         if (privacy_changed)
         {

@@ -9,6 +9,7 @@
 #include <random>
 #include <string_view>
 
+#include "core/frame_auth.hh"
 #include "core/json_store.hh"
 #include "core/settings.hh"
 #include "parson.h"
@@ -61,22 +62,6 @@ namespace tethrlink::control
                 out += '=';
             }
             return out;
-        }
-
-        auto psk_path() -> std::string
-        {
-            const char *xdg = std::getenv("XDG_CONFIG_HOME");
-            std::string base;
-            if (xdg != nullptr && xdg[0] != '\0')
-            {
-                base = xdg;
-            }
-            else
-            {
-                const char *home = std::getenv("HOME");
-                base = std::string(home != nullptr ? home : ".") + "/.config";
-            }
-            return base + "/tethrlink/psk";
         }
 
     }  // namespace
@@ -227,54 +212,20 @@ namespace tethrlink::control
 
     auto Control::read_psk() -> std::string
     {
-        const std::string path = psk_path();
-        std::FILE *f = std::fopen(path.c_str(), "rb");
-        if (f == nullptr)
+        auto loaded = crypto::load_psk();
+        if (!loaded.is_ok())
             return {};
-        std::string value;
-        char buf[256];
-        const std::size_t n = std::fread(buf, 1, sizeof(buf), f);
-        std::fclose(f);
-        value.assign(buf, n);
-        /** 去掉尾部空白（文件可能被编辑器加了换行）。 */
-        while (!value.empty()
-               && (value.back() == '\n' || value.back() == '\r' || value.back() == ' '
-                   || value.back() == '\t'))
-        {
-            value.pop_back();
-        }
-        // 短于 16 字符视为无效：那多半是写坏了或被清空，不能当凭据用。
-        return value.size() >= 16 ? value : std::string{};
+        return std::string(reinterpret_cast<const char *>(loaded->data()), loaded->size());
     }
 
     void Control::handle_psk()
     {
         const std::string value = random_base64();
-        const std::string path = psk_path();
-
-        // 先建目录。失败就明确报错 —— 静默失败会让界面显示一个"生成成功"
-        // 但下次启动又变回空白的 PSK，用户以为程序有 bug。
-        const auto slash = path.rfind('/');
-        if (slash != std::string::npos)
-        {
-            const std::string dir = path.substr(0, slash);
-            // 0700：PSK 是身份凭据，同机其他用户不该读到。
-            if (::system(("mkdir -p -m 700 '" + dir + "'").c_str()) != 0)
-            {
-                emit(R"({"ev":"reply","ok":false,"error":"无法创建配置目录"})");
-                return;
-            }
-        }
-
-        std::FILE *f = std::fopen(path.c_str(), "wb");
-        if (f == nullptr)
+        if (!crypto::save_psk(value))
         {
             emit(R"({"ev":"reply","ok":false,"error":"无法写入 PSK 文件"})");
             return;
         }
-        std::fwrite(value.data(), 1, value.size(), f);
-        std::fclose(f);
-        ::chmod(path.c_str(), 0600);
 
         std::string out = R"({"ev":"reply","ok":true,"psk":)";
         json::append_quoted(out, value);
@@ -385,13 +336,16 @@ namespace tethrlink::control
         }
 
         /**
-     * 热更类操作走 backend。放在锁外：set_quality 可能要等采集管线，
-     * 在锁里做会让 ticker 停更，界面看起来像卡死。
+     * 将控制层最新配置同步进运行中的 ServerCore（含 touch_enabled / fps / codec /
+     * bitrate / adapt_fps / 宽高 / 质量 / 朝向），放在锁外避免与 ticker 互等。
      */
-        if (json::has(obj, "quality") || json::has(obj, "orientation"))
         {
-            backend_.set_quality(cfg_.quality);
-            backend_.set_orientation(cfg_.orientation);
+            config::ServerConfig snap;
+            {
+                std::lock_guard<std::mutex> lock(cfg_mutex_);
+                snap = cfg_;
+            }
+            backend_.apply_config(snap);
         }
         if (privacy_set)
             backend_.set_privacy(privacy_value);
